@@ -15,6 +15,7 @@ bot.py and auction_mode.py only talk to the small API below, never to a database
 import json
 import os
 import sqlite3
+import tempfile
 
 # --- tiny .env loader (this module can be imported before bot.py has read .env) ---
 
@@ -142,8 +143,31 @@ class SqliteStore:
             return {} if default is None else default
 
     def save_json(self, name, data):
-        with open(self._path(name), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1)
+        """Write JSON atomically so a Railway restart cannot leave a half-written file."""
+        target = self._path(name)
+        fd, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=self.data_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, target)
+            # Persist the directory entry where supported; failure here must not undo
+            # the successfully replaced file.
+            try:
+                dir_fd = os.open(self.data_dir, getattr(os, "O_DIRECTORY", 0) | os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except (AttributeError, OSError):
+                pass
+        finally:
+            try:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+            except OSError:
+                pass
 
     # ---- the pinned-Telegram-zip backup (persist.py) only exists in this mode ----
     def migrated(self):

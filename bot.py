@@ -24,6 +24,8 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 
+_PROCESS_STARTED_AT = time.time()
+
 def _load_env(path: str = ".env"):
     """Tiny .env loader (no extra dependency): KEY=value lines."""
     if os.path.exists(path):
@@ -1606,6 +1608,50 @@ def _fmt_uptime(secs: float) -> str:
     if h:
         return f"{h} Hr {m} Min"
     return f"{m} Min"
+
+
+async def bothealth_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/bothealth - owner-only live checks for Telegram, storage and optional modules."""
+    if not owner_ok(update, strict=True):
+        return
+
+    checks = {}
+    try:
+        if STORE.kind == "mongo":
+            STORE.client.admin.command("ping")
+        else:
+            STORE.db.execute("SELECT 1").fetchone()
+        checks["Storage"] = "OK"
+    except Exception as e:
+        checks["Storage"] = f"FAILED · {type(e).__name__}: {e}"
+
+    try:
+        me = await ctx.bot.get_me()
+        checks["Telegram API"] = f"OK · @{me.username}" if me.username else "OK"
+    except Exception as e:
+        checks["Telegram API"] = f"FAILED · {type(e).__name__}: {e}"
+
+    checks["Tournament module"] = "Loaded" if "tournament_mode" in sys.modules else "NOT LOADED"
+    checks["Club module"] = "Loaded" if "club_mode" in sys.modules else "Not loaded"
+    checks["Auction module"] = "Loaded" if "auction_mode" in sys.modules else "Not loaded"
+    checks["Automatic backup"] = ("MongoDB managed" if STORE.kind == "mongo" else
+                                   ("Enabled" if BACKUP_OK else "Disabled · restore/backup needs attention"))
+
+    live_solo = sum(1 for g in games.values() if getattr(g, "state", "") in SOLO_LIVE)
+    live_team = sum(1 for g in tgames.values() if getattr(g, "state", "") in PLAY_STATES)
+    stuck = sum(1 for g in tgames.values() if getattr(g, "tour", None) and
+                getattr(g, "state", "") == "busy" and not getattr(g, "resolving", False))
+    uptime = _fmt_uptime(time.time() - _PROCESS_STARTED_AT)
+    lines = [f"<b>{html.escape(k)}:</b> {html.escape(str(v))}" for k, v in checks.items()]
+    lines += [f"<b>Uptime:</b> {html.escape(uptime)}",
+              f"<b>Live matches:</b> {live_solo + live_team} (solo {live_solo}, team {live_team})",
+              f"<b>Restorable tournament matches:</b> {sum(1 for g in tgames.values() if g.tour)}",
+              f"<b>Stale busy matches:</b> {stuck}",
+              f"<b>Storage mode:</b> {html.escape(str(STORE.kind))}"]
+    healthy = checks["Storage"] == "OK" and checks["Telegram API"].startswith("OK") and checks["Tournament module"] == "Loaded"
+    heading = "🟢 BOT HEALTH · OK" if healthy else "🟠 BOT HEALTH · CHECK REQUIRED"
+    await update.effective_message.reply_text(
+        f"<b>『 {heading} 』</b>\n{LINE}\n" + "\n".join(lines), parse_mode=HTML)
 
 
 async def botstats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3574,12 +3620,24 @@ def _impact_replaceable(g, side, who="any"):
 
 
 def _tour_bench(g, tour, side):
-    """Squad players of this side who are not in the playing XI."""
+    """Return all unused roster players, including saved placeholders, for the live match."""
     no = g.tour[1]
     key = "a" if side == "A" else "b"
-    team_id = next((m.get(key) for m in tour["matches"] if m.get("no") == no), None)
-    roster = tour["teams"][team_id]["players"]
-    return [pl for pl in roster if int(pl.get("uid", -1)) > 0 and int(pl.get("uid", -1)) not in g.players]
+    team_id = next((m.get(key) for m in tour.get("matches", []) if m.get("no") == no), None)
+    if team_id is None or team_id not in tour.get("teams", {}):
+        return []
+    roster = tour["teams"][team_id].get("players", [])
+    bench, seen = [], set()
+    for pl in roster:
+        try:
+            uid = int(pl.get("uid"))
+        except (TypeError, ValueError):
+            continue
+        if uid in g.players or uid in seen:
+            continue
+        seen.add(uid)
+        bench.append(pl)
+    return bench
 
 
 def _tour_impact_check(g, tour, ir, side):
@@ -3670,7 +3728,7 @@ async def impact_flow_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     # act == "y": do it
     g.teams[side][g.teams[side].index(out_u)] = in_u
-    ok = await dm_ready(ctx, in_u, "⚡ You are the Impact Player in the live match!")
+    ok = (await dm_ready(ctx, in_u, "⚡ You are the Impact Player in the live match!")) if in_u > 0 else False
     impact_wkt_bonus(g, side, out_u)
     g.players[in_u] = Player(in_u, in_name, batted=False, dm_ok=ok)
     g.players[out_u].batted = True
@@ -3769,7 +3827,7 @@ async def impact_team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                   reply_markup=InlineKeyboardMarkup(rows), parse_mode=HTML)
         return
     g.teams[side][g.teams[side].index(out_u)] = in_u
-    ok = await dm_ready(ctx, in_u, "⚡ You are the Impact Player in the live match!")
+    ok = (await dm_ready(ctx, in_u, "⚡ You are the Impact Player in the live match!")) if in_u > 0 else False
     impact_wkt_bonus(g, side, out_u)
     g.players[in_u] = Player(in_u, in_name, batted=False, dm_ok=ok)
     g.players[out_u].batted = True
@@ -3780,9 +3838,11 @@ async def impact_team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.message.edit_text(_imp_card("SUBSTITUTION DONE", side, inn=in_name, out=g.players[out_u].name,
                                         step=f"🏏 {tname(side)} · Impact used <b>{g.impact_count[side]}/{TEAM_IMPACT_MAX}</b>"),
                               parse_mode=HTML)
-    if not ok:
+    if in_u > 0 and not ok:
         await ctx.bot.send_message(g.chat_id, f"{html.escape(in_name)}, start the bot in DM so you can bat/bowl.",
                                    reply_markup=start_dm_kb(ctx), parse_mode=HTML)
+    elif in_u <= 0:
+        await ctx.bot.send_message(g.chat_id, f"⚠️ {html.escape(in_name)} is a saved placeholder entry. Management must link this roster entry to a real Telegram account before the player can receive match actions.")
 
 
 async def impact_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -6496,6 +6556,7 @@ def main():
     app.add_handler(CommandHandler("jersey", jersey_cmd))
     app.add_handler(CommandHandler("h2h", h2h_cmd))
     app.add_handler(CommandHandler("botstats", botstats_cmd))
+    app.add_handler(CommandHandler("bothealth", bothealth_cmd))
     app.add_handler(CommandHandler(["user_ranks", "userranks"], user_ranks_cmd))
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))
     app.add_handler(CommandHandler("addcash", addcash_cmd))
