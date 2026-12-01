@@ -27,6 +27,8 @@ import logging
 import random
 import re
 import base64
+import contextvars
+import functools
 import hashlib
 import hmac
 import io
@@ -54,6 +56,110 @@ DEFAULT_RULES = {"overs": 5, "playing": 11, "spam_free": True, "pick_secs": 480,
                  "impact_who": "any", "impact_max": 1, "either_or": False,
                  "max_bowl": 0, "max_full": 0, "squad_max": 25}  # 0 = no limit (max_bowl / max_full)
 STATUS_ICON = {"pending": "⏳", "scheduled": "🗓", "lineup": "📝", "live": "🔴", "done": "✅"}
+
+
+# ------------------------------------------------------------------ bold text everywhere in tournament mode
+# Every message the tournament code sends (setup, schedule, tables, results, DMs, /predict ...) goes out in bold,
+# quotes included. It is done once, at the Telegram send layer, and only while a tournament handler is running.
+_FMT = contextvars.ContextVar("tour_bold", default=False)
+_TAG_RE = re.compile(r"(<[^>]*>)")
+_TAGNAME_RE = re.compile(r"</?\s*([a-zA-Z][a-zA-Z0-9\-]*)")
+
+
+def bold_html(s):
+    """Wraps every piece of text in <b>. Code / pre blocks can't be bold in Telegram, so they stay as they are."""
+    out, code = [], 0
+    for tok in _TAG_RE.split(s):
+        if not tok:
+            continue
+        nm = _TAGNAME_RE.match(tok) if tok.startswith("<") and tok.endswith(">") else None
+        if nm:
+            name = nm.group(1).lower()
+            if name in ("b", "strong"):
+                continue  # dropped: every text piece gets its own <b> below
+            if name in ("code", "pre"):
+                code += -1 if tok.startswith("</") else 1
+            out.append(tok)
+        elif code or not tok.strip():
+            out.append(tok)
+        else:
+            lead = tok[:len(tok) - len(tok.lstrip())]
+            tail = tok[len(tok.rstrip()):]
+            out.append(f"{lead}<b>{tok.strip()}</b>{tail}")
+    return "".join(out)
+
+
+def _tour_fmt(fn):
+    """Marks everything `fn` sends (also the tasks it starts) as tournament-mode output."""
+    @functools.wraps(fn)
+    async def wrapper(*a, **kw):
+        token = _FMT.set(True)
+        try:
+            return await fn(*a, **kw)
+        finally:
+            _FMT.reset(token)
+    return wrapper
+
+
+def _bold_call(args, kw, key, idx):
+    """-> (args, kw) with the text/caption made bold, or None when it should be sent untouched."""
+    if kw.get("entities") or kw.get("caption_entities"):
+        return None
+    args, kw = list(args), dict(kw)
+    if key in kw:
+        txt, where = kw[key], "kw"
+    elif idx is not None and len(args) == idx + 1:  # nothing positional after the text (parse_mode would be there)
+        txt, where = args[idx], "arg"
+    else:
+        return None
+    if not isinstance(txt, str) or not txt.strip():
+        return None
+    pm = kw.get("parse_mode")
+    if pm and str(pm).upper().endswith("HTML"):
+        new = bold_html(txt)
+    elif not pm:
+        new = bold_html(html.escape(txt, quote=False))
+        kw["parse_mode"] = "HTML"
+    else:
+        return None
+    if len(new) > (1024 if key == "caption" else 4096):
+        return None  # the bold tags would push it over Telegram's length limit
+    if where == "kw":
+        kw[key] = new
+    else:
+        args[idx] = new
+    return args, kw
+
+
+def _patch_bot_api():
+    from telegram import Bot
+    from telegram.error import BadRequest
+    if getattr(Bot, "_tour_bold_patched", False):
+        return
+
+    def make(orig, key, idx):
+        @functools.wraps(orig)
+        async def patched(self, *args, **kw):
+            if _FMT.get():
+                fixed = _bold_call(args, kw, key, idx)
+                if fixed:
+                    try:
+                        return await orig(self, *fixed[0], **fixed[1])
+                    except BadRequest as e:
+                        if "parse entities" not in str(e).lower():
+                            raise  # a real error: let the caller see it
+                        # our bold made the text unparsable: send the original instead
+            return await orig(self, *args, **kw)
+        return patched
+
+    for name, key, idx in (("send_message", "text", 1), ("edit_message_text", "text", 0),
+                           ("send_photo", "caption", None), ("send_document", "caption", None),
+                           ("send_animation", "caption", None), ("send_video", "caption", None),
+                           ("edit_message_caption", "caption", None)):
+        orig = getattr(Bot, name, None)
+        if orig:
+            setattr(Bot, name, make(orig, key, idx))
+    Bot._tour_bold_patched = True
 
 
 # ------------------------------------------------------------------ plumbing
@@ -111,6 +217,8 @@ def _renumber(t):
 
 
 def register(app):
+    _before = {id(h) for hs in app.handlers.values() for h in hs}
+    _patch_bot_api()
     app.add_handler(CallbackQueryHandler(tour_cb, pattern=r"^tour:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & _Pending(), on_text))
     app.add_handler(CommandHandler("hpanel", hpanel_cmd))
@@ -133,6 +241,7 @@ def register(app):
     app.add_handler(CommandHandler("fixtures", fixtures_cmd))
     app.add_handler(CommandHandler("predict", predict_cmd))
     app.add_handler(CommandHandler("savetour", savetour_cmd))
+    app.add_handler(CommandHandler("matchid", matchid_cmd))
     app.add_handler(CommandHandler("restoretour", restoretour_cmd))
     app.add_handler(CommandHandler("remakeschedule", remakeschedule_cmd))
     app.add_handler(CommandHandler("clearallschedule", clearallschedule_cmd))
@@ -157,6 +266,10 @@ def register(app):
     # inside a live tournament match /changecap is handled here; every other chat falls through to bot.py
     app.add_handler(CommandHandler("changecap", changecap_live,
                                    filters=filters.ChatType.GROUPS & _TourGame()))
+    for _hs in app.handlers.values():  # everything these handlers send is bold
+        for _h in _hs:
+            if id(_h) not in _before and hasattr(_h, "callback"):
+                _h.callback = _tour_fmt(_h.callback)
     app.job_queue.run_repeating(_flush_job, interval=2, first=2)
     app.job_queue.run_repeating(tick, interval=5, first=5, job_kwargs={"misfire_grace_time": 30, "coalesce": True})
 
@@ -2356,12 +2469,108 @@ async def _lineup_task(ctx, t, m):
                     "Pick another venue in /hpanel → Schedule.")
 
 
+def _used_mids():
+    return {mm.get("mid") for tt in DB["items"].values() for mm in tt["matches"] if mm.get("mid")}
+
+
+def match_id(t, m):
+    """The 4-digit Match ID (1000-9999) for /resumematch. Made once per match, unique across all tournaments."""
+    if not m.get("mid"):
+        used = _used_mids()
+        free = [n for n in range(1000, 10000) if n not in used]
+        m["mid"] = random.choice(free) if free else random.randint(1000, 9999)
+        _save()
+    return str(m["mid"])
+
+
+def find_match(mid):
+    """4-digit Match ID -> (tournament, match) or (None, None)."""
+    for tt in DB["items"].values():
+        for mm in tt["matches"]:
+            if str(mm.get("mid")) == str(mid):
+                return tt, mm
+    return None, None
+
+
+def _tour_by_code(key, update):
+    """Tournament from its initials (MCL), its full name or its number. -> (tournament, error)."""
+    initials = lambda name: "".join(w[0] for w in re.findall(r"\w+", name)).lower()
+    key = key.strip().lower()
+    hit = [tt for tt in DB["items"].values() if key in (tt["name"].lower(), initials(tt["name"]), str(tt["id"]))]
+    if len(hit) > 1:
+        here = [tt for tt in hit if tt in _here(update)]
+        hit = here if len(here) == 1 else hit
+    if not hit:
+        return None, f"I couldn't find a tournament called {key.upper()}. Use its initials, e.g. MCL."
+    if len(hit) > 1:
+        return None, "More than one tournament matches that: " + ", ".join(f"{tt['name']} (code {tt['id']})" for tt in hit)
+    return hit[0], None
+
+
+async def matchid_cmd(update, ctx):
+    """/matchid [TourCode][MatchNumber] - e.g. /matchid MCL15: shows the Match ID before the match starts."""
+    msg, user = update.message, update.effective_user
+    raw = " ".join(ctx.args).strip()
+    mt = re.fullmatch(r"(\d{1,5})[\s\-_:]+(\d{1,4})", raw) or re.fullmatch(r"(\D+?)[\s\-_#]*(\d{1,4})", raw)
+    if not mt:
+        await _reply(msg, "Usage: <code>/matchid [TourCode][MatchNumber]</code>\nExample: <code>/matchid MCL15</code>")
+        return
+    t, err = _tour_by_code(mt.group(1), update)
+    if err:
+        await msg.reply_text(err)
+        return
+    if not _can_edit(t, user.id):
+        await msg.reply_text("Only the bot owner, a sudo user or the tournament host can use this.")
+        return
+    m = _match(t, mt.group(2))
+    if not m:
+        await msg.reply_text(f"{t['name']} has no match number {int(mt.group(2))}.")
+        return
+    mid = match_id(t, m)  # made now if the match has none yet; the DM at match start shows the same ID
+    when = fmt_ts(m["ts"], t["rules"]["tz"]) if m.get("ts") else "not scheduled"
+    await msg.reply_text(
+        f"🏆 <b>Tournament Match</b>\n{esc(_tname(t, m['a']))} Vs {esc(_tname(t, m['b']))}\n"
+        f"Match No- <b>M{m['no']}</b> · {esc(t['name'])}\n"
+        f"Venue- {_vlink(t, m.get('venue'))}\nTime- {esc(when)} · {m['status']}\n"
+        f"Match ID- <code>{mid}</code>\n\nIf the match stops: <code>/resumematch {mid}</code>",
+        parse_mode=B.HTML, disable_web_page_preview=True)
+
+
+async def _dm_match_id(ctx, t, m):
+    """Before a match: tells the bot owner(s) and the tournament host(s) which match is starting and its Match ID."""
+    vid = m.get("venue")
+    v = next((v for v in t["venues"] if v["id"] == vid), None)
+    venue = esc(v["title"]) if v else "-"
+    url = (v or {}).get("link") if v else None
+    if v and not (url and url.startswith("https://")):
+        url = await _group_link(ctx, vid)
+    if v and url and url.startswith("https://"):
+        venue = f'<a href="{html.escape(url, quote=True)}">{esc(v["title"])}</a>'
+    mid = match_id(t, m)
+    text = (f"🏆 <b>Tournament Match</b>\n"
+            f"{esc(_tname(t, m['a']))} Vs {esc(_tname(t, m['b']))}\n"
+            f"Match No- <b>M{m['no']}</b>\n"
+            f"Venue- {venue}\n"
+            f"Match ID- <code>{mid}</code>\n\n"
+            f"If the match stops: <code>/resumematch {mid}</code>")
+    who = []
+    for uid in [*sorted(B.OWNER_IDS), t.get("host_id"), *t.get("cohosts", ())]:
+        if uid and uid not in who:
+            who.append(uid)
+    for uid in who:
+        try:
+            await ctx.bot.send_message(uid, text, parse_mode=B.HTML, disable_web_page_preview=True)
+        except Exception:  # they have not started the bot in DM, or blocked it
+            pass
+
+
 async def _begin_lineup(ctx, t, m):
     m["status"] = "lineup"
     _auto_sync(t)  # the squads the captains pick from match the saved auction squads
     for key in ("a", "b"):  # link players who have since started the bot (before the XI numbers are fixed)
         _order_squad(t["teams"][m[key]])
     await _clear_notice(ctx, m)  # the reminder and "group reserved" messages have done their job
+    _spawn(_dm_match_id(ctx, t, m))  # DM the owner + host(s) the Match ID (does not delay the match)
     tid, no, r = t["id"], m["no"], t["rules"]
     m["status"], m["cfg"] = "lineup", dict(r)
     m["lineup_ts"] = time.time()
@@ -5389,6 +5598,10 @@ async def restoretour_cmd(update, ctx):
             reset.append(m["no"])
         elif m["status"] == "scheduled":
             kept += 1
+    used = _used_mids()
+    for m in st["matches"]:
+        if m.get("mid") in used:
+            m.pop("mid", None)  # a new ID is made when that match starts
     DB["items"][str(tid)] = st
     _save()
     back = []
@@ -5557,3 +5770,9 @@ async def removesquadlogo_cmd(update, ctx):
         return
     _save()
     await _reply(msg, f"🗑 Logo removed from <b>{esc(tm['name'])}</b> <code>{esc(tm['code'])}</code>.")
+
+
+# jobs and the engine call these directly, so they are marked here (last lines of the module on purpose)
+tick = _tour_fmt(tick)
+_xi_timeout = _tour_fmt(_xi_timeout)
+on_finish = _tour_fmt(on_finish)

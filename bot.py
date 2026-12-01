@@ -2620,6 +2620,9 @@ async def _deliver(ctx, g, user, msg, val: int):
     expected = "await_bowl"
     if is_team and g.state != expected:
         return  # duplicate/stale DM: do not apply a second delivery
+    if is_team and is_paused(g):
+        await msg.reply_text(PAUSE_MSG)
+        return
     if repeat_blocked(g, uid, val):  # timer keeps running; they must pick another number
         await msg.reply_text(REPEAT_MSG)
         return
@@ -3069,7 +3072,7 @@ def persist_live_team_matches(force=False):
             # Engine-specific rule extensions are added by tournament_mode dynamically.
             for key in ("bowl_rules", "impact_rules", "bet_winner", "all_out",
                         "impact_count", "impact_pending", "impact_used",
-                        "rebat_teams", "rebat_used", "wkt_bonus"):
+                        "rebat_teams", "rebat_used", "wkt_bonus", "paused"):
                 if key in g.__dict__:
                     payload[key] = _live_json_value(g.__dict__[key])
             payload["chat_id"] = int(chat_id)
@@ -3134,7 +3137,7 @@ def _restore_live_team_matches():
                 values["resolving"] = False
                 g = TeamGame(**values)
                 for key in ("bowl_rules", "impact_rules", "bet_winner", "impact_count",
-                            "impact_pending", "wkt_bonus"):
+                            "impact_pending", "wkt_bonus", "paused"):
                     if key in raw:
                         setattr(g, key, raw[key])
                 for key in ("all_out", "impact_used", "rebat_teams", "rebat_used"):
@@ -3175,17 +3178,95 @@ async def _rearm_team_match(ctx, g):
         await call_tbat(ctx, g)
 
 
-async def resumematch_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/resumematch - host / sudo: wakes up a tournament match that stopped, from the exact ball it was at."""
+PAUSE_MSG = "⏸ The match is paused. Wait for the host to send /resume."
+
+
+def is_paused(g) -> bool:
+    return bool(g.__dict__.get("paused"))
+
+
+async def pause_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/pause - host / sudo / owner: freezes a running team or tournament match (timers stop, no ball is counted)."""
     msg, user = update.message, update.effective_user
-    chat_id = msg.chat_id
+    g = tgames.get(msg.chat_id)
+    if not g or g.state not in PLAY_STATES:
+        return await msg.reply_text("There is no running team or tournament match in this group.")
+    if not _may_end(update, g):
+        return await msg.reply_text("🚫 Only the match host, the bot owner or a sudo user can pause the match.")
+    if is_paused(g):
+        return await msg.reply_text("⏸ The match is already paused. Send /resume to continue.")
+    g.__dict__["paused"] = True
+    g.seq += 1  # any running countdown is now ignored
+    cancel_jobs(ctx, f"tmove:{g.chat_id}")
+    _drop_warn(ctx, g)
+    persist_live_team_matches(force=True)
+    await say(ctx, g.chat_id, f"<b>『 ⏸ MATCH PAUSED 』</b>\n{LINE}\n"
+                              f"<blockquote>Paused by {link(user.id, user.full_name)}.\n"
+                              "Timers are stopped and no ball is counted until the host sends /resume.</blockquote>")
+
+
+async def resume_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/resume - host / sudo / owner: continues a match paused with /pause (the countdown starts afresh)."""
+    msg, user = update.message, update.effective_user
+    g = tgames.get(msg.chat_id)
+    if not g or g.state not in PLAY_STATES:
+        return await msg.reply_text("There is no running team or tournament match in this group.")
+    if not _may_end(update, g):
+        return await msg.reply_text("🚫 Only the match host, the bot owner or a sudo user can resume the match.")
+    if not is_paused(g):
+        return await msg.reply_text("▶️ The match is not paused.")
+    if g.state == "busy" or g.resolving:
+        return await msg.reply_text("A ball is being processed - try /resume again in a few seconds.")
+    g.__dict__.pop("paused", None)
+    text = f"<b>『 ▶️ MATCH RESUMED 』</b>\n{LINE}\n<blockquote>Resumed by {link(user.id, user.full_name)}.</blockquote>"
+    if g.state in WAIT_STATES:
+        t_schedule(ctx, g)  # a fresh countdown for whoever the match is waiting on
+        uid, verb = waiting_on(g)
+        text += f"\n⏳ {nm(g.players[uid])}, please {verb}."
+    persist_live_team_matches(force=True)
+    await say(ctx, g.chat_id, text)
+
+
+def _parse_match_id(raw: str):
+    """'3-12' / 'T3M12' / '3:12' -> (tournament id, match number) or None."""
+    m = re.fullmatch(r"[tT]?#?(\d{1,6})\s*[-:mM_/]\s*[mM]?#?(\d{1,4})", raw.strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+async def resumematch_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/resumematch [Match_ID] - host / sudo / owner: wakes up a tournament match that stopped, from the exact ball.
+    The Match ID is in the DM the bot sends before each match (e.g. 3-12). Inside the match group the ID is optional."""
+    msg, user = update.message, update.effective_user
+    import tournament_mode as tmod
+    chat_id = None
+    if ctx.args:
+        raw = ctx.args[0].strip()
+        if re.fullmatch(r"\d{4}", raw):  # the 4-digit Match ID from the DM
+            t, m = tmod.find_match(raw)
+        else:  # older style: <tournament code>-<match number>
+            pid = _parse_match_id(raw)
+            if not pid:
+                return await msg.reply_text("Usage: /resumematch [Match_ID]  e.g. /resumematch 4821")
+            t = tmod._tour(pid[0])
+            m = tmod._match(t, pid[1]) if t else None
+        if not m:
+            return await msg.reply_text("I can't find a match with that ID.")
+        if not tmod._can_edit(t, user.id):
+            return await msg.reply_text("Only the tournament host or a sudo user can resume a match.")
+        if m["status"] == "done":
+            return await msg.reply_text(f"M{m['no']} has already finished.")
+        if m["status"] != "live" or not m.get("venue"):
+            return await msg.reply_text(f"M{m['no']} is '{m['status']}', so there is no running match to resume. "
+                                        "If it is stuck, use /resetmatch " + str(m["no"]) + " to start it again.")
+        chat_id = m["venue"]
+    else:
+        chat_id = msg.chat_id
     g = tgames.get(chat_id)
     if not g and chat_id not in games:
         _restore_live_team_matches()  # the in-memory match is gone: bring it back from the saved snapshot
         g = tgames.get(chat_id)
     if not g or not g.tour:
-        return await msg.reply_text("There is no tournament match to resume in this group.")
-    import tournament_mode as tmod
+        return await msg.reply_text("There is no tournament match to resume here. Send /resumematch [Match_ID].")
     t = tmod._tour(g.tour[0])
     if not (t and tmod._can_edit(t, user.id)):
         return await msg.reply_text("Only the tournament host or a sudo user can resume a match.")
@@ -3200,8 +3281,8 @@ async def resumematch_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         logging.getLogger("cricket").exception("Manual resume failed (chat=%s, state=%s)", chat_id, g.state)
         return await msg.reply_text("❌ I couldn't resume it. Use /endgame, then /resetmatch to start the match again.")
-    persist_live_team_matches()
-    await msg.reply_text(f"▶️ Match resumed from where it stopped ({g.balls} ball(s) in innings {g.innings}). "
+    persist_live_team_matches(force=True)
+    await msg.reply_text(f"▶️ M{g.tour[1]} resumed from where it stopped ({g.balls} ball(s) in innings {g.innings}). "
                          "If the buttons were already showing, use the newest ones.")
 
 
@@ -4919,6 +5000,9 @@ async def batting_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("No team match is in progress.")
         return
     target = _reply_target(update)
+    if (ctx.args or target) and is_paused(g):
+        await msg.reply_text(PAUSE_MSG)
+        return
     if not ctx.args and not target:
         await send_squad(ctx, g.chat_id, "batting_squad", squad_text(g, g.bat))
         return
@@ -4960,6 +5044,9 @@ async def bowling_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("No team match is in progress.")
         return
     target = _reply_target(update)
+    if (ctx.args or target) and is_paused(g):
+        await msg.reply_text(PAUSE_MSG)
+        return
     wt = other(g.bat)
     if not ctx.args and not target:
         await send_squad(ctx, g.chat_id, "bowling_squad", squad_text(g, wt))
@@ -5127,6 +5214,9 @@ def t_schedule(ctx, g: TeamGame):
     name = f"tmove:{g.chat_id}"
     cancel_jobs(ctx, name)
     _drop_warn(ctx, g)
+    if is_paused(g):  # /resume starts the countdown again
+        persist_live_team_matches()
+        return
     if g.state in ("pick_bat", "pick_bowl"):
         total, warns = PICK_TIMEOUT, PICK_WARN_AT
     else:
@@ -5150,7 +5240,7 @@ def waiting_on(g: TeamGame):
 async def t_tick(ctx):
     chat_id, seq, left = ctx.job.data
     g = tgames.get(chat_id)
-    if not g or g.seq != seq or g.state not in WAIT_STATES:
+    if not g or g.seq != seq or g.state not in WAIT_STATES or is_paused(g):
         return
     if left:
         uid, verb = waiting_on(g)
@@ -5360,6 +5450,10 @@ async def call_tbat(ctx, g: TeamGame):
 async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     g = tgames.get(update.effective_chat.id)
     if not g or g.state not in ("await_bowl", "await_bat"):
+        return
+    if is_paused(g):
+        if update.effective_user.id == g.striker:
+            await update.message.reply_text(PAUSE_MSG)
         return
     logging.getLogger("cricket").info(
         "Team group input received (chat=%s, state=%s)", g.chat_id, g.state)
@@ -6579,7 +6673,9 @@ def main():
     app.add_handler(CommandHandler("joingame", joingame, filters=grp))
     app.add_handler(CommandHandler("forcestart", forcestart, filters=grp))
     app.add_handler(CommandHandler("endgame", endgame, filters=grp))
-    app.add_handler(CommandHandler("resumematch", resumematch_cmd, filters=grp))
+    app.add_handler(CommandHandler("resumematch", resumematch_cmd))
+    app.add_handler(CommandHandler("pause", pause_cmd, filters=grp))
+    app.add_handler(CommandHandler("resume", resume_cmd, filters=grp))
     app.add_handler(CallbackQueryHandler(endgame_cb, pattern=r"^eg:(yes|no):\d+$"))
     app.add_handler(CallbackQueryHandler(
         menu_cb, pattern=r"^(mode|spell|gm|cancel|back|other|mc|soon|auction|help)(:|$)"))
