@@ -1957,6 +1957,44 @@ async def _ban_target(update, ctx):
     return None
 
 
+async def check_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/check @username | /check <id> | reply + /check - tells whether that user has started the bot in DM."""
+    msg = update.message
+    hit = await _ban_target(update, ctx)
+    if not hit:
+        raw = (ctx.args[0].lstrip("@") if ctx.args else "")
+        if raw:
+            await msg.reply_text(
+                f"❓ I don't know @{html.escape(raw)} yet, so they have not started me "
+                "(or never sent a message where I can see it).\nAsk them to open the bot and press Start.",
+                reply_markup=start_dm_kb(ctx), parse_mode=HTML)
+        else:
+            await msg.reply_text("Usage: /check @username\nor reply to a user with /check, or /check <user id>")
+        return
+    uid, name, _ = hit
+    started = None
+    try:  # a silent probe: shows no message to the user, fails only if they never started / blocked the bot
+        await ctx.bot.send_chat_action(uid, "typing")
+        started = True
+    except Forbidden:
+        started = False
+    except TelegramError:  # unclear (network, flood): fall back to what the bot has saved
+        started = True if uid in known_users else None
+    if started:
+        known_users.add(uid)
+        text = f"✅ {link(uid, str(name))} has <b>started</b> the bot. They are ready to play."
+        kb = None
+    elif started is False:
+        known_users.discard(uid)
+        text = (f"❌ {link(uid, str(name))} has <b>not started</b> the bot (or blocked it).\n"
+                "Ask them to tap the button below and press <b>Start</b>.")
+        kb = start_dm_kb(ctx)
+    else:
+        text = f"⚠️ I couldn't check {link(uid, str(name))} right now. Try again in a moment."
+        kb = None
+    await msg.reply_text(text, parse_mode=HTML, reply_markup=kb)
+
+
 async def ban_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/ban (reply) | /ban @username | /ban <id>  [reason]  - owner / sudo only."""
     msg = update.message
@@ -2176,8 +2214,9 @@ def pick_bowler(g):
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == ChatType.PRIVATE:
         uid = update.effective_user.id
+        known_users.add(uid)
         for cid in ug_chats(uid):
-            gm = games.get(cid)
+            gm = games.get(cid) or tgames.get(cid)  # solo, team AND tournament matches
             if gm and uid in gm.players and not gm.players[uid].dm_ok:
                 gm.players[uid].dm_ok = True
                 await say(ctx, gm.chat_id, f"✅ {nm(gm.players[uid])} is ready, DM connected!")
@@ -3657,12 +3696,29 @@ async def say_long(ctx, chat_id, text, markup=None):
 
 
 async def dm_ready(ctx, uid: int, text: str) -> bool:
-    """Send a DM; False means the player has not started the bot."""
+    """Send a DM; False only when the player really has not started the bot (or blocked it).
+    A user who already pressed Start (known_users) is never reported as "not started" because of a
+    flood limit / timeout / network error: only Forbidden (blocked) counts as a real failure."""
     try:
         await ctx.bot.send_message(uid, text, parse_mode=HTML)
+        known_users.add(uid)
         return True
-    except TelegramError:
+    except RetryAfter as e:
+        await asyncio.sleep(min(float(getattr(e, "retry_after", 1)) + 0.5, 10))
+        try:
+            await ctx.bot.send_message(uid, text, parse_mode=HTML)
+            known_users.add(uid)
+            return True
+        except Forbidden:
+            known_users.discard(uid)
+            return False
+        except TelegramError:
+            return uid in known_users
+    except Forbidden:
+        known_users.discard(uid)  # blocked the bot, or never started it
         return False
+    except TelegramError:  # BadRequest "chat not found", timeout, network...
+        return uid in known_users
 
 
 def start_dm_kb(ctx):
@@ -6626,6 +6682,7 @@ def main():
     app.add_handler(CommandHandler("ban", ban_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
     app.add_handler(CommandHandler("banlist", banlist_cmd))
+    app.add_handler(CommandHandler("check", check_cmd))
     if auction_mode:  # registered first so its DM registration conversation wins while active
         auction_mode.BACKUP_SOON = backup_soon  # registrations are pushed to the Telegram backup right away
         auction_mode.register(app, OWNER_IDS, in_auction,

@@ -2845,7 +2845,8 @@ async def _start_engine(ctx, t, m):
         tm = t["teams"][m[key]]
         xi = [tm["players"][i] for i in sorted(pk["sel"][key])]
         for pl in xi:
-            g.players[pl["uid"]] = B.Player(pl["uid"], pl["name"], batted=False, dm_ok=False)
+            g.players[pl["uid"]] = B.Player(pl["uid"], pl["name"], batted=False,
+                                            dm_ok=pl["uid"] in B.known_users)  # already pressed Start before
             if pl["uid"] > 0:
                 # user_game maps uid -> SET of chat ids (bot.py: ug_add / ug_chats), never a bare chat id
                 if any(c != chat and (c in B.tgames or c in B.games) for c in B.ug_chats(pl["uid"])):
@@ -2867,6 +2868,8 @@ async def _start_engine(ctx, t, m):
     async def _dm(uid, p):
         if uid < 0:
             return False
+        if p.dm_ok:  # already started the bot: no need to DM again, never ask them to Start twice
+            return True
         try:
             return bool(await B.dm_ready(ctx, uid, f"🏆 You're in the Playing XI · {t['name']} · Match {no}"))
         except Exception:
