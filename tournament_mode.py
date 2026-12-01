@@ -26,6 +26,13 @@ import html
 import logging
 import random
 import re
+import base64
+import hashlib
+import hmac
+import io
+import json
+import textwrap
+import unicodedata
 import zlib
 import time
 from datetime import datetime, timedelta, timezone
@@ -125,6 +132,8 @@ def register(app):
     app.add_handler(CommandHandler("schedule", schedule_cmd))
     app.add_handler(CommandHandler("fixtures", fixtures_cmd))
     app.add_handler(CommandHandler("predict", predict_cmd))
+    app.add_handler(CommandHandler("savetour", savetour_cmd))
+    app.add_handler(CommandHandler("restoretour", restoretour_cmd))
     app.add_handler(CommandHandler("remakeschedule", remakeschedule_cmd))
     app.add_handler(CommandHandler("clearallschedule", clearallschedule_cmd))
     app.add_handler(CommandHandler(["clearschedule", "clearfixture"], clearschedule_cmd))
@@ -148,14 +157,37 @@ def register(app):
     # inside a live tournament match /changecap is handled here; every other chat falls through to bot.py
     app.add_handler(CommandHandler("changecap", changecap_live,
                                    filters=filters.ChatType.GROUPS & _TourGame()))
+    app.job_queue.run_repeating(_flush_job, interval=2, first=2)
     app.job_queue.run_repeating(tick, interval=5, first=5, job_kwargs={"misfire_grace_time": 30, "coalesce": True})
 
 
-def _save():
+_SAVE = {"last": 0.0, "dirty": False}
+SAVE_GAP = 2.0  # seconds: changes inside this window are written together by the flush job
+
+
+def _write_db():
     try:
         B.STORE.save_json(DATA_KEY, DB)
+        _SAVE["last"], _SAVE["dirty"] = time.time(), False
     except Exception as e:
         print("[tournament] could not save:", e)
+
+
+def _save():
+    """Writes at once when the last write was a while ago; a burst of changes is written once by _flush_job."""
+    if time.time() - _SAVE["last"] >= SAVE_GAP:
+        _write_db()
+    else:
+        _SAVE["dirty"] = True
+
+
+def flush():
+    if _SAVE["dirty"]:
+        _write_db()
+
+
+async def _flush_job(ctx):
+    flush()
 
 
 class _Pending(filters.MessageFilter):
@@ -5131,6 +5163,270 @@ async def _settle_bets(ctx, t, m):
         await B.say_long(ctx, t["home"], head(f"🎰 M{m['no']} BET RESULTS") + body)
     except TelegramError:
         pass
+
+
+# ------------------------------------------------------------------ /savetour and /restoretour (PDF backup)
+SAVE_MARK, SAVE_END = b"%%TOURSAVE%%", b"%%END%%"
+
+
+def _save_key():
+    return hashlib.sha256(("toursave|" + str(getattr(B, "TOKEN", ""))).encode()).digest()
+
+
+def _pdf_text(s):
+    """The built-in PDF fonts only know plain ASCII: fancy letters are folded, emoji and other scripts dropped."""
+    s = unicodedata.normalize("NFKD", str(s))
+    return "".join(c for c in s if 32 <= ord(c) < 127)
+
+
+def _pdf_esc(s):
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _make_pdf(lines, payload, footer):
+    """Tiny dependency-free PDF writer. lines = [(style, text)], style h/s/t/m. payload is hidden inside the file."""
+    W, H, M = 595, 842, 40
+    fonts = {"h": ("F2", 15, 22, 70), "s": ("F2", 11, 17, 95), "t": ("F1", 9.5, 13, 105), "m": ("F3", 8.5, 11, 100)}
+    pages, cur, y = [], [], H - M
+    for style, text in lines:
+        f, size, lead, width = fonts[style]
+        for part in (textwrap.wrap(_pdf_text(text), width, subsequent_indent="  ") or [""]):
+            if y < M + 20:
+                pages.append(cur)
+                cur, y = [], H - M
+            cur.append(f"BT /{f} {size} Tf {M} {y} Td ({_pdf_esc(part)}) Tj ET")
+            y -= lead
+    pages.append(cur)
+    objs = {}
+    n_pages = len(pages)
+    first_page = 7
+    kids = " ".join(f"{first_page + 2 * i} 0 R" for i in range(n_pages))
+    objs[1] = b"<< /Type /Catalog /Pages 2 0 R /TourSave 6 0 R >>"
+    objs[2] = f"<< /Type /Pages /Kids [{kids}] /Count {n_pages} >>".encode()
+    for i, name in enumerate(("Helvetica", "Helvetica-Bold", "Courier")):
+        objs[3 + i] = f"<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>".encode()
+    objs[6] = b"<< /Length %d >>\nstream\n" % len(payload) + payload + b"\nendstream"
+    for i, ops in enumerate(pages):
+        ops = ops + [f"BT /F1 8 Tf {M} 22 Td ({_pdf_esc(_pdf_text(footer))} - page {i + 1}/{n_pages}) Tj ET"]
+        body = "\n".join(ops).encode("latin-1")
+        pg, ct = first_page + 2 * i, first_page + 2 * i + 1
+        objs[pg] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Contents {ct} 0 R "
+                    f"/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> >>").encode()
+        objs[ct] = b"<< /Length %d >>\nstream\n" % len(body) + body + b"\nendstream"
+    out = bytearray(b"%PDF-1.4\n")
+    offs = {}
+    for no in sorted(objs):
+        offs[no] = len(out)
+        out += b"%d 0 obj\n" % no + objs[no] + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for no in sorted(objs):
+        out += b"%010d 00000 n \n" % offs[no]
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def _save_lines(t):
+    tz = t["rules"].get("tz", "Asia/Kolkata")
+    L = [("h", f"TOURNAMENT SAVE - {t['name']}"),
+         ("t", f"Code: {t['id']}   Host: {t.get('host_name', '')}   Phase: {t.get('phase', '')}   "
+               f"Saved: {datetime.now(_tz(tz)).strftime('%d %b %Y %I:%M %p')} ({tz})"),
+         ("t", "To continue after a reset: send this PDF to the group, reply to it with /restoretour. Finished matches "
+               "stay finished; matches that were being played go back to 'not scheduled'."),
+         ("t", "Keep the PDF safe - the full tournament data is stored inside it."), ("t", ""),
+         ("s", "RULES"), ("t", "  ".join(f"{k}={v}" for k, v in t["rules"].items())), ("t", "")]
+    L.append(("s", "TEAMS & SQUADS"))
+    for tm in t["teams"].values():
+        names = {p.get("uid"): p.get("name") for p in tm.get("players", [])}
+        cap = names.get(tm.get("cap")) or "-"
+        vc = names.get(tm.get("vc")) or "-"
+        L.append(("t", f"{tm['name']} [{tm.get('code', '')}]  group {tm.get('group') or '-'}  C: {cap}  VC: {vc}"))
+        L.append(("t", "   " + ", ".join(str(p.get("name") or p.get("uid")) for p in tm.get("players", []))))
+    L.append(("t", ""))
+    L.append(("s", "POINTS TABLE"))
+    for stage in ("group", "super"):
+        groups = ({"SUPER": t.get("super", {}).get("teams", [])} if stage == "super" else t.get("groups", {}))
+        for gname, tids in groups.items():
+            if not tids:
+                continue
+            L.append(("t", f"{'Super' if stage == 'super' else 'Group'} {gname}"))
+            L.append(("m", f"{'Team':<16}{'P':>3}{'W':>3}{'L':>3}{'T':>3}{'Pts':>5}{'NRR':>8}"))
+            for r in ranked(t, tids, stage):
+                L.append(("m", f"{t['teams'][r['tid']]['name'][:16]:<16}{r['p']:>3}{r['w']:>3}{r['l']:>3}{r['t']:>3}"
+                               f"{r['pts']:>5}{r['nrr']:>+8.2f}"))
+    L.append(("t", ""))
+    L.append(("s", "MATCHES"))
+    for m in t["matches"]:
+        when = f"{fmt_ts(m['ts'], tz)} @ {_vtitle(t, m['venue'])}" if m.get("ts") else "not scheduled"
+        res = (m.get("res") or {}).get("text") if m["status"] == "done" else ""
+        stage = PO_LABEL.get(m.get("stage"), None) or f"Grp {m.get('group', '')}"
+        L.append(("t", f"M{m['no']} [{stage}] {_tname(t, m['a'])} vs {_tname(t, m['b'])} | {m['status']} | {when}"
+                       + (f" | {res}" if res else "")))
+    nb = sum(len(v) for v in (t.get("bets") or {}).values())
+    if nb:
+        L += [("t", ""), ("t", f"Open /predict bets stored: {nb}")]
+    return L
+
+
+def _build_save_pdf(t):
+    live = {}
+    try:
+        snap = (B.STORE.load_json(B.LIVE_TEAM_MATCH_KEY, {}) or {}).get("matches") or {}
+        live = {c: r for c, r in snap.items() if isinstance(r, dict) and (r.get("tour") or [None])[0] == t["id"]}
+    except Exception:
+        pass
+    raw = json.dumps({"v": 2, "saved": time.time(), "tour": t, "live": live}, separators=(",", ":")).encode()
+    z = zlib.compress(raw, 9)
+    sig = hmac.new(_save_key(), z, hashlib.sha256).hexdigest().encode()
+    payload = SAVE_MARK + sig + b"." + base64.b64encode(z) + SAVE_END
+    return _make_pdf(_save_lines(t), payload, f"Tournament {t['id']} save")
+
+
+def _read_save(data):
+    """-> the saved tournament dict, or raises ValueError with a message for the user."""
+    mt = re.search(re.escape(SAVE_MARK) + rb"([0-9a-f]{64})\.([A-Za-z0-9+/=]+)" + re.escape(SAVE_END), data)
+    if not mt:
+        raise ValueError("This PDF has no tournament data. Use the PDF made by /savetour.")
+    z = base64.b64decode(mt.group(2))
+    good = hmac.new(_save_key(), z, hashlib.sha256).hexdigest().encode()
+    if not hmac.compare_digest(good, mt.group(1)):
+        raise ValueError("This save was not made by this bot (or the bot token has changed), so I can't trust it.")
+    try:
+        saved = json.loads(zlib.decompress(z))
+        tour = saved["tour"]
+        tour["teams"], tour["matches"], tour["rules"], tour["name"]
+    except Exception:
+        raise ValueError("The tournament data inside this PDF is damaged.")
+    tour["_live"] = saved.get("live") or {}  # snapshots of matches that were being played (v2 saves)
+    return tour
+
+
+def _save_target(update, ctx):
+    """-> (tournament, error) for /savetour [Tour_Code]."""
+    args = list(ctx.args)
+    if args and args[0].lstrip("#").isdigit() and len(args[0].lstrip("#")) < 6:
+        t = _tour(int(args[0].lstrip("#")))
+        return (t, None) if t else (None, f"There's no tournament with the code {args[0]}.")
+    t = _host_tour(update) or _read_tour(update)
+    return (t, None) if t else (None, "Tell me which tournament: /savetour [Tour_Code]")
+
+
+async def savetour_cmd(update, ctx):
+    """/savetour [Tour_Code] - host / sudo: sends a PDF with everything about the tournament (and a hidden backup)."""
+    msg, user = update.message, update.effective_user
+    t, err = _save_target(update, ctx)
+    if err:
+        await msg.reply_text(err)
+        return
+    if not _can_edit(t, user.id):
+        await msg.reply_text("Only the tournament host or a sudo user can save the tournament.")
+        return
+    try:
+        pdf = _build_save_pdf(t)
+    except Exception as e:
+        print("[tournament] savetour failed:", e)
+        await msg.reply_text("Sorry, I couldn't build the PDF.")
+        return
+    slug = re.sub(r"[^a-z0-9]+", "_", _pdf_text(t["name"]).lower()).strip("_") or "tournament"
+    await msg.reply_document(document=pdf, filename=f"tour_{t['id']}_{slug}.pdf", parse_mode=B.HTML,
+                             caption=head(f"💾 {esc(t['name']).upper()}") +
+                             f"Code <code>{t['id']}</code> · saved just now\n"
+                             "If the bot is ever reset, send this PDF to the group and <b>reply to it</b> with "
+                             "<code>/restoretour</code> to carry on from where you left.")
+
+
+async def restoretour_cmd(update, ctx):
+    """/restoretour - reply to a /savetour PDF: brings the tournament back and carries on from where it was left."""
+    msg, user = update.message, update.effective_user
+    rep = msg.reply_to_message
+    doc = rep.document if rep else None
+    if not doc:
+        await _reply(msg, "Reply to the PDF made by <code>/savetour</code> with <code>/restoretour</code>.")
+        return
+    if (doc.file_size or 0) > 15 * 1024 * 1024:
+        await msg.reply_text("That file is too big to be a tournament save.")
+        return
+    try:
+        f = await doc.get_file()
+        data = bytes(await f.download_as_bytearray())
+        st = _read_save(data)
+    except ValueError as e:
+        await msg.reply_text(f"❌ {e}")
+        return
+    except TelegramError:
+        await msg.reply_text("❌ I couldn't download that file. Try again.")
+        return
+    if not (user.id == st.get("host_id") or user.id in st.get("cohosts", ()) or _is_sudo(user.id)
+            or user.id in B.OWNER_IDS):
+        await msg.reply_text("Only the tournament's host (or a sudo user) can restore it.")
+        return
+    tid = int(st["id"])
+    moved = str(tid) in DB["items"]
+    if moved:
+        tid = DB["seq"] + 1
+        while str(tid) in DB["items"]:
+            tid += 1
+    DB["seq"] = max(DB["seq"], tid)
+    st["id"] = tid
+    if update.effective_chat.type in ("group", "supergroup"):
+        st["home"] = update.effective_chat.id
+    now = time.time()
+    live = st.pop("_live", {})
+    reset, kept, done, resumed = [], 0, 0, []
+    for m in st["matches"]:
+        snap = live.get(str(m.get("venue"))) if m["status"] == "live" else None
+        if (snap and not moved and m.get("venue") not in B.tgames and m.get("venue") not in B.games
+                and (snap.get("tour") or [None, None])[1] == m["no"]):
+            resumed.append(m)  # keeps its status; the engine state comes back from the snapshot below
+        elif m["status"] == "done":
+            done += 1
+        elif m["status"] in ("lineup", "live") or (m["status"] == "scheduled" and (m.get("ts") or 0) <= now):
+            m["res"] = m["card"] = None
+            m["ts"] = m["venue"] = None
+            m["status"] = "pending"
+            for k in [k for k in m if k.startswith("rem")] + ["late", "short", "cfg", "gone", "tbusy"]:
+                m.pop(k, None)
+            reset.append(m["no"])
+        elif m["status"] == "scheduled":
+            kept += 1
+    DB["items"][str(tid)] = st
+    _save()
+    back = []
+    if resumed:
+        try:
+            cur = B.STORE.load_json(B.LIVE_TEAM_MATCH_KEY, {}) or {}
+            ms = dict(cur.get("matches") or {}) if isinstance(cur, dict) else {}
+            for m in resumed:
+                ms[str(m["venue"])] = live[str(m["venue"])]
+            B.STORE.save_json(B.LIVE_TEAM_MATCH_KEY, {"version": B.LIVE_TEAM_MATCH_VERSION, "updated_at": time.time(),
+                                                      "matches": ms})
+            B._LIVE_CACHE, B._LIVE_LAST["blob"] = None, None  # the saved snapshots changed under the cache
+            B._restore_live_team_matches()
+            for m in resumed:
+                g = B.tgames.get(m["venue"])
+                if g and g.tour == (tid, m["no"]):
+                    await B._rearm_team_match(ctx, g)
+                    back.append(m["no"])
+                else:  # the snapshot could not be loaded: treat it like an unplayed match
+                    _reset_match(st, m)
+                    reset.append(m["no"])
+        except Exception as e:
+            print("[tournament] live resume failed:", e)
+            for m in resumed:
+                if m["no"] not in back:
+                    _reset_match(st, m)
+                    reset.append(m["no"])
+        _save()
+    lines = [f"🏆 <b>{esc(st['name'])}</b> · code <code>{tid}</code>"
+             + (" (the old code was taken, so it has a new one)" if moved else ""),
+             f"✅ {done} match(es) already finished · 📅 {kept} still scheduled"]
+    if back:
+        lines.append("▶️ Resumed from the exact ball: " + ", ".join(f"M{n}" for n in back))
+    if reset:
+        lines.append("♻️ Back to <b>not scheduled</b>: " + ", ".join(f"M{n}" for n in reset)
+                     + "\nSet a new date, time & venue in /hpanel → Schedule.")
+    lines.append("⚠️ Make sure the bot is still an admin in the venue groups.")
+    await _reply(msg, head("💾 TOURNAMENT RESTORED") + "\n".join(lines))
 
 
 async def on_finish(ctx, g, winner, inn):

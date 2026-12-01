@@ -762,6 +762,12 @@ async def _final_flush(app):
     except Exception:
         pass
     try:
+        persist_live_team_matches(force=True)
+        import tournament_mode
+        tournament_mode.flush()
+    except Exception:
+        pass
+    try:
         if auction_mode:
             auction_mode.save_auctions(force=True)
         import types
@@ -780,6 +786,10 @@ async def full_backup(ctx, force=False):
                   "cash and stats will be LOST when the host wipes the disk. Set MONGO_URI, or make sure "
                   "the owner has started the bot in DM." % (BACKUP_OK, BACKUP_CHAT_ID))
         return  # (with MongoDB there is nothing to zip: the data is already in the database)
+    if not force and any(g.tour for g in tgames.values()):
+        if time.time() - _BK.get("last_live", 0) < 900:
+            return  # a tournament match is live: building/uploading the zip would stall it, so max once per 15 min
+        _BK["last_live"] = time.time()
     try:
         from telegram import InputMediaDocument
         db.commit()
@@ -3029,16 +3039,23 @@ def _live_json_value(value):
     return None
 
 
-def persist_live_team_matches():
+_LIVE_CACHE = None            # chat_id (str) -> last saved snapshot; None = not read from the store yet
+_LIVE_LAST = {"t": 0.0, "blob": None}
+LIVE_MIN_GAP = 2.0           # seconds between two database writes of the live matches
+
+
+def persist_live_team_matches(force=False):
     """Persist only committed, non-busy tournament match states.
 
     While a ball is being resolved, the last committed snapshot is retained. A restart
     therefore rolls back an uncommitted ball instead of restoring half-mutated state.
     """
+    global _LIVE_CACHE
     try:
-        previous = STORE.load_json(LIVE_TEAM_MATCH_KEY, {})
-        saved = dict(previous) if isinstance(previous, dict) else {}
-        matches = dict(saved.get("matches") or {})
+        if _LIVE_CACHE is None:  # read the saved snapshots once; later calls reuse them instead of hitting the database
+            previous = STORE.load_json(LIVE_TEAM_MATCH_KEY, {})
+            _LIVE_CACHE = dict((previous.get("matches") or {})) if isinstance(previous, dict) else {}
+        matches = dict(_LIVE_CACHE)
         for chat_id, g in list(tgames.items()):
             if not g.tour:
                 continue
@@ -3065,11 +3082,19 @@ def persist_live_team_matches():
         for cid in list(matches):
             if cid not in active_ids:
                 matches.pop(cid, None)
+        _LIVE_CACHE = matches
+        blob = json.dumps(matches, sort_keys=True, default=str)
+        now = time.time()
+        if blob == _LIVE_LAST["blob"]:
+            return  # nothing changed since the last write
+        if not force and now - _LIVE_LAST["t"] < LIVE_MIN_GAP:
+            return  # too soon: the 5-second job writes it a moment later
         STORE.save_json(LIVE_TEAM_MATCH_KEY, {
             "version": LIVE_TEAM_MATCH_VERSION,
-            "updated_at": time.time(),
+            "updated_at": now,
             "matches": matches,
         })
+        _LIVE_LAST["t"], _LIVE_LAST["blob"] = now, blob
     except Exception:
         logging.getLogger("cricket").exception("Could not persist live tournament matches")
 
@@ -3135,6 +3160,51 @@ def _restore_live_team_matches():
         return 0
 
 
+async def _rearm_team_match(ctx, g):
+    """Sends the prompt the match is waiting for again (toss, pick batter/bowler, next ball). No ball is replayed."""
+    if g.state in ("overs", "toss_call"):
+        await begin_toss(ctx, g)
+    elif g.state == "toss_choice":
+        cap = g.players[g.captains[g.toss_winner]]
+        ctx.application.create_task(_toss_ask(ctx, g, cap))
+    elif g.state in ("pick_bat", "pick_bowl"):
+        await advance(ctx, g)
+    elif g.state == "await_bowl":
+        await call_tbowl(ctx, g)
+    elif g.state == "await_bat":
+        await call_tbat(ctx, g)
+
+
+async def resumematch_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/resumematch - host / sudo: wakes up a tournament match that stopped, from the exact ball it was at."""
+    msg, user = update.message, update.effective_user
+    chat_id = msg.chat_id
+    g = tgames.get(chat_id)
+    if not g and chat_id not in games:
+        _restore_live_team_matches()  # the in-memory match is gone: bring it back from the saved snapshot
+        g = tgames.get(chat_id)
+    if not g or not g.tour:
+        return await msg.reply_text("There is no tournament match to resume in this group.")
+    import tournament_mode as tmod
+    t = tmod._tour(g.tour[0])
+    if not (t and tmod._can_edit(t, user.id)):
+        return await msg.reply_text("Only the tournament host or a sudo user can resume a match.")
+    if g.resolving:
+        return await msg.reply_text("A ball is being processed right now - wait a few seconds and try again.")
+    try:
+        if g.state == "busy":
+            g.__dict__["busy_since"] = 0  # make the watchdog treat it as stuck and recover it now
+            await _busy_state_watchdog(ctx)
+        else:
+            await _rearm_team_match(ctx, g)
+    except Exception:
+        logging.getLogger("cricket").exception("Manual resume failed (chat=%s, state=%s)", chat_id, g.state)
+        return await msg.reply_text("❌ I couldn't resume it. Use /endgame, then /resetmatch to start the match again.")
+    persist_live_team_matches()
+    await msg.reply_text(f"▶️ Match resumed from where it stopped ({g.balls} ball(s) in innings {g.innings}). "
+                         "If the buttons were already showing, use the newest ones.")
+
+
 async def _recover_live_team_matches(ctx):
     """Recreate prompts and countdowns after restart; no ball is replayed automatically."""
     recovered = 0
@@ -3142,17 +3212,7 @@ async def _recover_live_team_matches(ctx):
         if not g.tour:
             continue
         try:
-            if g.state in ("overs", "toss_call"):
-                await begin_toss(ctx, g)
-            elif g.state == "toss_choice":
-                cap = g.players[g.captains[g.toss_winner]]
-                ctx.application.create_task(_toss_ask(ctx, g, cap))
-            elif g.state in ("pick_bat", "pick_bowl"):
-                await advance(ctx, g)
-            elif g.state == "await_bowl":
-                await call_tbowl(ctx, g)
-            elif g.state == "await_bat":
-                await call_tbat(ctx, g)
+            await _rearm_team_match(ctx, g)
             recovered += 1
         except Exception:
             logging.getLogger("cricket").exception(
@@ -6519,6 +6579,7 @@ def main():
     app.add_handler(CommandHandler("joingame", joingame, filters=grp))
     app.add_handler(CommandHandler("forcestart", forcestart, filters=grp))
     app.add_handler(CommandHandler("endgame", endgame, filters=grp))
+    app.add_handler(CommandHandler("resumematch", resumematch_cmd, filters=grp))
     app.add_handler(CallbackQueryHandler(endgame_cb, pattern=r"^eg:(yes|no):\d+$"))
     app.add_handler(CallbackQueryHandler(
         menu_cb, pattern=r"^(mode|spell|gm|cancel|back|other|mc|soon|auction|help)(:|$)"))
