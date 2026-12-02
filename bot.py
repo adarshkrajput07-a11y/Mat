@@ -396,20 +396,20 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
 
 
 def menu_kb(uid: int):
-    rows = [[Btn("🧍 Solo", callback_data="mode:solo"),
-             Btn("👥 Team", callback_data="mode:team")],
-            [Btn("🔨 Auction", callback_data="auction:start"),
+    rows = [[Btn("🏏 Solo", callback_data="mode:solo"),
+             Btn("🤝 Team", callback_data="mode:team")],
+            [Btn("💰 Auction", callback_data="auction:start"),
              Btn("🏆 Tournament", callback_data="tour:new")]]
-    rows.append([Btn("📖 Commands", callback_data="help:open"),
-                 Btn("❌ Cancel", callback_data=f"mc:{uid}")])
+    rows.append([Btn("📚 Commands", callback_data="help:open"),
+                 Btn("✖️ Cancel", callback_data=f"mc:{uid}")])
     return Markup(rows)
 
 
 SPELL_KB = Markup([[Btn("⚡ 3 Balls", callback_data="spell:3"),
                     Btn("⚡ 6 Balls", callback_data="spell:6")],
-                   [Btn("❌ Cancel", callback_data="cancel")]])
-MODE_KB = Markup([[Btn("🛡 Spam-Free", callback_data="gm:spam"),
-                   Btn("⚔️ Normal", callback_data="gm:normal")],
+                   [Btn("✖️ Cancel", callback_data="cancel")]])
+MODE_KB = Markup([[Btn("🛡️ Spam-Free Mode", callback_data="gm:spam"),
+                   Btn("⚔️ Normal Mode", callback_data="gm:normal")],
                   [Btn("⬅️ Back", callback_data="back")]])
 
 
@@ -511,7 +511,7 @@ async def gc_markup(ctx, chat_id: int):
     mid = CALL_MSG.get(chat_id)
     jump = "/c/" in base or not ("/+" in base or "joinchat" in base)  # invite links can't take a message id
     url = f"{base}/{mid}" if mid and jump else base
-    return Markup([[Btn("↩️ Return to GC", url=url)]])
+    return Markup([[Btn("↩️ Return to Group", url=url)]])
 
 
 KEEP_ALL_MESSAGES = True  # True = the bot never deletes its own messages during a match
@@ -674,7 +674,7 @@ async def setplayzone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/setchannel <link | @channel> - owner: the 📢 Channel button on the welcome message."""
-    await _set_zone_link(update, ctx, "channel", "📢 Channel", "setchannel", False)
+    await _set_zone_link(update, ctx, "channel", "📣 Channel", "setchannel", False)
 
 
 async def addfile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1764,7 +1764,7 @@ async def join_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Forbidden:
         await msg.reply_text(
             "Start me in DM first, then send /join again 👇",
-            reply_markup=Markup([[Btn("Start bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]]))
+            reply_markup=Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]]))
         return
     g.join_requests[user.id] = user.full_name
     kb = Markup([[Btn("✅ Accept", callback_data=f"jn:yes:{user.id}"),
@@ -2083,7 +2083,7 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("No recipients saved yet.")
         return
     pending_bc[update.effective_user.id] = (ids, payload)
-    kb = Markup([[Btn("✅ Send", callback_data="bc:yes"), Btn("❌ Cancel", callback_data="bc:no")]])
+    kb = Markup([[Btn("✅ Send", callback_data="bc:yes"), Btn("✖️ Cancel", callback_data="bc:no")]])
     await msg.reply_text(
         f"📣 <b>Broadcast preview</b>\nTarget: <b>{target}</b>\n"
         f"Recipients: <b>{len(ids)}</b> (👤 {len(users)} · 💬 {len(groups)})\n\nSend it now?",
@@ -2211,6 +2211,46 @@ def pick_bowler(g):
 
 
 # ---------- start & menus ----------
+async def seticon_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner: /seticon playzone <premium emoji>  -> that button label gets the premium emoji as its icon."""
+    msg = update.effective_message
+    if not update.effective_user or update.effective_user.id not in OWNER_IDS:
+        return
+    text = msg.text or ""
+    ents = [e for e in (msg.entities or []) if e.type == "custom_emoji" and e.custom_emoji_id]
+    key = text[len(text.split()[0]):ents[0].offset].strip() if ents else ""
+    if not ents or not key:
+        await msg.reply_text("Usage: <code>/seticon playzone</code> + one premium emoji.\n"
+                             "The word must be part of the button text (playzone, channel, registration, "
+                             "add to group, support, solo, team, auction, tournament, commands...).",
+                             parse_mode=HTML)
+        return
+    import styled_buttons
+    styled_buttons.set_icon(key, ents[0].custom_emoji_id)
+    on = ""
+    await msg.reply_text(f"✅ Icon saved for <b>{html.escape(key)}</b>. Send /start to see it.{on}",
+                         parse_mode=HTML)
+
+
+async def emojiid_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Send /emojiid + premium emoji (or reply to a message with them) to get their ids for button_icons.json."""
+    msg = update.effective_message
+    found = []
+    for m in (msg, msg.reply_to_message):
+        if not m:
+            continue
+        text = m.text or m.caption or ""
+        for e in (m.entities or m.caption_entities or []):
+            if e.type == "custom_emoji" and e.custom_emoji_id:
+                found.append((text[e.offset:e.offset + e.length], e.custom_emoji_id))
+    if not found:
+        await msg.reply_text("Send <code>/emojiid</code> followed by premium emoji (or reply to a message "
+                             "that has them) and I will give you their ids.", parse_mode=HTML)
+        return
+    await msg.reply_text("\n".join(f"{html.escape(ch)} <code>{cid}</code>" for ch, cid in found),
+                         parse_mode=HTML)
+
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == ChatType.PRIVATE:
         uid = update.effective_user.id
@@ -2224,11 +2264,11 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         add_url = f"https://t.me/{ctx.bot.username}?startgroup=true"
         pz, chl = playzone_link(), channel_link()
         kb = Markup([
-            [Btn("🏟 Playzone", url=pz) if pz else Btn("🏟 Playzone", callback_data="noop"),
-             Btn("📢 Channel", url=chl) if chl else Btn("📢 Channel", callback_data="noop")],
-            [Btn("📝 Player Registration", callback_data="reg:start")],
-            [Btn("➕ Add to Group", url=add_url)],
-            [Btn("🛟 Contact Support", url=SUPPORT_URL)],
+            [Btn("🎮 Playzone", url=pz) if pz else Btn("🎮 Playzone", callback_data="noop"),
+             Btn("📣 Channel", url=chl) if chl else Btn("📣 Channel", callback_data="noop")],
+            [Btn("🪪 Player Registration", callback_data="reg:start")],
+            [Btn("🚀 Add to Group", url=add_url)],
+            [Btn("🎧 Contact Support", url=SUPPORT_URL)],
         ])
         await say_media(
             ctx, update.effective_chat.id, "welcome",
@@ -2416,7 +2456,7 @@ async def joingame(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not dm_ok:
         text += ("\n⚠️ Tap the button and press <b>Start</b> so I can DM you "
                  "when it's your turn to bowl.")
-        kb = Markup([[Btn("▶️ Start bot in DM",
+        kb = Markup([[Btn("💬 Start Bot in DM",
                           url=f"https://t.me/{ctx.bot.username}?start=register")]])
     await update.message.reply_text(text, reply_markup=kb, parse_mode=HTML)
 
@@ -2471,7 +2511,7 @@ async def endgame(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "<b>『 🛑 END THE MATCH? 』</b>\n" + LINE + "\n"
         "Press <b>Continue</b> to end the match for everyone, or <b>Cancel</b> to keep playing.",
         reply_markup=Markup([[Btn("✅ Continue", callback_data=f"eg:yes:{id(m)}"),
-                              Btn("❌ Cancel", callback_data=f"eg:no:{id(m)}")]]),
+                              Btn("✖️ Cancel", callback_data=f"eg:no:{id(m)}")]]),
         parse_mode=HTML)
 
 
@@ -2556,7 +2596,7 @@ async def call_bowl(ctx, g: Game):
         await say_media_tmp(ctx, g.chat_id, "bowling_call",
                   f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n{nm(bowler)} · "
                   f"{ball_label(g)}\n" + ("Bowling..." if ai_bowls else "Send your delivery in DM"),
-                  None if ai_bowls else Markup([[Btn("⚾ Deliver Bowl", url=dm_url)]]),
+                  None if ai_bowls else Markup([[Btn("🎯 Deliver Bowl", url=dm_url)]]),
                   tag="bowl")
     except Exception:  # e.g. a flood limit: still start the timer below so the match can't freeze
         logging.getLogger("cricket").exception("could not post the bowling call in %s", g.chat_id)
@@ -2971,7 +3011,7 @@ async def finish(ctx, g: Game):
     cleanup(ctx, g)
     await say(ctx, g.chat_id, text,
               Markup([[Btn("🔄 Play Again", callback_data=again),
-                       Btn("🎮 Other Modes", callback_data="other")]]))
+                       Btn("🎮 More Modes", callback_data="other")]]))
 
 
 # =====================================================================
@@ -2996,16 +3036,16 @@ LOBBY_WARN = {
     5: "⚠️ <b>5 SECONDS REMAINING!</b> Locking teams now!",
 }
 HOST_TEXT = "<b>『 👑 HOST SELECTION 』</b>\n" + LINE + "\nClaim the match host seat 👇"
-HOST_KB = Markup([[Btn("👑 I am Host", callback_data="t:host"),
-                   Btn("❌ Cancel", callback_data="t:cancel")]])
-TMODE_KB = Markup([[Btn("🛡 Spam-Free", callback_data="t:gm:spam"),
-                    Btn("⚔️ Normal", callback_data="t:gm:normal")],
+HOST_KB = Markup([[Btn("👑 I'm the Host", callback_data="t:host"),
+                   Btn("✖️ Cancel", callback_data="t:cancel")]])
+TMODE_KB = Markup([[Btn("🛡️ Spam-Free Mode", callback_data="t:gm:spam"),
+                    Btn("⚔️ Normal Mode", callback_data="t:gm:normal")],
                    [Btn("⬅️ Back", callback_data="t:back")]])
 TEAM_KB = Markup([[Btn("🔴 Join Team A", callback_data="t:join:A"),
                    Btn("🔵 Join Team B", callback_data="t:join:B")],
                   [Btn("🚪 Leave Lobby", callback_data="t:leave")]])
-CAP_KB = Markup([[Btn("🎖 Captain · Team A", callback_data="t:cap:A"),
-                  Btn("🎖 Captain · Team B", callback_data="t:cap:B")]])
+CAP_KB = Markup([[Btn("🎖️ Captain · Team A", callback_data="t:cap:A"),
+                  Btn("🎖️ Captain · Team B", callback_data="t:cap:B")]])
 
 
 @dataclass
@@ -3723,7 +3763,7 @@ async def dm_ready(ctx, uid: int, text: str) -> bool:
 
 
 def start_dm_kb(ctx):
-    return Markup([[Btn("▶️ Start bot in DM",
+    return Markup([[Btn("💬 Start Bot in DM",
                         url=f"https://t.me/{ctx.bot.username}?start=register")]])
 
 
@@ -3857,7 +3897,7 @@ def _tour_impact_check(g, tour, ir, side):
 def _impact_out_kb(g, side, ir):
     rows = [[Btn(f"❌ OUT · {g.players[u].name}", callback_data=f"impact:o:{g.chat_id}:{u}")]
             for u in _impact_replaceable(g, side, ir["who"])]
-    rows.append([Btn("✖ Cancel", callback_data=f"impact:n:{g.chat_id}")])
+    rows.append([Btn("✖️ Cancel", callback_data=f"impact:n:{g.chat_id}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -3896,8 +3936,8 @@ async def impact_flow_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         bench = _tour_bench(g, tour, side)
         rows = [[Btn(f"⚡ IN · {pl.get('name', 'Player')}",
                                       callback_data=f"impact:i:{g.chat_id}:{out_u}:{int(pl['uid'])}")] for pl in bench]
-        rows.append([Btn("⬅ Back", callback_data=f"impact:b:{g.chat_id}"),
-                     Btn("✖ Cancel", callback_data=f"impact:n:{g.chat_id}")])
+        rows.append([Btn("⬅️ Back", callback_data=f"impact:b:{g.chat_id}"),
+                     Btn("✖️ Cancel", callback_data=f"impact:n:{g.chat_id}")])
         await q.answer()
         await q.message.edit_text(_imp_card("SELECT", side, out=g.players[out_u].name,
                                             step="🔼 <b>Step 2/3</b> · Who comes IN?",
@@ -3917,8 +3957,8 @@ async def impact_flow_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     in_name = next(x.get("name", "Impact Player") for x in _tour_bench(g, tour, side) if int(x["uid"]) == in_u)
     if act == "i":  # step 3: confirm
         rows = [[Btn("✅ Confirm Impact", callback_data=f"impact:y:{g.chat_id}:{out_u}:{in_u}")],
-                [Btn("⬅ Back", callback_data=f"impact:o:{g.chat_id}:{out_u}"),
-                 Btn("✖ Cancel", callback_data=f"impact:n:{g.chat_id}")]]
+                [Btn("⬅️ Back", callback_data=f"impact:o:{g.chat_id}:{out_u}"),
+                 Btn("✖️ Cancel", callback_data=f"impact:n:{g.chat_id}")]]
         await q.answer()
         await q.message.edit_text(_imp_card("CONFIRM", side, step="✅ <b>Step 3/3</b> · Confirm the substitution?",
                                             inn=in_name, out=g.players[out_u].name),
@@ -3987,7 +4027,7 @@ async def _team_impact(update: Update, g, uid: int):
                         "in": tgt.id, "in_name": tgt.full_name}
     rows = [[Btn(f"❌ OUT · {g.players[u].name}", callback_data=f"impact:to:{g.chat_id}:{u}")]
             for u in _impact_replaceable(g, side, "any")]
-    rows.append([Btn("✖ Cancel", callback_data=f"impact:tn:{g.chat_id}")])
+    rows.append([Btn("✖️ Cancel", callback_data=f"impact:tn:{g.chat_id}")])
     used = getattr(g, "impact_count", {}).get(side, 0)
     await msg.reply_text(_imp_card("SELECT", side, inn=tgt.full_name,
                                    step="🔻 <b>Step 1/2</b> · Who is going OUT?",
@@ -4018,7 +4058,7 @@ async def impact_team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("Invalid substitution.", show_alert=True); return
     if act == "to":  # step 2: confirm
         rows = [[Btn("✅ Confirm Impact", callback_data=f"impact:ty:{g.chat_id}:{out_u}")],
-                [Btn("✖ Cancel", callback_data=f"impact:tn:{g.chat_id}")]]
+                [Btn("✖️ Cancel", callback_data=f"impact:tn:{g.chat_id}")]]
         await q.answer()
         await q.message.edit_text(_imp_card("CONFIRM", side, step="✅ <b>Step 2/2</b> · Confirm the substitution?",
                                             inn=in_name, out=g.players[out_u].name),
@@ -5185,7 +5225,7 @@ async def _toss_ask(ctx, g: TeamGame, cap):
     await say_tmp(ctx, g.chat_id,
                   f"{nm(cap)}, will you bat or bowl first? 👇\n⏳ Auto-bat in {CAPTAIN_SECONDS}s.",
                   Markup([[Btn("🏏 Bat", callback_data="t:opt:bat"),
-                           Btn("⚾ Bowl", callback_data="t:opt:bowl")]]), tag="toss")
+                           Btn("🎯 Bowl", callback_data="t:opt:bowl")]]), tag="toss")
     ctx.job_queue.run_once(t_toss_timeout, CAPTAIN_SECONDS, data=(g.chat_id, "toss_choice"),
                            name=f"ttoss:{g.chat_id}")
 
@@ -5467,7 +5507,7 @@ async def call_tbowl(ctx, g: TeamGame):
                     f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
                     f"<blockquote>⚾ {nm(bowler)} to {nm(bat)}\n🔢 Over {g.balls // 6 + 1}/{g.overs} · Ball {ball}/6</blockquote>"
                     f"📩 <i>Send your delivery in DM</i>",
-                    Markup([[Btn("⚾ Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
+                    Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     await dm_ready(ctx, bowler.uid,
                    f"📊 <b>LIVE MATCH</b>\n{where}\n"
@@ -5860,7 +5900,7 @@ async def t_finish(ctx, g: TeamGame):
         await say_long(ctx, g.chat_id, bet_txt)
     await say_long(ctx, g.chat_id, rewards,
                    None if g.tour else Markup([[Btn("🔄 Play Again", callback_data="t:again"),
-                                                Btn("🎮 Other Modes", callback_data="other")]]))
+                                                Btn("🎮 More Modes", callback_data="other")]]))
     if g.tour:  # tournament match: record the result, update the points table
         try:
             import tournament_mode
@@ -5895,7 +5935,7 @@ def duel_text(g: Game) -> str:
 
 
 def _start_dm_kb(ctx):
-    return Markup([[Btn("▶️ Start bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]])
+    return Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]])
 
 
 def running_blockers(chat_id: int, update=None) -> list:
@@ -5943,7 +5983,7 @@ async def duel_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ug_add(user.id, chat.id)
     games[chat.id] = g
     g.duel_msg = await say_media(ctx, chat.id, "duel", duel_text(g),
-                                 Markup([[Btn("Accept Challenge 🏆", callback_data="duel:accept")]]))
+                                 Markup([[Btn("⚔️ Accept Challenge", callback_data="duel:accept")]]))
     ctx.job_queue.run_once(duel_expire, DUEL_SECONDS, data=chat.id, name=f"duel:{chat.id}")
 
 
@@ -6070,7 +6110,7 @@ async def _duel_ask(ctx, g: Game, winner):
     await say_tmp(ctx, g.chat_id,
                   f"{nm(winner)}, will you bat or bowl first? 👇\n⏳ Auto-bat in {DUEL_TOSS_SECONDS}s.",
                   Markup([[Btn("🏏 Bat", callback_data="duel:opt:bat"),
-                           Btn("⚾ Bowl", callback_data="duel:opt:bowl")]]), tag="toss")
+                           Btn("🎯 Bowl", callback_data="duel:opt:bowl")]]), tag="toss")
     ctx.job_queue.run_once(duel_opt_timeout, DUEL_TOSS_SECONDS, data=g.chat_id,
                            name=f"duel:{g.chat_id}")
 
@@ -6713,6 +6753,8 @@ def main():
     except Exception as e:  # pragma: no cover - the bot works fine without it
         logging.getLogger("cricket").warning("Mini app not loaded: %s", e)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("emojiid", emojiid_cmd))
+    app.add_handler(CommandHandler("seticon", seticon_cmd))
     app.add_handler(CommandHandler("setplayzone", setplayzone))
     app.add_handler(CommandHandler("setchannel", setchannel))
     app.add_handler(CommandHandler("join", routed(join_cmd, auction_mode.join) if auction_mode else join_cmd,

@@ -446,7 +446,7 @@ async def _fill_links(ctx, t):
 async def _ask(ctx, chat_id, text, uid, st):
     st["ts"] = time.time()
     INPUT[(chat_id, uid)] = st
-    await B.say(ctx, chat_id, text, kb([[btn("❌ Cancel", "tour:wc")]]))
+    await B.say(ctx, chat_id, text, kb([[btn("✖️ Cancel", "tour:wc")]]))
 
 
 # ------------------------------------------------------------------ time helpers
@@ -837,7 +837,7 @@ async def _wiz_start(q, ctx):
     st = {"kind": "name", "w": {"home": chat.id, "host": user.id, "host_name": user.full_name,
                                 "teams": [], "venues": []}}
     await B.edit_any(q.message, head("🏆 NEW TOURNAMENT") + "Team matches only.\n\n"
-                     "<b>1/5</b> · Send the <b>tournament name</b>.", kb([[btn("❌ Cancel", "tour:wc")]]))
+                     "<b>1/5</b> · Send the <b>tournament name</b>.", kb([[btn("✖️ Cancel", "tour:wc")]]))
     st["ts"] = time.time()
     INPUT[(chat.id, user.id)] = st
 
@@ -876,7 +876,7 @@ async def _wiz_cb(q, ctx, p):
             await B.edit_any(q.message, head("📥 AUCTION SQUADS") +
                              "I couldn't read any squads from the saved auction data.\n\n"
                              f"<code>{esc(_shape(raw))}</code>\n\nUse manual import instead 👇",
-                             kb([[btn("✍️ Manual import", "tour:imp:man")]]))
+                             kb([[btn("✍️ Manual Import", "tour:imp:man")]]))
             return
         st["kind"], st["sq"] = "squads", {"list": squads, "sel": []}
         await B.edit_any(q.message, *_sq_view(st))
@@ -933,8 +933,8 @@ def _sq_view(st):
             row = []
     if row:
         rows.append(row)
-    rows.append([btn("☑️ Select all", "tour:sqall"), btn(f"📥 Import ({len(sq['sel'])})", "tour:sqgo")])
-    rows.append([btn("✍️ Manual instead", "tour:imp:man"), btn("❌ Cancel", "tour:wc")])
+    rows.append([btn("☑️ Select All", "tour:sqall"), btn(f"📥 Import ({len(sq['sel'])})", "tour:sqgo")])
+    rows.append([btn("✍️ Enter Manually", "tour:imp:man"), btn("✖️ Cancel", "tour:wc")])
     text = (head("📥 AUCTION SQUADS") + f"Pick up to <b>{remaining}</b> team(s) to import.\n"
             "Captain = manager, VC = vice-captain from the auction.")
     return text, kb(rows)
@@ -953,9 +953,9 @@ async def _ask_import(ctx, chat_id, uid, st):
     st["kind"], st["ts"] = "choose", time.time()
     await B.say(ctx, chat_id, head("📥 IMPORT TEAMS") + f"<b>4/5</b> · {len(w['teams'])} of {w['n']} teams added.\n"
                 "How do you want to import the next team(s)?",
-                kb([[btn("📥 From Auction squads", "tour:imp:auc"), btn("✍️ Manual", "tour:imp:man")],
-                    [btn("🆕 I'll use /addteam", "tour:imp:cmd")],
-                    [btn("❌ Cancel", "tour:wc")]]))
+                kb([[btn("📥 From Auction Squads", "tour:imp:auc"), btn("✍️ Manual", "tour:imp:man")],
+                    [btn("🆕 I'll Use /addteam", "tour:imp:cmd")],
+                    [btn("✖️ Cancel", "tour:wc")]]))
 
 
 async def _after_import(ctx, chat_id, uid, st):
@@ -1113,7 +1113,7 @@ async def _w_team(update, ctx, st, text):
                          f"© {team['players'][0]['name']} · VC {team['players'][1]['name']}")
     st["ts"] = time.time()
     if len(w["teams"]) < w["n"]:
-        await B.say(ctx, msg.chat_id, _team_prompt(w), kb([[btn("❌ Cancel", "tour:wc")]]))
+        await B.say(ctx, msg.chat_id, _team_prompt(w), kb([[btn("✖️ Cancel", "tour:wc")]]))
         return
     await _after_import(ctx, msg.chat_id, msg.from_user.id, st)
 
@@ -1199,14 +1199,14 @@ def screen_panel(t):
             f"{'🛡 Spam-Free' if r['spam_free'] else '⚔️ Normal'} · 🌍 {esc(r['tz'])}")
     i = t["id"]
     rows = [
-        [btn("🏟 Venues", f"tour:v:{i}"), btn("📅 Schedule", f"tour:s:{i}:0")],
-        [btn("📋 Fixtures", f"tour:f:{i}"), btn("📊 Points table", f"tour:t:{i}")],
-        [btn("⚡ Auto-schedule", f"tour:au:{i}"), btn("⚙️ Rules", f"tour:r:{i}")],
-        [btn("⬅️ My tournaments", "tour:l")]]
+        [btn("🏟️ Venues", f"tour:v:{i}"), btn("📅 Schedule", f"tour:s:{i}:0")],
+        [btn("📋 Fixtures", f"tour:f:{i}"), btn("📊 Points Table", f"tour:t:{i}")],
+        [btn("⚡ Auto-Schedule", f"tour:au:{i}"), btn("⚙️ Rules", f"tour:r:{i}")],
+        [btn("⬅️ My Tournaments", "tour:l")]]
     if phase == "done":  # only an ended tournament can be deleted
-        rows[-1].insert(0, btn("🗑 Delete", f"tour:x:{i}"))
+        rows[-1].insert(0, btn("🗑️ Delete", f"tour:x:{i}"))
     if phase == "setup":
-        rows.insert(0, [btn("✅ Finish teams & build fixtures", f"tour:fin:{i}")])
+        rows.insert(0, [btn("✅ Finish Teams & Build Fixtures", f"tour:fin:{i}")])
     return text, kb(rows)
 
 
@@ -1215,7 +1215,7 @@ def screen_venues(t):
     lines = [f"{n}. {esc(v['title'])} <code>{v['id']}</code>" for n, v in enumerate(t["venues"], 1)] or ["No venues yet."]
     rows = [[btn(f"❌ {n}", f"tour:vd:{i}:{n - 1}") for n in range(s, min(s + 5, len(t['venues']) + 1))]
             for s in range(1, len(t["venues"]) + 1, 5)]
-    rows.append([btn("➕ Add venue", f"tour:va:{i}")])
+    rows.append([btn("➕ Add Venue", f"tour:va:{i}")])
     rows.append([btn("⬅️ Back", f"tour:p:{i}")])
     return head("🏟 VENUES") + "\n".join(lines) + "\n\n" + quote("💡 A venue is a group where matches are played."), kb(rows)
 
@@ -1250,12 +1250,12 @@ def screen_match(t, m):
     rows = []
     if m["status"] in ("pending", "scheduled"):
         rows = [[btn("🔄 Reschedule" if m.get("ts") else "📅 Schedule", f"tour:sw:{i}:{no}")],
-                [btn("🗓 Set date & time", f"tour:md:{i}:{no}"), btn("🏟 Set venue", f"tour:mv:{i}:{no}")],
-                [btn("🧹 Clear", f"tour:mc:{i}:{no}"), btn("▶️ Start now", f"tour:ms:{i}:{no}")]]
+                [btn("🗓️ Set Date & Time", f"tour:md:{i}:{no}"), btn("🏟️ Set Venue", f"tour:mv:{i}:{no}")],
+                [btn("🧹 Clear", f"tour:mc:{i}:{no}"), btn("▶️ Start Now", f"tour:ms:{i}:{no}")]]
     elif m["status"] in ("lineup", "live"):
-        rows = [[btn("🛑 Cancel & unschedule this match", f"tour:cx:{i}:{no}:a")]]
+        rows = [[btn("🛑 Cancel & Unschedule Match", f"tour:cx:{i}:{no}:a")]]
     elif m["status"] == "done" and not _reset_blocker(t, m):
-        rows = [[btn("♻️ Reset (undo walkover / free win)", f"tour:rsm:{i}:{no}:y")]]
+        rows = [[btn("♻️ Reset · Undo Walkover", f"tour:rsm:{i}:{no}:y")]]
     rows.append([btn("⬅️ Schedule", f"tour:s:{i}:{(no - 1) // 8}")])
     return text, kb(rows)
 
@@ -1290,7 +1290,7 @@ def screen_w_date(t, m):
         if len(row) == 2:
             rows.append(row)
             row = []
-    rows.append([btn("✍️ Other date", f"tour:sdc:{i}:{no}")])
+    rows.append([btn("✍️ Other Date", f"tour:sdc:{i}:{no}")])
     rows.append([btn("⬅️ Back", f"tour:m:{i}:{no}")])
     return _wiz_top(t, m, 1, "Date") + "Pick the match day 👇", kb(rows)
 
@@ -1308,7 +1308,7 @@ def screen_w_time(t, m, d):
             row = []
     if row:
         rows.append(row)
-    rows.append([btn("✍️ Other time", f"tour:stc:{i}:{no}:{d.strftime('%Y%m%d')}")])
+    rows.append([btn("✍️ Other Time", f"tour:stc:{i}:{no}:{d.strftime('%Y%m%d')}")])
     rows.append([btn("⬅️ Date", f"tour:sw:{i}:{no}")])
     return _wiz_top(t, m, 2, "Time") + f"📅 {d.strftime('%a, %d %b %Y')}\nPick the start time 👇", kb(rows)
 
@@ -1319,7 +1319,7 @@ def screen_w_min(t, m, d, h):
     row = [btn(f"{h % 12 or 12}:{mi:02d} {'AM' if h < 12 else 'PM'}",
                f"tour:st:{i}:{no}:{d.strftime('%Y%m%d')}:{h:02d}{mi:02d}")
            for mi in (0, 15, 30, 45) if _wts(t, d, h, mi) > now]
-    rows = [row, [btn("✍️ Other time", f"tour:stc:{i}:{no}:{d.strftime('%Y%m%d')}")],
+    rows = [row, [btn("✍️ Other Time", f"tour:stc:{i}:{no}:{d.strftime('%Y%m%d')}")],
             [btn("⬅️ Hour", f"tour:sd:{i}:{no}:{d.strftime('%Y%m%d')}")]]
     return (_wiz_top(t, m, 2, "Time") + f"📅 {d.strftime('%a, %d %b %Y')} · {_hlabel(h)}\n"
             "Pick the minutes 👇"), kb(rows)
@@ -1398,9 +1398,9 @@ def screen_impact_who(t):
     return (head("⚡ IMPACT PLAYER") + "<b>Step 1/2</b> · Which player can be impacted (swapped)?\n\n" +
             quote("Out — only a batter who is already out\nNot out — only a batter still at the crease\n"
                   "Any — any player"),
-            kb([[btn("🔴 Out", f"tour:iw:{i}:out"), btn("🟢 Not out", f"tour:iw:{i}:notout"),
+            kb([[btn("🔴 Out", f"tour:iw:{i}:out"), btn("🟢 Not Out", f"tour:iw:{i}:notout"),
                  btn("⚪ Any", f"tour:iw:{i}:any")],
-                [btn("⬅️ Cancel (Impact OFF)", f"tour:impact:{i}:off")]]))
+                [btn("⬅️ Cancel · Impact Off", f"tour:impact:{i}:off")]]))
 
 
 def screen_impact_max(t):
@@ -1414,7 +1414,7 @@ def screen_either(t):
     i = t["id"]
     return (head("↔️ IMPACT OR REBAT") + "Can the captain use <b>both</b>, or only <b>one</b> of them in a match?\n\n" +
             quote("Rebat is only for players who are out."),
-            kb([[btn("✅ Either one only", f"tour:ie:{i}:1"), btn("➕ Both allowed", f"tour:ie:{i}:0")]]))
+            kb([[btn("✅ Either One Only", f"tour:ie:{i}:1"), btn("➕ Both Allowed", f"tour:ie:{i}:0")]]))
 
 
 def screen_rules(t):
@@ -1437,7 +1437,7 @@ def screen_rules(t):
             [btn(f"⚡ Impact: {'ON' if r.get('impact') else 'OFF'}", f"tour:impact:{i}"),
              btn(f"🔁 Rebat: {'ON' if r.get('rebat') else 'OFF'}", f"tour:rebat:{i}")]]
     if r.get("impact"):
-        rows.append([btn("⚙️ Impact settings", f"tour:impact:{i}:redo")])
+        rows.append([btn("⚙️ Impact Settings", f"tour:impact:{i}:redo")])
     if r.get("impact") and r.get("rebat"):
         rows.append([btn(f"↔️ Impact or Rebat: {'ONE ONLY' if r.get('either_or') else 'BOTH'}", f"tour:ie:{i}:t")])
     rows.append([btn("⬅️ Back", f"tour:p:{i}")])
@@ -1499,7 +1499,7 @@ async def tour_cb(update, ctx):
             await q.answer("Scorecard unavailable", show_alert=True); return
         await q.answer()
         await B.edit_any(q.message, head(f"📜 {esc(t_rec['name']).upper()} · M{m_rec['no']}") + scorecard_text(t_rec, m_rec),
-                         kb([[btn("⬅️ Match records", f"tour:records:{t_rec['id']}:0")]])); return
+                         kb([[btn("⬅️ Match Records", f"tour:records:{t_rec['id']}:0")]])); return
     if act == "rs":  # /remakeschedule confirmation (host / sudo / owner)
         t_rs = _tour(p[2]) if len(p) > 3 else None
         if not t_rs:
@@ -2026,8 +2026,8 @@ async def clearallschedule_cmd(update, ctx):
                          f"This removes the date, time & venue from <b>{n}</b> match(es).\n"
                          "Matches already started or finished are not touched.\n\n"
                          "Are you sure?", parse_mode=B.HTML, reply_markup=kb([
-        [btn("🧹 Yes, clear everything", f"tour:cs:{t['id']}:y")],
-        [btn("❌ Cancel", f"tour:cs:{t['id']}:x")]]))
+        [btn("🧹 Yes, Clear Everything", f"tour:cs:{t['id']}:y")],
+        [btn("✖️ Cancel", f"tour:cs:{t['id']}:x")]]))
 
 
 def _clear_one_schedule(m):
@@ -2097,9 +2097,9 @@ async def remakeschedule_cmd(update, ctx):
             "<b>Keep time slots</b> — the same dates / times / venues stay, the matches in them are rearranged.\n"
             "<b>Clear dates</b> — unplayed matches lose their date, time & venue (then use ⚡ Auto-schedule in /hpanel).")
     await msg.reply_text(text, parse_mode=B.HTML, reply_markup=kb([
-        [btn("✅ Remake · keep time slots", f"tour:rs:{t['id']}:k")],
-        [btn("🧹 Remake · clear dates", f"tour:rs:{t['id']}:c")],
-        [btn("❌ Cancel", f"tour:rs:{t['id']}:x")]]))
+        [btn("✅ Remake · Keep Time Slots", f"tour:rs:{t['id']}:k")],
+        [btn("🧹 Remake · Clear Dates", f"tour:rs:{t['id']}:c")],
+        [btn("✖️ Cancel", f"tour:rs:{t['id']}:x")]]))
 
 
 async def fixtures_cmd(update, ctx):
@@ -4186,7 +4186,7 @@ async def resetmatch_cmd(update, ctx):
                     "The free win is removed from the points table and the match goes back to "
                     "<b>no date, time or venue</b>.",
                     kb([[btn("♻️ Yes, reset", f"tour:rsm:{t['id']}:{m['no']}:y")],
-                        [btn("❌ Cancel", f"tour:rsm:{t['id']}:{m['no']}:x")]]))
+                        [btn("✖️ Cancel", f"tour:rsm:{t['id']}:{m['no']}:x")]]))
 
 
 async def freewin_cmd(update, ctx):
@@ -4387,7 +4387,7 @@ async def declare_cmd(update, ctx):
     await _reply_kb(msg, f"🏳️ Declare <b>{esc(tm['name'])}</b>'s innings?\n{B.LINE}\n"
                          f"📊 {B.score_line(g)}{B.chase_line(g)}\n"
                          "The innings ends <b>right now</b> on this score. Batters who haven't batted will not bat.",
-                    kb([[btn("✅ Declare", f"dcl:yes:{m['no']}:{g.innings}"), btn("❌ Cancel", f"dcl:no:{m['no']}:{g.innings}")]]))
+                    kb([[btn("✅ Declare", f"dcl:yes:{m['no']}:{g.innings}"), btn("✖️ Cancel", f"dcl:no:{m['no']}:{g.innings}")]]))
 
 
 async def _declare_cb(update, ctx):
@@ -5267,7 +5267,7 @@ async def _predict_cb(q, ctx, p):
         rows = [[btn(f"{a:,} 💵", f"tour:pa:{t['id']}:{m['no']}:{side}:{a}") for a in BET_AMOUNTS[:2]],
                 [btn(f"{a:,} 💵", f"tour:pa:{t['id']}:{m['no']}:{side}:{a}") for a in BET_AMOUNTS[2:]],
                 [btn("✏️ Custom", f"tour:pa:{t['id']}:{m['no']}:{side}:c")],
-                [btn("❌ Cancel", f"tour:pa:{t['id']}:{m['no']}:{side}:0")]]
+                [btn("✖️ Cancel", f"tour:pa:{t['id']}:{m['no']}:{side}:0")]]
         sent = await q.message.reply_text(
             f"🎯 {B.link(uid, q.from_user.full_name)} · pick your stake on <b>{esc(tm['name'])}</b> (M{m['no']})\n"
             f"💵 Your Cash: <b>{B.cash_total(uid):,}</b>", parse_mode=B.HTML, reply_markup=kb(rows))
@@ -5289,7 +5289,7 @@ async def _predict_cb(q, ctx, p):
             await B.edit_any(q.message, f"✏️ {B.link(uid, q.from_user.full_name)} · send your stake as a number "
                                         f"(min {BET_MIN:,}) or type <b>cancel</b>.\n"
                                         f"💵 Your Cash: <b>{B.cash_total(uid):,}</b>",
-                             kb([[btn("❌ Cancel", f"tour:pa:{t['id']}:{m['no']}:{side}:0")]]))
+                             kb([[btn("✖️ Cancel", f"tour:pa:{t['id']}:{m['no']}:{side}:0")]]))
             return
         amt = int(p[5])
         PBET_PICK.pop(key, None)
