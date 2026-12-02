@@ -234,9 +234,9 @@ def register(app):
         app.add_handler(CommandHandler(name, fn))
     # match-time lock: runs before every other handler (group -1)
     app.add_handler(CommandHandler("squadsize", _squadsize_hook, filters=filters.ChatType.GROUPS), group=-2)
-    app.add_handler(CommandHandler(["start", "1v1"], _lock_cmd, filters=filters.ChatType.GROUPS), group=-1)
+    app.add_handler(CommandHandler(["start", "1v1", "aimode"], _lock_cmd, filters=filters.ChatType.GROUPS), group=-1)
     app.add_handler(CommandHandler(["join", "joingame"], _lock_join_cmd, filters=filters.ChatType.GROUPS), group=-1)
-    app.add_handler(CallbackQueryHandler(_lock_cb, pattern=r"^(mode:(solo|team)|auction:start|tour:new)$"), group=-1)
+    app.add_handler(CallbackQueryHandler(_lock_cb, pattern=r"^(mode:(solo|team)|auction:start|tour:new|t:again|again:.*)$"), group=-1)
     app.add_handler(CommandHandler("schedule", schedule_cmd))
     app.add_handler(CommandHandler("fixtures", fixtures_cmd))
     app.add_handler(CommandHandler("predict", predict_cmd))
@@ -2357,6 +2357,9 @@ async def _tick(ctx):
 async def _tick_match(ctx, t, m, now) -> bool:
     """One match's step of the tick. -> True if the saved state changed."""
     changed = False
+    if (m["status"] == "scheduled" and m.get("ts") and m.get("venue")
+            and -1800 < m["ts"] - now <= LOCK_SECS):  # last 5 minutes: clear the venue group
+        await _free_venue(ctx, t, m)
     if m["status"] in ("pending", "scheduled") and t.get("phase") != "done":
         ao, bo = t["teams"][m["a"]].get("out"), t["teams"][m["b"]].get("out")
         if ao != bo:  # a team that left the tournament: its new fixtures are free wins for the other side
@@ -3552,6 +3555,48 @@ async def _lock_cb(update, ctx):
                else f"🔒 Locked: M{m['no']} is about to be played here.")
         await q.answer(txt, show_alert=True)
         raise ApplicationHandlerStop
+
+
+async def _free_venue(ctx, t, m):
+    """5 minutes before a tournament match: ends every NON-tournament game still running in the venue
+    group (solo / team / 1v1 / AI lobby or match, and auctions) so the fixture can start on time.
+    A tournament match that is still live there is never touched. -> True if something was ended."""
+    chat = m.get("venue")
+    if not chat:
+        return False
+    ended = []
+    g = B.games.get(chat)  # solo / 1v1 / AI
+    if g is not None and not getattr(g, "tour", None):
+        try:
+            if getattr(g, "duel", None) and g.state == "lobby" and getattr(g, "duel_msg", None):
+                await B.edit_any(g.duel_msg, "🛑 <b>1v1 challenge cancelled.</b>")
+        except Exception:
+            pass
+        B.cleanup(ctx, g)
+        ended.append("solo / 1v1")
+    g = B.tgames.get(chat)  # team match (cleanup_team also refunds any /bet stakes)
+    if g is not None and not getattr(g, "tour", None):
+        try:
+            await B.unpin_reg(ctx, g)
+        except Exception:
+            pass
+        B.cleanup_team(ctx, g)
+        ended.append("team")
+    am = B.auction_mode
+    if am and am.active_auction(chat):
+        for n in ("lot", "next", "reg"):
+            B.cancel_jobs(ctx, f"{n}-{chat}")
+        am.AUCTIONS.pop(chat, None)
+        ended.append("auction")
+    if not ended:
+        return False
+    try:
+        await B.say(ctx, chat, f"🛑 <b>Game ended.</b> This group is reserved for "
+                    f"<b>M{m['no']}</b> · {esc(_tname(t, m['a']))} 🆚 {esc(_tname(t, m['b']))}, "
+                    "which starts in under 5 minutes.\n⛔ Nobody can start a new game here until it is over.")
+    except TelegramError:
+        pass
+    return True
 
 
 async def _clear_notice(ctx, m):
@@ -4889,14 +4934,28 @@ def _code_of(t, a):
     return esc(t["teams"][a["tid"]]["code"])
 
 
+def _plink(a):
+    """Blue, bold player name: tapping it opens the player's profile."""
+    uid = a.get("uid")
+    if isinstance(uid, int) and uid > 0:
+        return f'<a href="tg://user?id={uid}"><b>{esc(a["name"])}</b></a>'
+    return f'<b>{esc(a["name"])}</b>'
+
+
 def orange_text(t, n=5):
     rows = sorted((a for a in player_totals(t).values() if a["runs"] > 0),
                   key=lambda a: (-a["runs"], a["balls"]))[:n]
     if not rows:
         return None
-    return "\n".join(f"{MEDALS[i]} <b>{esc(a['name'])}</b> <code>{_code_of(t, a)}</code> · <b>{a['runs']}</b> runs · "
-                     f"{a['inn']} inn · HS {a['hs']} · SR {a['runs'] * 100 / a['balls'] if a['balls'] else 0:.1f}"
-                     for i, a in enumerate(rows))
+    cards = []
+    for i, a in enumerate(rows):
+        sr = a["runs"] * 100 / a["balls"] if a["balls"] else 0
+        crown = "  👑 <i>Orange Cap</i>" if i == 0 else ""
+        cards.append(quote(
+            f"{MEDALS[i]} {_plink(a)}  <code>{_code_of(t, a)}</code>{crown}\n"
+            f"🏏 <b>{a['runs']}</b> runs  ·  📅 {a['inn']} inn\n"
+            f"🔝 HS <b>{a['hs']}</b>  ·  ⚡ SR <b>{sr:.1f}</b>"))
+    return "\n".join(cards)
 
 
 def purple_text(t, n=5):
@@ -4904,9 +4963,15 @@ def purple_text(t, n=5):
                   key=lambda a: (-a["wkts"], a["rc"], a["bb"]))[:n]
     if not rows:
         return None
-    return "\n".join(f"{MEDALS[i]} <b>{esc(a['name'])}</b> <code>{_code_of(t, a)}</code> · <b>{a['wkts']}</b> wkts · "
-                     f"{a['bb'] // 6}.{a['bb'] % 6} ov · Eco {a['rc'] * 6 / a['bb'] if a['bb'] else 0:.2f} · "
-                     f"Best {a['bw']}/{a['br']}" for i, a in enumerate(rows))
+    cards = []
+    for i, a in enumerate(rows):
+        eco = a["rc"] * 6 / a["bb"] if a["bb"] else 0
+        crown = "  👑 <i>Purple Cap</i>" if i == 0 else ""
+        cards.append(quote(
+            f"{MEDALS[i]} {_plink(a)}  <code>{_code_of(t, a)}</code>{crown}\n"
+            f"🎯 <b>{a['wkts']}</b> wickets  ·  ⏱ {a['bb'] // 6}.{a['bb'] % 6} ov\n"
+            f"💎 Eco <b>{eco:.2f}</b>  ·  ⭐ Best <b>{a['bw']}/{a['br']}</b>"))
+    return "\n".join(cards)
 
 
 def mvp_text(t, n=5):

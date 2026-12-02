@@ -6322,6 +6322,54 @@ def _pn(p: Player) -> str:
     return f"<b>{html.escape(p.name)}</b>"
 
 
+def _team_plain(g: TeamGame, side: str) -> str:
+    """Plain team name for the score picture: the real name in a tournament match, else 'Team A'."""
+    if g.tour:
+        try:
+            import tournament_mode as tmod
+            t = tmod._tour(g.tour[0])
+            return t["teams"][tmod._match(t, g.tour[1])["a" if side == "A" else "b"]]["name"]
+        except Exception:
+            pass
+    return f"Team {side}"
+
+
+def _score_pic_key(g: TeamGame, final: bool):
+    return (final, g.innings, g.bat, g.score, g.wkts, g.balls,
+            tuple(_team_innings(g, t) for t in "AB"))
+
+
+def _score_pic_sync(g: TeamGame, final: bool):
+    try:
+        import score_card
+    except ImportError:
+        return None
+    if not score_card.available():
+        return None
+    names, scores, tags = {}, {}, {}
+    for t in "AB":
+        names[t] = _team_plain(g, t)
+        inn = _team_innings(g, t)
+        scores[t] = (inn[0], inn[1]) if inn else None
+        if final:
+            tags[t] = None
+        elif t == g.bat:
+            tags[t] = "BATTING"
+        else:
+            tags[t] = "YET TO BAT" if inn is None else None
+    target = g.target if g.innings == 2 else None
+    return score_card.score_png(names, scores, tags, g.balls, g.overs, target)
+
+
+async def _score_pic(g: TeamGame, final: bool = False):
+    """PNG bytes of the Matrix Cricket Bot score card, or None when it can't be drawn."""
+    try:
+        return await asyncio.to_thread(_score_pic_sync, g, final)
+    except Exception:
+        logging.getLogger("cricket").exception("score picture failed")
+        return None
+
+
 def _team_innings(g: TeamGame, t: str):
     """(score, wkts, balls) of team t so far, or None if it has not batted yet."""
     if g.innings == 1:
@@ -6463,6 +6511,25 @@ async def _refresh_board(ctx, key, force: bool = False):
                 return
         except TelegramError:
             pass
+    if rec.get("img_id"):  # the score picture above the board (team matches)
+        pkey = _score_pic_key(g, not live)
+        if pkey != rec.get("img_key") and (not live or time.time() - rec.get("img_t", 0) >= 8):
+            data = await _score_pic(g, final=not live)
+            if data:
+                try:
+                    from telegram import InputMediaPhoto
+                    await ctx.bot.edit_message_media(chat_id=chat_id, message_id=rec["img_id"],
+                                                     media=InputMediaPhoto(data))
+                    rec["img_key"], rec["img_t"] = pkey, time.time()
+                except RetryAfter:
+                    pass
+                except BadRequest as e:
+                    if "not modified" in str(e).lower():
+                        rec["img_key"], rec["img_t"] = pkey, time.time()
+                    else:
+                        rec["img_id"] = None
+                except TelegramError:
+                    pass
     if not live:
         await _drop_board(ctx, rec)
         live_boards.pop(key, None)
@@ -6484,10 +6551,21 @@ async def _post_board(ctx, mode: str, g):
         return await _refresh_board(ctx, key, force=True)  # repeated /score: just refresh the board
     if rec:  # move the board to the bottom of the chat: remove the old one
         await _drop_board(ctx, rec)
-        try:
-            await ctx.bot.delete_message(g.chat_id, rec["msg_id"])
-        except Exception:
-            pass
+        for mid in (rec["msg_id"], rec.get("img_id")):
+            if mid:
+                try:
+                    await ctx.bot.delete_message(g.chat_id, mid)
+                except Exception:
+                    pass
+    img_id = img_key = None
+    if mode == "team":  # Matrix Cricket Bot score card first, the live board text under it
+        data = await _score_pic(g)
+        if data:
+            try:
+                pm = await _retry(ctx.bot.send_photo, g.chat_id, data)
+                img_id, img_key = pm.message_id, _score_pic_key(g, False)
+            except Exception:
+                logging.getLogger("cricket").exception("could not send the score picture")
     text = (team_board if mode == "team" else solo_board)(g)
     msg = await ctx.bot.send_message(g.chat_id, text, parse_mode=HTML, reply_markup=_board_kb(ctx, g.chat_id))
     pinned = False
@@ -6497,7 +6575,7 @@ async def _post_board(ctx, mode: str, g):
     except Exception:
         pass
     live_boards[key] = {"g": g, "msg_id": msg.message_id, "text": text, "pinned": pinned,
-                        "posted": time.time()}
+                        "posted": time.time(), "img_id": img_id, "img_key": img_key, "img_t": time.time()}
     if not pinned:
         await say(ctx, g.chat_id, "📌 I couldn't pin the scoreboard. Make me an admin with the "
                                   "<b>Pin Messages</b> right and use the command again. "
