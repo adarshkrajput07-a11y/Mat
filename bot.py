@@ -648,7 +648,8 @@ async def say_tmp(ctx, chat_id, text, markup=None, tag=""):
     return _track(chat_id, tag, await say(ctx, chat_id, text, markup))
 
 
-CALL_MSG: dict = {}  # chat_id -> message id of the latest "BOWLING CALL" post (the "Return to GC" button jumps to it)
+CALL_MSG: dict = {}  # chat_id -> message id of the latest "BOWLING CALL" post
+FACE_MSG: dict = {}  # chat_id -> message id of the latest "FACE THE BALL" post (the "Return to GC" button jumps to it)
 _GC_BASE: dict = {}  # chat_id -> https://t.me/... link of the group ("" = no link available)
 
 
@@ -657,10 +658,12 @@ async def say_media_tmp(ctx, chat_id, key, text, markup=None, tag=""):
     m = await say_media(ctx, chat_id, key, text, markup)
     if key == "bowling_call" and m is not None:
         CALL_MSG[chat_id] = m.message_id
+    elif key == "face_ball" and m is not None:
+        FACE_MSG[chat_id] = m.message_id
     return _track(chat_id, tag, m)
 
 
-async def gc_markup(ctx, chat_id: int):
+async def gc_markup(ctx, chat_id: int, target: dict = None):
     """A 'Return to GC' button under the bowler's 'Delivery locked' DM: opens the group, right at the
     bowling call. Public group -> t.me/<username>; private supergroup -> t.me/c/<id>; else the invite link."""
     base = _GC_BASE.get(chat_id)
@@ -679,7 +682,7 @@ async def gc_markup(ctx, chat_id: int):
         _GC_BASE[chat_id] = base
     if not base:
         return None
-    mid = CALL_MSG.get(chat_id)
+    mid = (FACE_MSG if target is None else target).get(chat_id)
     jump = "/c/" in base or not ("/+" in base or "joinchat" in base)  # invite links can't take a message id
     url = f"{base}/{mid}" if mid and jump else base
     return Markup([[Btn("↩️ Return to Group", url=url)]])
@@ -2887,9 +2890,10 @@ async def _deliver(ctx, g, user, msg, val: int):
     ctx.application.create_task(log_delivery(ctx, g, user, val))
     cancel_jobs(ctx, f"{'tmove' if is_team else 'move'}:{g.chat_id}")
 
+    locked_msg = None
+    FACE_MSG.pop(g.chat_id, None)  # so the button never jumps to an old ball
     try:
-        markup = await gc_markup(ctx, g.chat_id) if is_team else None
-        await msg.reply_text(f"✅ Delivery locked: {g.bowl_value}", reply_markup=markup)
+        locked_msg = await msg.reply_text(f"✅ Delivery locked: {g.bowl_value}")
     except Exception:
         logging.getLogger("cricket").exception(
             "Delivery confirmation failed (chat=%s, bowler=%s)", g.chat_id, uid)
@@ -2910,6 +2914,14 @@ async def _deliver(ctx, g, user, msg, val: int):
                         "Could not schedule batter timeout (chat=%s)", g.chat_id)
         else:
             await call_bat(ctx, g)
+        # the FACE THE BALL post now exists: put the "Return to GC" button on the DM, jumping to it
+        if locked_msg is not None:
+            try:
+                mk = await gc_markup(ctx, g.chat_id, FACE_MSG)
+                if mk:
+                    await locked_msg.edit_reply_markup(reply_markup=mk)
+            except Exception:
+                logging.getLogger("cricket").exception("could not add Return to GC button (chat=%s)", g.chat_id)
 
 
 async def dm_delivery(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
