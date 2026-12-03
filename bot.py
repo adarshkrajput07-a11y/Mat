@@ -108,6 +108,9 @@ ALIASES.update({
     "facetheball": "face_ball", "faceball": "face_ball",
     "newbatter": "new_batter", "newbatterin": "new_batter",
     "scorecard": "scorecard", "potm": "potm", "playerofthematch": "potm",
+    # owner batting (/addfile ownerbat ...) and partnership milestones (/addfile partnership ...)
+    "ownerbat": "owner_bat", "ownerbatting": "owner_bat", "ownerbatter": "owner_bat",
+    "partnership": "partnership", "pship": "partnership", "partnershipmedia": "partnership",
     "usercard": "user_card",
     # Auction mode media (/addfile aucsold ...): welcome banner, registration, sets, intro video,
     # new-set banner, SOLD / UNSOLD GIFs, final GIF, default player picture
@@ -138,7 +141,7 @@ KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, gro
             "aucbid, aucsold, aucunsold, auctrophy, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
-            "both_batter")
+            "both_batter, ownerbat, partnership")
 MEDIA = STORE.load_json("media", {})  # {"run_4": ["video:<file_id>", "photo:<file_id>"], ...}
 # older saves hold one string per key; every key now holds a list of files
 MEDIA = {k: ([v] if isinstance(v, str) else list(v)) for k, v in MEDIA.items() if v}
@@ -266,6 +269,174 @@ def break_quote(target: int, overs: int) -> str:
     if rrr <= 5:
         return "Target mumkin hai guru, par chase mein kuch bhi aasaan nahi!"
     return "Target set hai, chase shuru! Oye hoye, game on!"
+
+
+OWNER_BAT_QUOTES = [
+    "Sab log ruk jao... Bhagwan khud batting karne aaye hain!",
+    "Stadium ki roshni badh gayi, kyunki Rab ne crease par kadam rakha hai!",
+    "Bowlers, apni dua padh lo - ab har gend par imtihaan hai!",
+    "The crowd bows, the bowlers tremble - the legend walks to the crease!",
+    "Jab Bhagwan batting karte hain, toh record khud rasta banate hain!",
+]
+OWNER_BAT_TAGS = {"STRIKER": "🔱 THE GOD HAS ARRIVED! 🔱",
+                  "NON-STRIKER": "🔱 THE GOD HAS ARRIVED! 🔱",
+                  "NEW BATTER": "🔱 THE GOD HAS ARRIVED! 🔱"}
+
+
+def owner_bat_text(who: str, role: str = "NEW BATTER", side: str = "") -> str:
+    """Special announcement used instead of NEW BATTER / STRIKER LOCKED / NON-STRIKER LOCKED when a bot owner bats."""
+    tail = {"STRIKER": f"🏏 <b>{who}</b> will face the first ball",
+            "NON-STRIKER": f"🏃 <b>{who}</b> takes the other end"}.get(role, f"🏏 <b>{who}</b> takes guard")
+    return (f"<b>{OWNER_BAT_TAGS.get(role, OWNER_BAT_TAGS['NEW BATTER'])}</b>\n{LINE}\n"
+            f"🙏 <i>Everyone stand up - the God of the game is at the crease.</i>\n"
+            f"{quote_block(random.choice(OWNER_BAT_QUOTES))}⚡ Fear the bat. Respect the legend.\n{tail}"
+            + (f" for {side}." if side else "."))
+
+
+async def solo_new_batter(ctx, g):
+    """Solo / 1v1: announce the batter who just came in (a special post when a bot owner bats)."""
+    p = striker(g)
+    if p.uid in OWNER_IDS:
+        await say_media(ctx, g.chat_id, "owner_bat", owner_bat_text(nm(p), "NEW BATTER"))
+    else:
+        await say_media(ctx, g.chat_id, "new_batter", new_batter_text(nm(p)))
+
+
+# ---- partnerships (team matches): 30 / 50 / 100 / 150 / 200 runs ----
+PSHIP_MARKS = (30, 50, 100, 150, 200)
+PSHIP_QUOTES = [
+    "Ek dusre ka saath, bowlers ke liye mushkil raat!",
+    "A stand built on trust and quick running between the wickets!",
+    "Two batters, one plan - and the bowlers have no answer.",
+    "Yeh jodi toh tootne ka naam hi nahi le rahi!",
+]
+
+
+def pship_reset(g):
+    g.__dict__["pship"] = {"runs": 0, "balls": 0, "by": {}}
+
+
+def pship_add(g, bat, shot: int) -> int:
+    """Adds this ball to the running partnership. -> the partnership's runs BEFORE the ball."""
+    ps = g.__dict__.get("pship")
+    if ps is None:
+        pship_reset(g)
+        ps = g.__dict__["pship"]
+    before = ps["runs"]
+    ps["runs"] += shot
+    ps["balls"] += 1
+    r, b = ps["by"].get(bat.uid, (0, 0))
+    ps["by"][bat.uid] = (r + shot, b + 1)
+    return before
+
+
+async def pship_announce(ctx, g, before: int):
+    ps = g.__dict__.get("pship")
+    if not ps:
+        return
+    for mark in PSHIP_MARKS:
+        if before < mark <= ps["runs"]:
+            lines = []
+            for u in (g.striker, g.non_striker):
+                if u in g.players:
+                    r, b = ps["by"].get(u, (0, 0))
+                    lines.append(f"🏏 {nm(g.players[u])} · <b>{r}</b> ({b}b)")
+            await say_media(ctx, g.chat_id, "partnership",
+                            f"🤝 <b>{mark}-RUN PARTNERSHIP!</b>\n{LINE}\n{quote_block(random.choice(PSHIP_QUOTES))}"
+                            + "\n".join(lines) + f"\n🤝 <b>{ps['runs']}</b> runs off <b>{ps['balls']}</b> balls\n"
+                            f"📊 {score_line(g)}")
+            return
+
+
+# ---- win predictor (posted at the end of every over in team matches) ----
+def win_forecast(g):
+    """-> (probability that the BATTING side wins, or None in the 1st innings; projected total)."""
+    import math
+    left = max(g.overs * 6 - g.balls, 0)
+    cap = max(wkt_cap(g, g.bat), 1)
+    wk_left = max(cap - g.wkts, 0)
+    rate = g.score / g.balls if g.balls else 0.0  # runs per ball
+    if g.innings == 2 and g.first and g.first.get("balls"):
+        first_rate = g.first["score"] / g.first["balls"]  # how the pitch played in the 1st innings
+        rate = (rate + first_rate) / 2 if g.balls >= 6 else first_rate
+    rate *= (wk_left / cap) ** 0.5  # fewer wickets in hand -> slower scoring
+    proj = g.score + rate * left
+    if g.innings != 2:
+        return None, proj
+    if g.score >= g.target:
+        return 1.0, proj
+    if left == 0 or wk_left == 0:
+        return 0.0, proj
+    sigma = max(1.0, 2.0 * math.sqrt(left))  # a ball is worth about +-2 runs
+    z = (proj - (g.target - 0.5)) / sigma
+    p = 0.5 * (1 + math.erf(z / math.sqrt(2)))
+    return min(max(p, 0.02), 0.98), proj
+
+
+def win_predictor_text(g) -> str:
+    p, proj = win_forecast(g)
+    over = g.balls // 6
+    head = f"<b>『 📊 WIN PREDICTOR · AFTER OVER {over} 』</b>\n{LINE}\n"
+    if p is None:
+        return (head + f"<blockquote>{score_line(g)}\n📈 {rate_line(g)}\n"
+                f"🔮 Projected score: <b>{round(proj)}</b></blockquote>"
+                "<i>The win % starts in the 2nd innings, once there is a target.</i>")
+    pa = p if g.bat == "A" else 1 - p
+    a, b = round(pa * 100), 100 - round(pa * 100)
+    filled = round(pa * 10)
+    bar = "🟥" * filled + "🟦" * (10 - filled)
+    return (head + f"<blockquote>{team_label(g, 'A')} · <b>{a}%</b>\n{bar}\n{team_label(g, 'B')} · <b>{b}%</b></blockquote>"
+            f"📊 {score_line(g)}{chase_line(g)}\n📈 {rate_line(g)}")
+
+
+async def _win_predictor_post(ctx, g):
+    try:
+        await say(ctx, g.chat_id, win_predictor_text(g))
+    except Exception:
+        logging.getLogger("cricket").exception("win predictor failed")
+
+
+# ---- scorecard image + scorecard text in ONE message ----
+_TAG = re.compile(r"<(/?)(b|i|u|s|a|code|pre|blockquote|tg-spoiler|tg-emoji)\b[^>]*>")
+
+
+def _html_balanced(text: str) -> bool:
+    stack = []
+    for m in _TAG.finditer(text):
+        if m.group(1):
+            if not stack or stack.pop() != m.group(2):
+                return False
+        else:
+            stack.append(m.group(2))
+    return not stack
+
+
+def split_caption(text: str, limit: int = 1000):
+    """-> (caption, rest). The caption is as many whole lines as fit a photo caption with every HTML tag closed."""
+    if len(text) <= 1024:
+        return text, ""
+    lines, best = text.split("\n"), 0
+    for i in range(len(lines)):
+        cand = "\n".join(lines[:i + 1])
+        if len(cand) > limit:
+            break
+        if _html_balanced(cand):
+            best = i + 1
+    return "\n".join(lines[:best]), "\n".join(lines[best:])
+
+
+async def say_card(ctx, chat_id, key, text, markup=None):
+    """Sends the saved image of `key` with the scorecard text as its caption (so they are ONE message).
+    If the text is longer than a caption allows, the first part is the caption and the rest follows at once."""
+    if not MEDIA.get(key):
+        return await say_long(ctx, chat_id, text, markup)
+    head, rest = split_caption(text)
+    if not head:
+        head, rest = "📊 <b>FINAL SCORECARD</b>", text
+    if not rest.strip():
+        return await say_media(ctx, chat_id, key, head, markup)
+    await say_media(ctx, chat_id, key, head)
+    return await say_long(ctx, chat_id, rest, markup)
 
 
 def new_batter_text(who: str) -> str:
@@ -2886,8 +3057,7 @@ async def timeout_player(ctx, g: Game, p: Player, bowling: bool):
             return
         if g.bowler_id == g.order[g.bat_idx]:
             pick_bowler(g)
-        await say_media(ctx, g.chat_id, "new_batter",
-                        new_batter_text(nm(striker(g))))
+        await solo_new_batter(ctx, g)
     await call_bowl(ctx, g)
 
 
@@ -2941,8 +3111,7 @@ async def _resolve(ctx, g: Game, shot: int):
             return
         if g.bowler_id == g.order[g.bat_idx]:
             pick_bowler(g)
-        await say_media(ctx, g.chat_id, "new_batter",
-                  new_batter_text(nm(striker(g))))
+        await solo_new_batter(ctx, g)
         if g.duel:
             await say(ctx, g.chat_id, f"🎯 {nm(striker(g))} needs <b>{g.players[g.order[0]].runs + 1}</b> to win!")
     else:
@@ -3002,16 +3171,14 @@ async def finish(ctx, g: Game):
             f"🏆 <b>PLAYER OF THE MATCH</b> ➜ {nm(potm)}\n{LINE}\n"
             f"🎁 <b>REWARDS</b>\n<blockquote>{reward_txt}</blockquote>\n"
             f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
-    if MEDIA.get("scorecard"):
-        await say_media(ctx, g.chat_id, "scorecard", "📊 <b>FINAL SCORECARD</b>")
     if MEDIA.get("potm"):
         await say_media(ctx, g.chat_id, "potm",
                         f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
     again = f"again:{g.spell}:{int(g.spam_free)}"
     cleanup(ctx, g)
-    await say(ctx, g.chat_id, text,
-              Markup([[Btn("🔄 Play Again", callback_data=again),
-                       Btn("🎮 More Modes", callback_data="other")]]))
+    await say_card(ctx, g.chat_id, "scorecard", text,  # scorecard image + scorecard text together
+                   Markup([[Btn("🔄 Play Again", callback_data=again),
+                            Btn("🎮 More Modes", callback_data="other")]]))
 
 
 # =====================================================================
@@ -3717,6 +3884,7 @@ def reset_innings(g: TeamGame):
     g.striker = g.non_striker = g.bowler = g.last_bowler = g.bowl_value = None
     g.out = set()
     g.bowl_hist = []
+    g.__dict__.pop("pship", None)
     g.bat_list_shown = g.bowl_list_shown = False
     for p in g.players.values():
         p.wkt_streak = 0
@@ -5438,7 +5606,9 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
         g.non_striker, role = uid, ("NON-STRIKER" if opening else "NEW BATTER")
     g.players[uid].batted = True
     who, side = nm(g.players[uid]), team_label(g, g.bat)
-    if role == "NEW BATTER":
+    if uid in OWNER_IDS:  # a bot owner is batting: special post instead of NEW BATTER / STRIKER / NON-STRIKER
+        await say_media(ctx, g.chat_id, "owner_bat", owner_bat_text(who, role, side))
+    elif role == "NEW BATTER":
         text = (f"🟢 <b>{role} IN!</b>\n{quote_block(random.choice(NEWBAT_QUOTES))}"
                 f"{who} takes guard at the crease.")
         await say_media(ctx, g.chat_id, "new_batter", text)
@@ -5450,6 +5620,7 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
         await say_media(ctx, g.chat_id, "non_striker_locked",
                         f"🔒 <b>NON-STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(NONSTRIKER_QUOTES))}"
                         f"🏃 <b>{who}</b> will back up at the other end for {side}.")
+    if role == "NON-STRIKER":
         await say_media(ctx, g.chat_id, "both_batter",
                         f"✅ <b>BOTH BATTERS ARE READY!</b>\n{LINE}\n{quote_block(random.choice(READY_QUOTES))}"
                         f"🏏 Striker: {nm(g.players[g.striker])}\n🏃 Non-Striker: {who}\n"
@@ -5582,6 +5753,7 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         g.wkts += 1
         g.out.add(bat.uid)
         g.striker = None
+        pship_reset(g)  # the partnership ends with the wicket
         bat.ducks += bat.runs == 0
         if not timed_out:
             bowl.wickets += 1
@@ -5621,8 +5793,13 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
                         f"👤 {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b)\n⚾ {nm(bowl)}\n"
                         f"📊 {score_line(g)}")
         await celebrate(ctx, g, bat, before)
+        ps_before = pship_add(g, bat, shot)
         if shot % 2:  # odd runs: batters cross
             g.striker, g.non_striker = g.non_striker, g.striker
+        try:
+            await pship_announce(ctx, g, ps_before)
+        except Exception:
+            logging.getLogger("cricket").exception("partnership post failed")
 
     _worm_rec(g, timed_out or shot == g.bowl_value)
     over_done = g.balls % 6 == 0
@@ -5638,6 +5815,7 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
                                      f"<blockquote><i>“{over_quote(ov_runs)}”</i>\n\n"
                                      f"🎯 {ov_txt} · <b>{ov_runs}</b> run{'s' if ov_runs != 1 else ''}\n"
                                      f"📊 {score_line(g)}\n📈 {rate_line(g)}{chase_line(g)}</blockquote>")
+        await _win_predictor_post(ctx, g)
     await advance(ctx, g)
 
 
@@ -5891,11 +6069,9 @@ async def t_finish(ctx, g: TeamGame):
                + f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
     bet_txt = team_bets_settle(g, winner)  # pay the bets before cleanup_team would refund them
     cleanup_team(ctx, g)
-    if MEDIA.get("scorecard"):
-        await say_media(ctx, g.chat_id, "scorecard", "📊 <b>FINAL SCORECARD</b>")
     if MEDIA.get("potm"):
         await say_media(ctx, g.chat_id, "potm", f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
-    await say_long(ctx, g.chat_id, card)
+    await say_card(ctx, g.chat_id, "scorecard", card)  # scorecard image + scorecard text together
     if bet_txt:
         await say_long(ctx, g.chat_id, bet_txt)
     await say_long(ctx, g.chat_id, rewards,
