@@ -53,6 +53,9 @@ AUCTION_BACKUP_FILES = ("auction_media_config.json", "auction_sudo.json",
                         "cricket_tournaments.json", "cricket_clubs.json", "live_tournament_team_matches.json",
                         "cash.json", "banned.json")
 TIMEOUT_PENALTY = 6  # runs deducted from a team when its batter/bowler times out
+# Tournament matches: the captain gets 150 s to send a new batter / bowler (warnings at 90, 60, 30 and 15 s left)
+TOUR_PICK_TIMEOUT = 150
+TOUR_PICK_WARN_AT = [90, 60, 30, 15]
 HTML = ParseMode.HTML
 SUPPORT_URL = "https://t.me/Suiiiiiii_0007"
 # Telegram user ids of the bot owners (comma separated in Railway Variables: OWNER_IDS=111,222)
@@ -559,7 +562,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "/changecap · change captain (host)\n/add [A/B] · add a player (host / sudo)\n"
              "/remove [A/B] [@user or no.] · remove a player\n/penalty [A/B] [±runs] · sudo only</blockquote>"
              "🏆 <b>Tournament</b>\n<blockquote>/hpanel · host panel\n/schedule · fixtures\n/pointstable · standings\n"
-             "/orangecap · /purplecap · /mvprace\n/declare · close an innings\n/forfeit · give up a match</blockquote>"
+             "/orangecap · /purplecap · /mvprace\n/addtourruns · /addtourwicket · fix a player's stats (host)\n/declare · close an innings\n/forfeit · give up a match</blockquote>"
              "💵 <b>Cash</b>\n<blockquote>/balance · your Cash\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
@@ -1301,11 +1304,11 @@ async def balance_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode=HTML)
 
 
-def save_match(ps, orange, purple, potm, winners=None):
+def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
     """Write one finished match into the database (MongoDB or stats.db).
     Solo: winner = player of the match. Team: winners = set of winning uids."""
     try:
-        bstat_match_done()
+        bstat_match_done(chat_id, kind)
     except Exception:
         pass
     lines, updates = [], []
@@ -1777,8 +1780,14 @@ def bstat_seen(uid: int):
         _bstat_save()
 
 
-def bstat_match_done():
+def bstat_match_done(chat_id=None, kind=None):
     BSTAT["done"] = int(BSTAT.get("done", 0)) + 1
+    if kind:
+        k = BSTAT.setdefault("kinds", {})
+        k[kind] = int(k.get(kind, 0)) + 1
+    if chat_id:
+        gr = BSTAT.setdefault("groups", {})
+        gr[str(chat_id)] = int(gr.get(str(chat_id), 0)) + 1
     _bstat_save(True)
 
 
@@ -1838,59 +1847,213 @@ async def bothealth_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"<b>『 {heading} 』</b>\n{LINE}\n" + "\n".join(lines), parse_mode=HTML)
 
 
-async def botstats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/botstats - users, matches, records and bot info of the whole bot."""
+CHAT_TITLES: dict = {}   # group id -> title (filled as the bot sees messages)
+
+
+def _sudo_ids():
+    """Sudo users kept by the auction module (None when that module can't list them)."""
+    for name in ("sudo_ids", "list_sudo", "get_sudo", "sudo_list"):
+        fn = getattr(auction_mode, name, None) if auction_mode else None
+        if callable(fn):
+            try:
+                return {int(x) for x in fn()}
+            except Exception:
+                pass
+    for name in ("SUDO", "SUDO_USERS", "sudo"):
+        v = getattr(auction_mode, name, None) if auction_mode else None
+        if isinstance(v, (set, list, tuple, dict)):
+            try:
+                return {int(x) for x in v}
+            except Exception:
+                pass
+    return None
+
+
+def _bs_tree(*items):
+    out = []
+    for i, (k, v) in enumerate(items):
+        out.append(f"{'└' if i == len(items) - 1 else '├'} {k}: <b>{v}</b>")
+    return "\n".join(out)
+
+
+def _bs_live():
+    solo = sum(1 for g in games.values() if getattr(g, "state", "") in SOLO_LIVE)
+    team = sum(1 for g in tgames.values() if getattr(g, "state", "") in PLAY_STATES)
+    tour = sum(1 for g in tgames.values() if getattr(g, "tour", None) and getattr(g, "state", "") in PLAY_STATES)
+    return solo, team - tour, tour
+
+
+def _bs_user_numbers(rows):
+    now = time.time()
+    day_start = now - now % 86400  # UTC midnight
+    seen = BSTAT["seen"]
+    ids = {str(r.get("uid", r.get("id"))) for r in rows if r.get("uid", r.get("id")) is not None}
+    ids |= {str(u) for u in known_users} | set(seen)
+    return {"total": len(ids),
+            "d1": sum(1 for _, last in seen.values() if now - last < 86400),
+            "d7": sum(1 for _, last in seen.values() if now - last < 7 * 86400),
+            "new": sum(1 for first, _ in seen.values() if first >= day_start)}
+
+
+async def _bs_group_name(ctx, cid: int) -> str:
+    if cid in CHAT_TITLES:
+        return CHAT_TITLES[cid]
+    try:
+        c = await asyncio.wait_for(ctx.bot.get_chat(cid), 4)
+        CHAT_TITLES[cid] = c.title or f"Group {cid}"
+    except Exception:
+        CHAT_TITLES[cid] = f"Group {cid}"
+    return CHAT_TITLES[cid]
+
+
+async def _bs_render(ctx, page: str):
+    """Text of one /botstats page."""
     try:
         rows = STORE.all_stats()
     except Exception as e:
         print("[store] could not read bot stats:", e)
         rows = []
     now = time.time()
-    day_start = now - now % 86400  # UTC midnight
-    seen = BSTAT["seen"]
-    ids = {str(r.get("uid", r.get("id"))) for r in rows if r.get("uid", r.get("id")) is not None}
-    ids |= {str(u) for u in known_users} | set(seen)
-    total_users = len(ids)
-    active_users = sum(1 for _, last in seen.values() if now - last < 86400)
-    new_today = sum(1 for first, _ in seen.values() if first >= day_start)
-    live = (sum(1 for g in games.values() if getattr(g, "state", "") in SOLO_LIVE)
-            + sum(1 for g in tgames.values() if getattr(g, "state", "") in PLAY_STATES))
+    stamp = time.strftime("%d %b %Y · %H:%M:%S UTC", time.gmtime(now))
+    foot = f"\n{LINE}\n🕒 <i>Updated: {stamp}</i>"
+    u = _bs_user_numbers(rows)
+    ls, lt, lo = _bs_live()
+    live = ls + lt + lo
     done = int(BSTAT.get("done", 0))
     runs = sum(int(r.get("runs") or 0) for r in rows)
     wkts = sum(int(r.get("wkts") or 0) for r in rows)
     overs = sum(int(r.get("bowl_balls") or 0) for r in rows) // 6
+    kinds = BSTAT.get("kinds", {})
+
+    if page == "users":
+        return (f"<b>『 🏏 PLAYER REGISTRY 』</b>\n{LINE}\n"
+                f"<blockquote>" + _bs_tree(("Total Users", f"{u['total']:,}"), ("New Today", f"{u['new']:,}"),
+                                           ("Active 24h", f"{u['d1']:,}"), ("Active 7d", f"{u['d7']:,}"),
+                                           ("Banned", f"{len(BANNED):,}")) + "</blockquote>\n"
+                f"🏏 <b>CAREER TOTALS</b>\n<blockquote>"
+                + _bs_tree(("Runs", f"{runs:,}"), ("Wickets", f"{wkts:,}"), ("Overs bowled", f"{overs:,}"))
+                + "</blockquote>" + foot)
+    if page == "groups":
+        counts = BSTAT.get("groups", {})
+        ordered = sorted(known_chats, key=lambda c: -int(counts.get(str(c), 0)))
+        top = ordered[:10]
+        names = await asyncio.gather(*[_bs_group_name(ctx, c) for c in top])
+        lines = [f"{i}. <b>{html.escape(n)}</b>\n   <code>{c}</code> · {int(counts.get(str(c), 0))} matches"
+                 for i, (c, n) in enumerate(zip(top, names), 1)]
+        more = f"\n<i>Showing the top 10 of {len(ordered)} groups.</i>" if len(ordered) > 10 else ""
+        return (f"<b>『 🏟 STADIUMS 』</b>\n{LINE}\n"
+                f"🏟 Total Groups: <b>{len(known_chats):,}</b>\n\n"
+                + ("\n".join(lines) if lines else "No groups yet.") + more + foot)
+    if page == "matches":
+        return (f"<b>『 ⚔️ MATCH CENTER 』</b>\n{LINE}\n"
+                f"<blockquote>" + _bs_tree(("Total Matches", f"{done + live:,}"), ("Completed", f"{done:,}"),
+                                           ("Active now", f"{live:,}")) + "</blockquote>\n"
+                f"🔥 <b>LIVE RIGHT NOW</b>\n<blockquote>"
+                + _bs_tree(("Solo", ls), ("Team", lt), ("Tournament", lo)) + "</blockquote>\n"
+                f"📊 <b>COMPLETED BY TYPE</b>\n<blockquote>"
+                + _bs_tree(("Solo", f"{int(kinds.get('solo', 0)):,}"), ("Team", f"{int(kinds.get('team', 0)):,}"),
+                           ("Tournament", f"{int(kinds.get('tour', 0)):,}"))
+                + "</blockquote>\n<i>Type counts start from the day this dashboard was added.</i>" + foot)
+    if page == "overlords":
+        sudo = _sudo_ids()
+        ids = sorted(OWNER_IDS)
+        names = []
+        for uid in ids:
+            try:
+                c = await asyncio.wait_for(ctx.bot.get_chat(uid), 4)
+                nm_ = c.full_name or c.first_name or str(uid)
+            except Exception:
+                nm_ = str(uid)
+            names.append(f"👑 <a href=\"tg://user?id={uid}\">{html.escape(nm_)}</a> · <code>{uid}</code>")
+        sudo_line = f"{len(sudo):,}" if sudo is not None else "—"
+        return (f"<b>『 🛡 STAFF ROOM 』</b>\n{LINE}\n"
+                f"<blockquote>" + _bs_tree(("Owners", len(ids)), ("Sudo staff", sudo_line))
+                + "</blockquote>\n" + "\n".join(names) + foot)
+    if page == "system":
+        t0 = time.perf_counter()
+        try:
+            if STORE.kind == "mongo":
+                STORE.client.admin.command("ping")
+            else:
+                STORE.db.execute("SELECT 1").fetchone()
+            db = f"Online ({(time.perf_counter() - t0) * 1000:.2f} ms)"
+        except Exception as e:
+            db = f"Offline · {type(e).__name__}"
+        t1 = time.perf_counter()
+        try:
+            me = await ctx.bot.get_me()
+            api = f"Connected ({(time.perf_counter() - t1) * 1000:.0f} ms) · @{me.username}"
+        except Exception as e:
+            api = f"Error · {type(e).__name__}"
+        try:
+            import telegram
+            lib = f"python-telegram-bot {telegram.__version__}"
+        except Exception:
+            lib = "python-telegram-bot"
+        mods = ", ".join(f"{n} {'✅' if m in sys.modules else '➖'}"
+                         for n, m in (("Tournament", "tournament_mode"), ("Club", "club_mode"),
+                                      ("Auction", "auction_mode")))
+        return (f"<b>『 🖥 SERVER STATUS 』</b>\n{LINE}\n"
+                f"<blockquote>" + _bs_tree(("Uptime", _fmt_uptime(now - _BOOT_TIME)), ("Database", db),
+                                           ("Telegram API", html.escape(api)),
+                                           ("Maintenance", "ON 🔒" if BOT_LOCKED[0] else "OFF (Normal)"),
+                                           ("Storage", html.escape(str(STORE.kind))), ("Version", BOT_VERSION),
+                                           ("Library", lib)) + "</blockquote>\n"
+                f"🧩 {mods}" + foot)
+    if page == "owner":
+        return (f"<b>『 🔐 CONTROL ROOM 』</b>\n{LINE}\n"
+                "<blockquote>/lockbot · /unlockbot — maintenance mode\n"
+                "/bothealth — live health check\n/ban · /unban · /banlist — manage bans\n"
+                "/broadcast — message every user and group\n/backup · /restore — database backup\n"
+                "/setplayzone · /setchannel — change the group and channel links</blockquote>" + foot)
+    # home
+    return (f"<b>『 📊 MATRIX CRICKET · LIVE BOARD 』</b>\n{LINE}\n"
+            f"🏏 <b>{u['total']:,}</b> players · <b>{u['d1']:,}</b> active today · <b>{u['new']:,}</b> new\n"
+            f"🏟 <b>{len(known_chats):,}</b> stadiums (groups)\n"
+            f"⚔️ <b>{done + live:,}</b> matches · <b>{done:,}</b> finished · <b>{live:,}</b> live\n\n"
+            f"<blockquote>🏆 {runs:,} runs  ·  🎯 {wkts:,} wickets  ·  ⏱ {overs:,} overs</blockquote>"
+            f"<i>Active = used the bot in the last 24 hours.</i>" + foot)
+
+
+def _bs_markup(page: str, staff: bool):
+    def b(label, data, style=None):
+        return InlineKeyboardButton(label, callback_data=data)
+    refresh = b("♻️ Update", f"bs:r:{page}")
+    if not staff:
+        return InlineKeyboardMarkup([[refresh]])
+    rows = [[b("🏏 Players", "bs:users"), b("🏟 Stadiums", "bs:groups"), b("⚔️ Matches", "bs:matches")],
+            [b("🛡 Staff", "bs:overlords"), b("🖥 Server", "bs:system")],
+            [refresh, b("🔐 Control Room", "bs:owner")]]
+    if page != "home":
+        rows.append([b("🏠 Home", "bs:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def botstats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/botstats - bot-wide dashboard. Everyone sees the overview; owners and sudo users get the
+    Users / Groups / Matches / Overlords / System / Owner Panel buttons."""
+    staff = bool(update.effective_user and _is_staff(update.effective_user.id))
+    text = await _bs_render(ctx, "home")
+    await update.message.reply_text(text, parse_mode=HTML, reply_markup=_bs_markup("home", staff),
+                                    disable_web_page_preview=True)
+
+
+async def botstats_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    parts = q.data.split(":")
+    page = parts[2] if parts[1] == "r" and len(parts) > 2 else parts[1]
+    staff = _is_staff(q.from_user.id)
+    if page != "home" and not staff:
+        await q.answer("Staff only.", show_alert=True)
+        return
+    await q.answer("Refreshed ✅" if parts[1] == "r" else None)
+    text = await _bs_render(ctx, page)
     try:
-        import telegram
-        lib = f"python-telegram-bot {telegram.__version__}"
-    except Exception:
-        lib = "python-telegram-bot"
-    stamp = time.strftime("%d %b %Y · %H:%M UTC", time.gmtime(now))
-
-    def tree(*items):
-        out = []
-        for i, (k, v) in enumerate(items):
-            out.append(f"{'└' if i == len(items) - 1 else '├'} {k}: <b>{v}</b>")
-        return "\n".join(out)
-
-    text = (
-        f"<b>『 📊 MATRIX CRICKET · BOT STATISTICS 』</b>\n{LINE}\n\n"
-        f"👥 <b>USER STATISTICS</b>\n<blockquote>"
-        + tree(("Total Users", f"{total_users:,}"), ("Active Users", f"{active_users:,}"),
-               ("New Users Today", f"{new_today:,}"))
-        + "</blockquote>\n"
-        f"🎮 <b>GAME STATISTICS</b>\n<blockquote>"
-        + tree(("Total Matches", f"{done + live:,}"), ("Active Matches", f"{live:,}"),
-               ("Completed Matches", f"{done:,}"), ("Total Groups", f"{len(known_chats):,}"))
-        + "</blockquote>\n"
-        f"🏆 <b>GAME RECORDS</b>\n<blockquote>"
-        + tree(("Total Runs", f"{runs:,}"), ("Total Wickets", f"{wkts:,}"), ("Total Overs", f"{overs:,}"))
-        + "</blockquote>\n"
-        f"⚙️ <b>BOT INFORMATION</b>\n<blockquote>"
-        + tree(("Uptime", _fmt_uptime(now - _BOOT_TIME)), ("Version", BOT_VERSION), ("Library", lib))
-        + f"</blockquote>\n{LINE}\n"
-        f"🕒 <i>Last Updated: Just now · {stamp}</i>\n"
-        f"<i>Active = used the bot in the last 24 hours.</i>")
-    await update.message.reply_text(text, parse_mode=HTML)
+        await q.edit_message_text(text, parse_mode=HTML, reply_markup=_bs_markup(page, staff),
+                                  disable_web_page_preview=True)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
 
 
 async def edit_any(msg, text, reply_markup=None, parse_mode=None):
@@ -2017,6 +2180,8 @@ async def track(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and chat.id not in known_chats:
         known_chats.add(chat.id)
         STORE.add_chat(chat.id, chat.title or "")
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and chat.title:
+        CHAT_TITLES[chat.id] = chat.title
 
 
 # =====================================================================
@@ -3173,7 +3338,7 @@ async def finish(ctx, g: Game):
     orange = max(active, key=lambda p: p.runs)
     purple = max(active, key=lambda p: p.wickets)
     potm = max(active, key=lambda p: p.runs + 5 * p.wickets)
-    reward_txt = save_match(active, orange, purple, potm)
+    reward_txt = save_match(active, orange, purple, potm, chat_id=g.chat_id, kind="solo")
     text = (f"<b>『 🏁 SOLO MATCH · FINAL SCORECARD 』</b>\n"
             f"📊 <b>{total_runs}</b> runs · <b>{total_balls}</b> balls · <b>{total_wkts}</b> wickets\n{LINE}\n"
             f"{quote_block(random.choice(SOLO_END_QUOTES))}"
@@ -5495,7 +5660,10 @@ def t_schedule(ctx, g: TeamGame):
         persist_live_team_matches()
         return
     if g.state in ("pick_bat", "pick_bowl"):
-        total, warns = PICK_TIMEOUT, PICK_WARN_AT
+        if g.tour:
+            total, warns = TOUR_PICK_TIMEOUT, TOUR_PICK_WARN_AT
+        else:
+            total, warns = PICK_TIMEOUT, PICK_WARN_AT
     else:
         total, warns = MOVE_TIMEOUT, WARN_AT
     for left in warns + [0]:
@@ -5521,7 +5689,10 @@ async def t_tick(ctx):
         return
     if left:
         uid, verb = waiting_on(g)
-        left_txt = f"{left // 60} min" if left >= 60 else f"{left} sec"
+        if left >= 60:
+            left_txt = f"{left // 60} min" + (f" {left % 60} sec" if left % 60 else "")
+        else:
+            left_txt = f"{left} sec"
         text = f"⏰ {nm(g.players[uid])}, only <b>{left_txt}</b> left to {verb}!"
         _drop_warn(ctx, g)  # replace the previous warning instead of stacking a new one
         sent = await say(ctx, chat_id, text)
@@ -5570,16 +5741,26 @@ async def t_timeout(ctx, g: TeamGame):
         # Team matches require the bowling captain to choose a replacement; never
         # generate a random delivery when the current bowler times out.
         g.bowler = None
-        await say(ctx, g.chat_id,
-                  f"⏱ {who} timed out while bowling. No ball was bowled and no runs were added.\n"
-                  "🧢 Bowling captain, choose a replacement with <code>/bowling [number]</code>.")
+        if g.tour:  # tournament: the batting team gets +6 and the bowling captain must pick a new bowler
+            adjust_runs(g, g.bat, TIMEOUT_PENALTY)
+            await say(ctx, g.chat_id,
+                      f"⏱ {who} timed out while bowling. No ball was bowled.\n"
+                      f"🎁 {tname(g.bat)} get <b>+{TIMEOUT_PENALTY}</b> runs!\n"
+                      f"🧢 Bowling captain, choose a new bowler with <code>/bowling [number]</code> "
+                      f"within <b>{TOUR_PICK_TIMEOUT} sec</b>.")
+        else:
+            await say(ctx, g.chat_id,
+                      f"⏱ {who} timed out while bowling. No ball was bowled and no runs were added.\n"
+                      "🧢 Bowling captain, choose a replacement with <code>/bowling [number]</code>.")
         if g.state != "busy" or g.__dict__.get("busy_phase") != f"timeout:{st}":
             return
         await prompt_bowl(ctx, g)
     else:
         apply_penalty(g, g.bat)
         await say(ctx, g.chat_id, f"⛔ {who} timed out and is <b>OUT</b>!\n"
-                                  f"🚨 {tname(g.bat)} get a <b>-{TIMEOUT_PENALTY}</b> run penalty!")
+                                  f"🚨 {tname(g.bat)} get a <b>-{TIMEOUT_PENALTY}</b> run penalty!"
+                                  + (f"\n🧢 Batting captain, send the new batter within <b>{TOUR_PICK_TIMEOUT} sec</b>."
+                                     if g.tour else ""))
         if g.state != "busy" or g.__dict__.get("busy_phase") != f"timeout:{st}":
             return
         await t_resolve(ctx, g, 0, timed_out=True)
@@ -6062,7 +6243,8 @@ async def t_finish(ctx, g: TeamGame):
     orange = orange if orange.runs else None
     purple = max(ps, key=lambda p: (p.wickets, -p.runs_conceded))
     purple = purple if purple.wickets else None
-    reward_txt = save_match(ps, orange, purple, potm, winners)
+    reward_txt = save_match(ps, orange, purple, potm, winners, chat_id=g.chat_id,
+                             kind="tour" if getattr(g, "tour", None) else "team")
     h2h_record("team", [(x, g.players[x].name, y, g.players[y].name,
                          x if winner == "A" else y if winner == "B" else None)
                         for x in g.teams["A"] for y in g.teams["B"] if x in g.players and y in g.players])
@@ -6363,7 +6545,8 @@ async def finish_duel(ctx, g: Game, forfeit_uid=None):
         result = f"🏆 {nm(winner)} wins {by}!"
     else:
         winner, result = None, "🤝 <b>IT'S A TIE!</b>"
-    reward_txt = (None if g.ai else save_match([p1, p2], None, None, None, {winner.uid} if winner else set()))
+    reward_txt = (None if g.ai else save_match([p1, p2], None, None, None, {winner.uid} if winner else set(),
+                                              chat_id=g.chat_id, kind="solo"))
     if not g.ai:
         h2h_record("duel", [(p1.uid, p1.name, p2.uid, p2.name, winner.uid if winner else None)])
     rows = []
@@ -7079,6 +7262,7 @@ def main():
     app.add_handler(CommandHandler("jersey", jersey_cmd))
     app.add_handler(CommandHandler("h2h", h2h_cmd))
     app.add_handler(CommandHandler("botstats", botstats_cmd))
+    app.add_handler(CallbackQueryHandler(botstats_cb, pattern=r"^bs:"))
     app.add_handler(CommandHandler("bothealth", bothealth_cmd))
     app.add_handler(CommandHandler(["user_ranks", "userranks"], user_ranks_cmd))
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))

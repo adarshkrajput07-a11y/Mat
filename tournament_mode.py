@@ -12,6 +12,7 @@ Team matches only.  Flow:
   /edittour tournament rules: overs, playing XI size, mode, pick time, timezone, points
   Teams: /addteam /addcap /addvc /addsquad /removesquad /rmsquad /syncsquad /setsquadsize /squadcap /squadvc /setteamlogo /removesquadlogo /changecap /tourteams /squad
   Stats: /tourrecords /orangecap /purplecap /mvprace
+  Stat fixes (host): /addtourruns [runs] and /addtourwicket [wickets] (reply to / @mention the player; negative numbers take stats away)
   Stages: group -> /endgroupstage -> (Super N) -> /startplayoffs -> Qualifier 1 / Eliminator / Qualifier 2 / Final
   When a match's time arrives the bot opens the Playing-XI picker for the captain and vice
   captain of both teams, then hands the match to the normal Team engine in bot.py (toss -> play).
@@ -230,6 +231,8 @@ def register(app):
                      ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd), ("tourteams", tourteams_cmd),
                      ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
                      ("purplecap", purplecap_cmd), ("mvprace", mvprace_cmd),
+                     ("addtourruns", addtourruns_cmd), ("addtourwicket", addtourwicket_cmd),
+                     ("addtourwickets", addtourwicket_cmd),
                      ("endgroupstage", endgroupstage_cmd), ("startplayoffs", startplayoffs_cmd)):
         app.add_handler(CommandHandler(name, fn))
     # match-time lock: runs before every other handler (group -1)
@@ -4923,6 +4926,21 @@ def player_totals(t):
         pu = m["card"].get("potm")
         if pu in agg:
             agg[pu]["potm"] += 1
+    # runs / wickets the host added by hand (/addtourruns, /addtourwicket), e.g. for a player who switched accounts
+    for key, adj in (t.get("adj") or {}).items():
+        try:
+            uid = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not adj.get("runs") and not adj.get("wkts"):
+            continue
+        a = agg.setdefault(uid, {"uid": uid, "name": adj.get("name", f"Player {uid}"), "tid": adj["tid"], "m": 0,
+                                "inn": 0, "runs": 0, "balls": 0, "fours": 0, "sixes": 0,
+                                "hs": 0, "wkts": 0, "bb": 0, "rc": 0, "bw": 0, "br": 0,
+                                "potm": 0})
+        a["runs"] = max(0, a["runs"] + int(adj.get("runs", 0)))
+        a["wkts"] = max(0, a["wkts"] + int(adj.get("wkts", 0)))
+        a["hs"] = max(a["hs"], a["runs"] if not a["m"] else 0)
     return agg
 
 
@@ -4995,6 +5013,61 @@ async def _stat_cmd(update, ctx, title, fn, foot="", key=None):
     if key:
         await _banner(ctx, update.effective_chat.id, key, f"<b>{fancy(title.split(' ', 1)[1])}</b>")
     await _reply(update.message, head(f"{title} · {esc(t['name']).upper()}") + body + foot)
+
+
+async def _add_tour_stat(update, ctx, field, label, cmd):
+    """Shared body of /addtourruns and /addtourwicket: host adds (or, with a minus, removes) runs / wickets."""
+    msg, user = update.message, update.effective_user
+    usage = (f"Usage: <code>/{cmd} [{label}] @player</code>\n"
+             f"Or reply to the player's message: <code>/{cmd} [{label}]</code>\n"
+             f"Use a minus (<code>-3</code>) to take {label} away again.")
+    t = _read_tour(update) or _host_tour(update)
+    if not t:
+        await msg.reply_text("I couldn't tell which tournament. Use this in its group.")
+        return
+    if not _can_edit(t, user.id):
+        await msg.reply_text(f"Only the tournament host, a co-host, a sudo user or the owner can use /{cmd}.")
+        return
+    args = list(ctx.args or [])
+    idx = next((i for i, a in enumerate(args) if re.fullmatch(r"[+-]?\d{1,4}", a)), None)
+    if idx is None:
+        await _reply(msg, usage)
+        return
+    amount = int(args.pop(idx))
+    if amount == 0:
+        await _reply(msg, usage)
+        return
+    pool = [p for tm in t["teams"].values() for p in tm["players"]]
+    players, errs = await _players_from(ctx, msg, args, pool)
+    out = [f"❌ {e}" for e in errs]
+    if not players:
+        await _reply(msg, ("\n".join(out) + "\n\n" if out else "") + usage)
+        return
+    adj = t.setdefault("adj", {})
+    for uid, name in players:
+        tm = _team_of_uid(t, uid)
+        if not tm:
+            out.append(f"❌ {esc(name)} is not in any squad of this tournament. Add them with /addsquad first.")
+            continue
+        row = adj.setdefault(str(uid), {"uid": uid, "name": _pname(tm, uid) or name, "tid": tm["id"],
+                                        "runs": 0, "wkts": 0})
+        row["name"], row["tid"] = _pname(tm, uid) or name, tm["id"]
+        row[field] += amount
+        tot = player_totals(t).get(uid, {})
+        sign = "+" if amount > 0 else ""
+        out.append(f"✅ {B.link(uid, row['name'])} <code>{esc(tm['code'])}</code> · <b>{sign}{amount}</b> {label}\n"
+                   f"   Now: <b>{tot.get('runs', 0)}</b> runs · <b>{tot.get('wkts', 0)}</b> wickets "
+                   f"(host adjustment: {row['runs']:+d} runs, {row['wkts']:+d} wkts)")
+    _save()
+    await _reply(msg, "\n".join(out))
+
+
+async def addtourruns_cmd(update, ctx):
+    await _add_tour_stat(update, ctx, "runs", "runs", "addtourruns")
+
+
+async def addtourwicket_cmd(update, ctx):
+    await _add_tour_stat(update, ctx, "wkts", "wickets", "addtourwicket")
 
 
 async def orangecap_cmd(update, ctx):
