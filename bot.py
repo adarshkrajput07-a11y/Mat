@@ -56,6 +56,11 @@ TIMEOUT_PENALTY = 6  # runs deducted from a team when its batter/bowler times ou
 # Tournament matches: the captain gets 150 s to send a new batter / bowler (warnings at 90, 60, 30 and 15 s left)
 TOUR_PICK_TIMEOUT = 150
 TOUR_PICK_WARN_AT = [90, 60, 30, 15]
+# Test mode (team / tournament matches): 2 innings a side, no over limit
+TEST_LIVES = 4          # hearts a batter has in each innings
+TEST_MAX_ZEROS = 2      # 0s a batter may play in ONE over; every extra 0 costs a life
+TEST_POWER_AFTER = 10   # after this many balls a batter faces, the next ball is a free 1-6 "power ball"
+TEST_FOLLOW_ON = 100    # first-innings lead that allows the follow-on
 HTML = ParseMode.HTML
 SUPPORT_URL = "https://t.me/Suiiiiiii_0007"
 # Telegram user ids of the bot owners (comma separated in Railway Variables: OWNER_IDS=111,222)
@@ -393,6 +398,8 @@ def win_predictor_text(g) -> str:
 
 
 async def _win_predictor_post(ctx, g):
+    if g.test:  # the predictor needs a fixed number of overs
+        return
     try:
         await say(ctx, g.chat_id, win_predictor_text(g))
     except Exception:
@@ -489,6 +496,10 @@ class Player:
     hattricks: int = 0
     dm_ok: bool = True  # False until the player has started the bot in DM
     batted: bool = True  # team mode: False until the player reaches the crease
+    inn_runs: int = 0    # Test mode: runs / balls in the CURRENT innings (runs / balls above are the match total)
+    inn_balls: int = 0
+    lives: int = 4       # Test mode: hearts left in this innings
+    ov_zeros: int = 0    # Test mode: 0s played in the current over
 
 
 @dataclass
@@ -735,10 +746,10 @@ async def celebrate(ctx, g, bat, before: int):
     """Announce 50 / 100 / 150 / 200 when `bat` has just crossed it (before = runs before the ball).
     A new milestone with no media of its own re-uses the media of the one below it."""
     for mark, key, fallback, text in MILESTONES:
-        if before < mark <= bat.runs:
+        if before < mark <= bs_runs(g, bat):
             use = next((k for k in (key, fallback, "fifty") if k and MEDIA.get(k)), key)
             await say_media(ctx, g.chat_id, use, text.format(
-                who=nm(bat), balls=bat.balls, q=quote_block(random.choice(MILESTONE_QUOTES[mark]))))
+                who=nm(bat), balls=bs_balls(g, bat), q=quote_block(random.choice(MILESTONE_QUOTES[mark]))))
             return
 
 
@@ -3370,8 +3381,8 @@ TEAM_RESOLVE_TIMEOUT = 40
 TEAM_RECOVERY_TIMEOUT = 20
 TEAM_BUSY_RECOVERY_AFTER = 45
 ICON = {"A": "🔴", "B": "🔵"}
-PLAY_STATES = ("pick_bat", "pick_bowl", "await_bowl", "await_bat", "busy")
-WAIT_STATES = ("pick_bat", "pick_bowl", "await_bowl", "await_bat")
+PLAY_STATES = ("pick_bat", "pick_bowl", "await_bowl", "await_bat", "followon", "busy")
+WAIT_STATES = ("pick_bat", "pick_bowl", "await_bowl", "await_bat", "followon")
 TOSS_STATES = ("toss_call", "toss_choice")
 LOBBY_WARN = {
     60: "⏳ <b>1 MINUTE REMAINING!</b> Join Team A or Team B now!",
@@ -3379,12 +3390,26 @@ LOBBY_WARN = {
     15: "🚨 <b>15 SECONDS REMAINING!</b> Last chance to pick your team!",
     5: "⚠️ <b>5 SECONDS REMAINING!</b> Locking teams now!",
 }
+def test_rules_text() -> str:
+    return (f"🧪 <b>TEST MATCH</b> · 2 innings a side · no over limit\n{LINE}\n"
+            f"❤️ Every batter has <b>{TEST_LIVES}</b> lives in each innings\n"
+            f"0️⃣ Max <b>{TEST_MAX_ZEROS}</b> zeros in an over — every extra 0 costs a life\n"
+            f"🔢 Shots <b>0–3</b> only, plus a 🔥 <b>1–6 power ball</b> after every {TEST_POWER_AFTER} balls faced\n"
+            f"🔁 Follow-on if the first-innings lead is <b>{TEST_FOLLOW_ON}+</b> · a draw only when scores are level")
+
+
 HOST_TEXT = "<b>『 👑 HOST SELECTION 』</b>\n" + LINE + "\nClaim the match host seat 👇"
 HOST_KB = Markup([[Btn("👑 I'm the Host", callback_data="t:host"),
                    Btn("✖️ Cancel", callback_data="t:cancel")]])
+# Step 1 after the host is chosen: the match FORMAT. Step 2 (TMODE_KB): spam-free or normal gameplay.
+TFMT_KB = Markup([[Btn("🏏 Normal Mode", callback_data="t:fmt:normal"),
+                   Btn("🧪 Test Match Mode", callback_data="t:fmt:test")],
+                  [Btn("⬅️ Back", callback_data="t:back")]])
 TMODE_KB = Markup([[Btn("🛡️ Spam-Free Mode", callback_data="t:gm:spam"),
                     Btn("⚔️ Normal Mode", callback_data="t:gm:normal")],
-                   [Btn("⬅️ Back", callback_data="t:back")]])
+                   [Btn("⬅️ Back", callback_data="t:fmtback")]])
+TFMT_TEXT = ("🏏 <b>Normal Mode</b> · limited overs, 1 innings each\n"
+             "🧪 <b>Test Match Mode</b> · 2 innings each, no over limit, 4 lives, follow-on, draws")
 TEAM_KB = Markup([[Btn("🔴 Join Team A", callback_data="t:join:A"),
                    Btn("🔵 Join Team B", callback_data="t:join:B")],
                   [Btn("🚪 Leave Lobby", callback_data="t:leave")]])
@@ -3433,6 +3458,12 @@ class TeamGame:
     tour: Optional[tuple] = None   # (tournament id, match no) when played inside a tournament
     bets: dict = field(default_factory=dict)  # uid -> (team, amount, name): /bet in the 1st innings
     resolving: bool = False              # prevents the same ball being resolved twice
+    test: bool = False                   # Test match: 4 innings, no over limit
+    inn_log: list = field(default_factory=list)   # Test: finished innings [{team, score, wkts, balls}]
+    order: list = field(default_factory=list)     # Test: batting order of the 4 innings
+    tcarry: dict = field(default_factory=dict)    # Test: penalty runs waiting for a team's next innings
+    follow_on: bool = False
+    test_result: dict = field(default_factory=dict)
 
 
 tgames: dict = {}  # chat_id -> TeamGame
@@ -3444,7 +3475,7 @@ LIVE_TEAM_MATCH_KEY = "live_tournament_team_matches"
 LIVE_TEAM_MATCH_VERSION = 1
 LIVE_TEAM_MATCH_STABLE_STATES = {
     "overs", "toss_call", "toss_choice", "pick_bat", "pick_bowl",
-    "await_bowl", "await_bat"
+    "await_bowl", "await_bat", "followon"
 }
 
 
@@ -3593,6 +3624,8 @@ async def _rearm_team_match(ctx, g):
     elif g.state == "toss_choice":
         cap = g.players[g.captains[g.toss_winner]]
         ctx.application.create_task(_toss_ask(ctx, g, cap))
+    elif g.state == "followon":
+        await test_ask_followon(ctx, g, g.inn_log[0]["score"] - g.inn_log[1]["score"])
     elif g.state in ("pick_bat", "pick_bowl"):
         await advance(ctx, g)
     elif g.state == "await_bowl":
@@ -3946,7 +3979,7 @@ def squad_text(g: "TeamGame", side: str) -> str:
     else:
         out += f"{LINE}\n🏏 On Strike: {strike}\n"
         if g.bowler in g.players:
-            out += f"⚾ Bowling: {nm(g.players[g.bowler])} · over {g.balls // 6 + 1}/{g.overs}"
+            out += f"⚾ Bowling: {nm(g.players[g.bowler])} · over {ov_tag(g)}"
         else:
             out += "🪧 No bowler assigned yet. Captain must send a bowler."
             if g.state == "pick_bowl" and cap in g.players:
@@ -3979,7 +4012,44 @@ def score_line(g: TeamGame) -> str:
     return f"{ICON[g.bat]} <b>{g.score}/{g.wkts}</b> ({g.balls // 6}.{g.balls % 6} ov)"
 
 
+def hearts(p) -> str:
+    """Test mode: the batter's lives as hearts, e.g. ❤️❤️❤️🖤"""
+    n = max(0, min(TEST_LIVES, p.lives))
+    return "❤️" * n + "🖤" * (TEST_LIVES - n)
+
+
+def test_power_ball(p) -> bool:
+    """Test mode: after every 10 balls a batter faces, the next one is a free 1-6 shot."""
+    return p.inn_balls % (TEST_POWER_AFTER + 1) == TEST_POWER_AFTER
+
+
+def bs_runs(g, p) -> int:
+    return p.inn_runs if g.test else p.runs
+
+
+def bs_balls(g, p) -> int:
+    return p.inn_balls if g.test else p.balls
+
+
+def ov_tag(g) -> str:
+    return str(g.balls // 6 + 1) if g.test else f"{g.balls // 6 + 1}/{g.overs}"
+
+
+def test_total(g, side: str, live: bool = True) -> int:
+    """Test mode: all runs of `side` so far (finished innings + the innings in progress)."""
+    tot = sum(i["score"] for i in g.inn_log if i["team"] == side)
+    return tot + (g.score if live and side == g.bat else 0)
+
+
 def chase_line(g: TeamGame) -> str:
+    if g.test:
+        if g.innings == 4:
+            return f"\n🎯 Need <b>{max(g.target - g.score, 0)}</b> to win"
+        if g.innings == 1:
+            return ""
+        diff = test_total(g, g.bat) - test_total(g, other(g.bat))
+        return ("\n📈 Scores level" if diff == 0 else
+                f"\n📈 {'Lead' if diff > 0 else 'Trail'} by <b>{abs(diff)}</b>")
     if g.innings != 2:
         return ""
     return (f"\n🎯 Need <b>{max(g.target - g.score, 0)}</b> from "
@@ -3993,6 +4063,8 @@ def eligible_batters(g: TeamGame) -> list:
 
 def _bowl_limits(g: TeamGame):
     """(max overs per bowler, bowlers per team allowed that maximum); 0 = no limit. Tournament matches only."""
+    if g.test:  # no over limits in a Test
+        return 0, 0
     r = getattr(g, "bowl_rules", None)
     if r is None and g.tour:
         try:
@@ -4050,6 +4122,8 @@ def impact_wkt_bonus(g: TeamGame, side: str, out_u: int):
 
 
 def innings_over(g: TeamGame) -> bool:
+    if g.test:
+        return g.wkts >= wkt_cap(g, g.bat) or (g.innings == 4 and g.score >= g.target)
     return (g.balls >= g.overs * 6
             or g.wkts >= wkt_cap(g, g.bat)
             or (g.innings == 2 and g.score >= g.target))
@@ -4065,6 +4139,8 @@ def reset_innings(g: TeamGame):
     g.bat_list_shown = g.bowl_list_shown = False
     for p in g.players.values():
         p.wkt_streak = 0
+        p.inn_runs = p.inn_balls = p.ov_zeros = 0
+        p.lives = TEST_LIVES
 
 
 async def say_long(ctx, chat_id, text, markup=None):
@@ -4607,7 +4683,7 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await edit_any(q.message,
                        f"👑 <b>HOST:</b> {link(user.id, user.full_name)}\n{LINE}\n"
-                       "Select gameplay mode 👇", reply_markup=TMODE_KB)
+                       f"{TFMT_TEXT}\n\nSelect the match mode 👇", reply_markup=TFMT_KB)
 
     elif act == "cancel":
         if g.state != "host":
@@ -4617,17 +4693,30 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await edit_any(q.message, "❌ Match cancelled.")
 
-    elif act in ("back", "gm"):
+    elif act in ("back", "gm", "fmt", "fmtback"):
         if g.state != "mode" or user.id != g.host_id:
             await q.answer("Only the host can use these buttons.", show_alert=True)
             return
         await q.answer()
         if act == "back":
             g.host_id, g.host_name, g.state = None, "", "host"
+            g.test = False
             await edit_any(q.message, HOST_TEXT, reply_markup=HOST_KB)
+        elif act == "fmtback":
+            await edit_any(q.message,
+                           f"👑 <b>HOST:</b> {link(g.host_id, g.host_name)}\n{LINE}\n"
+                           f"{TFMT_TEXT}\n\nSelect the match mode 👇", reply_markup=TFMT_KB)
+        elif act == "fmt":
+            g.test = parts[2] == "test"
+            g.overs = 0
+            await edit_any(q.message,
+                           f"👑 <b>HOST:</b> {link(g.host_id, g.host_name)}\n"
+                           f"{'🧪 Test Match Mode' if g.test else '🏏 Normal Mode'}\n{LINE}\n"
+                           "Select gameplay mode 👇", reply_markup=TMODE_KB)
         else:
             g.spam_free = parts[2] == "spam"
-            await edit_any(q.message, "✅ <b>Match rules saved.</b>")
+            await edit_any(q.message, "✅ <b>Match rules saved.</b>"
+                                      + ("\n🧪 <b>Test Match Mode</b>" if g.test else ""))
             await open_team_lobby(ctx, g)
 
     elif act == "join":
@@ -4752,7 +4841,8 @@ async def open_team_lobby(ctx, g: TeamGame):
     cancel_jobs(ctx, f"tlobby:{g.chat_id}")
     text = (f"<b>『 ✅ TEAM REGISTRATION IS OPEN 』</b>\n{LINE}\n"
             f"⏳ Lobby closes in <b>{fmt_secs(TEAM_LOBBY_SECONDS)}</b>\n"
-            f"👥 Minimum <b>{MIN_TEAM} players</b> per side\n\n"
+            f"👥 Minimum <b>{MIN_TEAM} players</b> per side\n"
+            + ("🧪 Format: <b>Test Match</b> (2 innings a side, no over limit)\n" if g.test else "") + "\n"
             "<i>Tap a team to join — switched sides? Hit 🚪 Leave Lobby and "
             "pick again before the lock!</i> 👇")
     m = await say_media(ctx, g.chat_id, "team_lobby", text, TEAM_KB)
@@ -4830,18 +4920,21 @@ async def after_captains(ctx, g: TeamGame):
     g.state = "overs"
     club = _club_rules(g)
     if club:  # scheduled club fixture: the match length comes from /clubsetup
+        g.test = False
         g.overs = club["overs"]
         await say(ctx, g.chat_id,
                   f"📜 <b>CLUB MATCH RULES</b>\n{LINE}\n"
                   f"🎯 <b>{club['overs']}</b> over{'s' if club['overs'] != 1 else ''} a side · "
                   f"👥 up to <b>{club['playing']}</b> players a side\n"
                   f"⚡ Impact Player {'ON' if club['impact'] else 'OFF'} · 🔁 Re-bat {'ON' if club['rebat'] else 'OFF'}")
-    if g.overs:  # host already ran /setover
+    if g.overs or g.test:  # the format was chosen in the mode menu, or the host already ran /setover
+        if g.test:
+            await say(ctx, g.chat_id, test_rules_text())
         await begin_toss(ctx, g)
         return
     await say(ctx, g.chat_id,
               f"👑 {link(g.host_id, g.host_name)}, set the match length with "
-              f"<code>/setover &lt;overs&gt;</code> (1–{MAX_OVERS})\n"
+              f"<code>/setover &lt;overs&gt;</code> (1–{MAX_OVERS}) or <code>/setover test</code> for a Test match\n"
               f"⏳ Defaults to 2 overs in {OVERS_SECONDS}s.")
     ctx.job_queue.run_once(t_over_default, OVERS_SECONDS, data=g.chat_id,
                            name=f"tover:{g.chat_id}")
@@ -5345,10 +5438,18 @@ async def setover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if club:
         await msg.reply_text(f"🔒 Club match: the overs are fixed at {club['overs']} (set by the owner with /clubsetup).")
         return
-    if not ctx.args or not ctx.args[0].isdigit() or not 1 <= int(ctx.args[0]) <= MAX_OVERS:
-        await msg.reply_text(f"Usage: /setover <1-{MAX_OVERS}>")
+    if ctx.args and ctx.args[0].lower() == "test":
+        g.test, g.overs = True, 0
+        if g.state == "overs":
+            await say(ctx, chat.id, test_rules_text())
+            await begin_toss(ctx, g)
+        else:
+            await msg.reply_text("✅ Test match selected. The match starts once both captains are chosen.")
         return
-    g.overs = int(ctx.args[0])
+    if not ctx.args or not ctx.args[0].isdigit() or not 1 <= int(ctx.args[0]) <= MAX_OVERS:
+        await msg.reply_text(f"Usage: /setover <1-{MAX_OVERS}>  or  /setover test")
+        return
+    g.overs, g.test = int(ctx.args[0]), False
     if g.state == "overs":
         await begin_toss(ctx, g)
     else:
@@ -5365,6 +5466,9 @@ async def changeover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if g.tour:
         await msg.reply_text("This is a tournament match, so its overs come from the tournament rules "
                              "(the tournament host can change them with /edittour).")
+        return
+    if g.test:
+        await msg.reply_text("This is a Test match: the overs are not fixed.")
         return
     if not await is_admin(ctx, g, user.id):
         await msg.reply_text("Only the match host can change the overs.")
@@ -5613,12 +5717,25 @@ async def begin_match(ctx, g: TeamGame):
                     f"<b>『 🏟 TEAM ARENA: LIVE 』</b>\n{LINE}\n<blockquote>{teams_body(g)}</blockquote>{LINE}\n"
                     f"🪙 Toss: {tname(g.toss_winner)} won and chose to "
                     f"{'bat' if g.bat == g.toss_winner else 'bowl'}\n"
-                    f"🎯 <b>{g.overs}</b> over{'s' if g.overs != 1 else ''} a side | {mode}")
+                    + (f"🏏 <b>TEST MATCH</b> · 2 innings a side · no over limit | {mode}" if g.test else
+                       f"🎯 <b>{g.overs}</b> over{'s' if g.overs != 1 else ''} a side | {mode}"))
     await prompt_bat(ctx, g)
 
 
 def adjust_runs(g: TeamGame, team: str, delta: int):
     """Add `delta` runs (negative = penalty) to `team`, wherever its score currently lives."""
+    if g.test:
+        if team == g.bat:
+            g.score += delta
+        elif g.innings <= 3:  # it still has an innings to come: the runs wait for it
+            g.tcarry[team] = g.tcarry.get(team, 0) + delta
+        else:                 # it has finished batting: change its last innings and move the target
+            for i in reversed(g.inn_log):
+                if i["team"] == team:
+                    i["score"] += delta
+                    break
+            g.target += delta
+        return
     if team == g.bat:                      # currently batting
         g.score += delta
     elif g.innings == 1:                   # bowling now, bats next innings
@@ -5659,7 +5776,7 @@ def t_schedule(ctx, g: TeamGame):
     if is_paused(g):  # /resume starts the countdown again
         persist_live_team_matches()
         return
-    if g.state in ("pick_bat", "pick_bowl"):
+    if g.state in ("pick_bat", "pick_bowl", "followon"):
         if g.tour:
             total, warns = TOUR_PICK_TIMEOUT, TOUR_PICK_WARN_AT
         else:
@@ -5673,6 +5790,8 @@ def t_schedule(ctx, g: TeamGame):
 
 
 def waiting_on(g: TeamGame):
+    if g.state == "followon":
+        return g.captains[g.inn_log[0]["team"]], "decide on the follow-on"
     if g.state == "pick_bat":
         return g.captains[g.bat], "pick the batter"
     if g.state == "pick_bowl":
@@ -5709,6 +5828,11 @@ async def t_timeout(ctx, g: TeamGame):
     g.state = "busy"
     g.__dict__["busy_since"] = time.time()
     g.__dict__["busy_phase"] = f"timeout:{st}"
+    if st == "followon":  # nobody decided: no follow-on, the leading side bats again
+        cancel_jobs(ctx, f"tmove:{g.chat_id}")
+        await say(ctx, g.chat_id, f"⏱ {nm(g.players[uid])} didn't decide in time — <b>no follow-on</b>.")
+        await test_begin_third(ctx, g, False)
+        return
     logging.getLogger("cricket").warning(
         "Team timeout started (chat=%s, phase=%s, innings=%s, balls=%s)",
         g.chat_id, st, g.innings, g.balls)
@@ -5798,6 +5922,7 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
     else:
         g.non_striker, role = uid, ("NON-STRIKER" if opening else "NEW BATTER")
     g.players[uid].batted = True
+    g.players[uid].ov_zeros = 0
     who, side = nm(g.players[uid]), team_label(g, g.bat)
     if uid in OWNER_IDS:  # a bot owner is batting: special post instead of NEW BATTER / STRIKER / NON-STRIKER
         await say_media(ctx, g.chat_id, "owner_bat", owner_bat_text(who, role, side))
@@ -5843,7 +5968,7 @@ async def prompt_bowl(ctx, g: TeamGame):
     else:
         lst = "\n<i>(Send /bowling to view the list.)</i>"
     await say_tmp(ctx, g.chat_id,
-              f"<b>『 ⚾ BOWLER CALL · OVER {g.balls // 6 + 1}/{g.overs} 』</b>\n{LINE}\n"
+              f"<b>『 ⚾ BOWLER CALL · OVER {ov_tag(g)} 』</b>\n{LINE}\n"
               f"{nm(cap)}, choose the bowler:\n<code>/bowling &lt;number&gt;</code>\n"
               f"<i>(The last over's bowler can't bowl again.)</i>{lst}")
 
@@ -5853,7 +5978,7 @@ async def assign_bowler(ctx, g: TeamGame, uid: int):
     await sweep(ctx, g.chat_id)  # the captain's "choose the bowler" call is answered
     g.bowler = uid
     await say_tmp(ctx, g.chat_id, f"⚾ {nm(g.players[uid])} will bowl "
-                              f"<b>over {g.balls // 6 + 1}/{g.overs}</b>.")
+                              f"<b>over {ov_tag(g)}</b>.")
     await advance(ctx, g)
 
 
@@ -5869,7 +5994,7 @@ async def call_tbowl(ctx, g: TeamGame):
     ball = g.balls % 6 + 1
     await say_media_tmp(ctx, g.chat_id, "bowling_call",
                     f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
-                    f"<blockquote>⚾ {nm(bowler)} to {nm(bat)}\n🔢 Over {g.balls // 6 + 1}/{g.overs} · Ball {ball}/6</blockquote>"
+                    f"<blockquote>⚾ {nm(bowler)} to {nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6</blockquote>"
                     f"📩 <i>Send your delivery in DM</i>",
                     Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
@@ -5900,6 +6025,20 @@ async def call_tbat(ctx, g: TeamGame):
     t_schedule(ctx, g)
     await sweep(ctx, g.chat_id)  # bowling call + "will bowl" note are done with
     ht = hattrick_ball(g, g.bowler)
+    if g.test:
+        sp = g.players[g.striker]
+        if test_power_ball(sp):
+            rule = "🔥 <b>POWER BALL!</b> Play any shot from <b>1–6</b>"
+        else:
+            to_pow = TEST_POWER_AFTER - sp.inn_balls % (TEST_POWER_AFTER + 1)
+            rule = (f"Play <b>{'1' if ht else '0'}–3</b> · 0s left this over: "
+                    f"<b>{max(TEST_MAX_ZEROS - sp.ov_zeros, 0)}</b>\n🔥 Power ball in <b>{to_pow}</b>")
+        await say_media_tmp(ctx, g.chat_id, "face_ball",
+                            f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{HATTRICK_WARN if ht else ''}"
+                            f"{nm(sp)} <b>{sp.inn_runs}[{sp.inn_balls}]</b> · Over {ov_tag(g)} · "
+                            f"Ball {g.balls % 6 + 1}/6\n❤️ Lives: {hearts(sp)} <b>({sp.lives})</b>\n"
+                            f"{rule}{chase_line(g)}")
+        return
     await say_media_tmp(ctx, g.chat_id, "face_ball",
                     f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{HATTRICK_WARN if ht else ''}"
                     f"{nm(g.players[g.striker])} "
@@ -5919,6 +6058,16 @@ async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     logging.getLogger("cricket").info(
         "Team group input received (chat=%s, state=%s)", g.chat_id, g.state)
     if g.state == "await_bat" and update.effective_user.id == g.striker:
+        if g.test:  # Test rules: 0-3 on normal balls, 1-6 on the power ball (the timer keeps running)
+            sh = int(update.message.text)
+            if test_power_ball(g.players[g.striker]):
+                if sh == 0:
+                    await update.message.reply_text("🔥 Power ball! Play any shot from 1–6.")
+                    return
+            elif sh > 3:
+                await update.message.reply_text("🚫 Test mode: play 0–3 on this ball. "
+                                                "4–6 are only allowed on the 🔥 power ball.")
+                return
         if update.message.text == "0" and hattrick_ball(g, g.bowler):  # hat-trick ball: 1-6 only
             await update.message.reply_text("🎩 Hat-trick ball! Bat from 1-6")
             return  # the timer keeps running
@@ -5941,50 +6090,68 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
     bowl.balls_bowled += 1
     g.balls += 1
     ovs = f"{(g.balls - 1) // 6}.{(g.balls - 1) % 6 + 1}"
+    lives_out, life_msg = False, ""
+    if g.test:
+        bat.inn_balls += 1
+        if not timed_out and shot == 0:
+            bat.ov_zeros += 1
+            if bat.ov_zeros > TEST_MAX_ZEROS:  # too many 0s in one over: a life goes
+                bat.lives -= 1
+                if bat.lives <= 0:
+                    lives_out = True
+                else:
+                    life_msg = (f"\n💔 {nm(bat)} played too many 0s this over and lost a life · "
+                                f"{hearts(bat)} <b>({bat.lives} left)</b>")
+    br, bb = (bat.inn_runs, bat.inn_balls) if g.test else (bat.runs, bat.balls)
 
-    if timed_out or shot == g.bowl_value:
+    if timed_out or lives_out or shot == g.bowl_value:
         g.wkts += 1
         g.out.add(bat.uid)
         g.striker = None
         pship_reset(g)  # the partnership ends with the wicket
-        bat.ducks += bat.runs == 0
-        if not timed_out:
+        bat.ducks += br == 0
+        if not timed_out and not lives_out:
             bowl.wickets += 1
             bowl.wkt_streak += 1
-            if bat.runs == 0:
-                kind, wq = ("GOLDEN DUCK", rq(GOLDEN_QUOTES)) if bat.balls == 1 else ("DUCK", rq(DUCK_QUOTES))
+            if br == 0:
+                kind, wq = ("GOLDEN DUCK", rq(GOLDEN_QUOTES)) if bb == 1 else ("DUCK", rq(DUCK_QUOTES))
             else:
                 kind, wq = "BOWLED", rq(BOWLED_QUOTES)
             line = f"<b>{kind}</b> · {nm(bowl)} STRIKES!\n<i>“{wq}”</i>"
+        elif lives_out:
+            kind = "OUT OF LIVES"
+            line = (f"<b>OUT OF LIVES</b> · {hearts(bat)} no hearts left!\n"
+                    "<i>“Dot pe dot, ab pavilion ka rasta pakdo guru!”</i>")
         else:
             kind = "TIMED OUT"
             line = f"<b>TIMED OUT</b> · walked off the field!\n<i>“{rq(TIMED_QUOTES)}”</i>"
         _log(g, ovs, "W", bat, bowl, kind)
-        await say_media(ctx, g.chat_id, "duck" if bat.runs == 0 else "wicket",
+        await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket",
                         f"💥 <b>W I C K E T !</b>\n<blockquote>{line}</blockquote>"
-                        f"❌ {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b) · {bat.fours}×4 {bat.sixes}×6\n"
-                        + ("" if timed_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
+                        f"❌ {nm(bat)} · <b>{br}</b> ({bb}b) · {bat.fours}×4 {bat.sixes}×6\n"
+                        + ("" if timed_out or lives_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
                         + f"📊 {score_line(g)}")
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
                             f"🎩 <b>HAT-TRICK!</b>\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
     else:
-        before = bat.runs
+        before = bs_runs(g, bat)
         bowl.wkt_streak = 0
         bat.runs += shot
+        bat.inn_runs += shot
         bowl.runs_conceded += shot
         g.score += shot
         bat.fours += shot == 4
         bat.sixes += shot == 6
-        bat.fifties += before < 50 <= bat.runs
-        bat.hundreds += before < 100 <= bat.runs
+        bat.fifties += before < 50 <= bs_runs(g, bat)
+        bat.hundreds += before < 100 <= bs_runs(g, bat)
         said = random.choice(RUN_QUOTES[shot])
         _log(g, ovs, shot, bat, bowl, said)
         await say_media(ctx, g.chat_id, f"run_{shot}",
                         f"{RUN_ICON[shot]} <b>{RUN_TAG[shot]}</b>\n{quote_block(said)}"
-                        f"👤 {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b)\n⚾ {nm(bowl)}\n"
-                        f"📊 {score_line(g)}")
+                        f"👤 {nm(bat)} · <b>{bs_runs(g, bat)}</b> ({bs_balls(g, bat)}b)\n⚾ {nm(bowl)}\n"
+                        f"📊 {score_line(g)}{life_msg}")
         await celebrate(ctx, g, bat, before)
         ps_before = pship_add(g, bat, shot)
         if shot % 2:  # odd runs: batters cross
@@ -5994,9 +6161,12 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         except Exception:
             logging.getLogger("cricket").exception("partnership post failed")
 
-    _worm_rec(g, timed_out or shot == g.bowl_value)
+    _worm_rec(g, timed_out or lives_out or shot == g.bowl_value)
     over_done = g.balls % 6 == 0
     if over_done:  # ends change, and the bowler is rested
+        if g.test:  # a new over: every batter gets his 0s back
+            for u in g.teams[g.bat]:
+                g.players[u].ov_zeros = 0
         g.striker, g.non_striker = g.non_striker, g.striker
         g.last_bowler, g.bowler = g.bowler, None
     if innings_over(g):
@@ -6062,6 +6232,9 @@ async def t_resolve(ctx, g: TeamGame, shot: int, timed_out: bool = False):
 
 async def end_innings(ctx, g: TeamGame):
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
+    if g.test:
+        await test_end_innings(ctx, g)
+        return
     if g.innings == 2:
         await t_finish(ctx, g)
         return
@@ -6086,6 +6259,207 @@ async def end_innings(ctx, g: TeamGame):
     reset_innings(g)
     g.score = carry  # penalties earned while bowling count against this innings
     await prompt_bat(ctx, g)
+
+
+# =====================================================================
+#                      TEST MATCH  (2 innings a side)
+# =====================================================================
+def test_result_str(res: dict, wname: str) -> str:
+    """Plain-text result of a Test match; `wname` is the winner's name (ignored for a draw)."""
+    k, n = res.get("kind"), res.get("n", 0)
+    if k == "draw":
+        return "Match drawn · scores level"
+    if k == "innings":
+        return f"{wname} won by an innings and {n} run{'s' if n != 1 else ''}"
+    if k == "wkts":
+        return f"{wname} won by {n} wicket{'s' if n != 1 else ''}"
+    return f"{wname} won by {n} run{'s' if n != 1 else ''}"
+
+
+def test_outcome(g: TeamGame):
+    """-> (totals per team, winner side or None, {'kind','n'}) once all the needed innings are in g.inn_log."""
+    log = g.inn_log
+    inn = {}
+    for sd in "AB":
+        mine = [i for i in log if i["team"] == sd]
+        inn[sd] = {"score": sum(i["score"] for i in mine), "wkts": sum(i["wkts"] for i in mine),
+                   "balls": sum(i["balls"] for i in mine),
+                   "detail": " & ".join(f"{i['score']}/{i['wkts']}" for i in mine) or "did not bat"}
+    a, b = inn["A"]["score"], inn["B"]["score"]
+    if len(log) < 4:  # the 4th innings was not needed: one side's single innings beat the other's two
+        w = "A" if a > b else "B"
+        return inn, w, {"kind": "innings", "n": abs(a - b)}
+    bat4 = log[3]["team"]
+    opp = other(bat4)
+    if inn[bat4]["score"] > inn[opp]["score"]:
+        return inn, bat4, {"kind": "wkts", "n": max(wkt_cap(g, bat4) - log[3]["wkts"], 0)}
+    if inn[bat4]["score"] == inn[opp]["score"]:
+        return inn, None, {"kind": "draw", "n": 0}
+    return inn, opp, {"kind": "runs", "n": inn[opp]["score"] - inn[bat4]["score"]}
+
+
+async def _test_next_innings(ctx, g: TeamGame, bat: str, target: int = 0):
+    g.innings += 1
+    g.bat, g.target = bat, target
+    reset_innings(g)
+    g.score = g.tcarry.pop(bat, 0)  # penalties earned while bowling count against this innings
+    await prompt_bat(ctx, g)
+
+
+async def test_end_innings(ctx, g: TeamGame):
+    team = g.bat
+    g.inn_log.append({"team": team, "score": g.score, "wkts": g.wkts, "balls": g.balls})
+    n = len(g.inn_log)
+    if n == 1:
+        g.first = {"team": team, "score": g.score, "wkts": g.wkts, "balls": g.balls}
+        g.order = [team, other(team)]
+    bats = [g.players[u] for u in g.teams[team] if g.players[u].batted]
+    bowls = [g.players[u] for u in g.teams[other(team)] if g.players[u].balls_bowled]
+    star = max(bats, key=lambda p: p.inn_runs, default=None)
+    ace = max(bowls, key=lambda p: (p.wickets, -p.runs_conceded), default=None)
+    stars = ((f"\n⭐ {nm(star)} · <b>{star.inn_runs}</b> ({star.inn_balls}b)" if star else "")
+             + (f"\n🎯 {nm(ace)} · <b>{ace.wickets}/{ace.runs_conceded}</b>" if ace else ""))
+    head = (f"<b>『 🏁 INNINGS {n} COMPLETE 』</b>\n{LINE}\n"
+            f"<blockquote>{tname(team)} · <b>{g.score}/{g.wkts}</b> ({g.balls // 6}.{g.balls % 6} ov){stars}</blockquote>")
+    if n == 1:
+        await say(ctx, g.chat_id, head + f"🏏 <b>{tname(other(team))}</b> bat next.")
+        await _test_next_innings(ctx, g, other(team))
+    elif n == 2:
+        first, second = g.inn_log[0]["team"], g.inn_log[1]["team"]
+        lead = g.inn_log[0]["score"] - g.inn_log[1]["score"]
+        if lead >= TEST_FOLLOW_ON:
+            await say(ctx, g.chat_id, head + f"📈 {tname(first)} lead by <b>{lead}</b> runs.")
+            await test_ask_followon(ctx, g, lead)
+        else:
+            diff = (f"{tname(first)} lead by <b>{lead}</b> runs" if lead > 0 else
+                    f"{tname(second)} lead by <b>{-lead}</b> runs" if lead < 0 else "Scores are level")
+            await say(ctx, g.chat_id, head + f"📈 {diff} · no follow-on.")
+            await test_begin_third(ctx, g, False, announce=False)
+    elif n == 3:
+        bat4 = g.order[3]
+        opp = other(bat4)
+        target = (sum(i["score"] for i in g.inn_log if i["team"] == opp)
+                  - sum(i["score"] for i in g.inn_log if i["team"] == bat4) + 1)
+        if target <= 0:  # the side that would bat 4th already has more than the other side's two innings
+            await say(ctx, g.chat_id, head + f"🏆 {tname(bat4)} are ahead by an innings — no 4th innings is needed.")
+            await t_finish(ctx, g)
+            return
+        await say(ctx, g.chat_id, head + f"🎯 <b>{tname(bat4)}</b> need <b>{target}</b> to win. "
+                                          "If they are bowled out level, the match is drawn.")
+        await _test_next_innings(ctx, g, bat4, target)
+    else:
+        await t_finish(ctx, g)
+
+
+async def test_ask_followon(ctx, g: TeamGame, lead: int):
+    first = g.inn_log[0]["team"]
+    g.state = "followon"
+    t_schedule(ctx, g)
+    await sweep(ctx, g.chat_id)
+    cap = g.players[g.captains[first]]
+    await say(ctx, g.chat_id,
+              f"<b>『 🔁 FOLLOW-ON 』</b>\n{LINE}\n{tname(first)} lead by <b>{lead}</b> runs.\n"
+              f"🧢 {nm(cap)}, do you want to enforce the follow-on?\n"
+              f"<i>(No answer = no follow-on.)</i>",
+              Markup([[Btn("🔁 Enforce follow-on", callback_data="tfo:y"),
+                       Btn("🏏 Bat again", callback_data="tfo:n")]]))
+
+
+async def test_begin_third(ctx, g: TeamGame, follow: bool, announce: bool = True):
+    first, second = g.inn_log[0]["team"], g.inn_log[1]["team"]
+    g.follow_on = follow
+    g.order = [first, second, second, first] if follow else [first, second, first, second]
+    if announce:
+        await say(ctx, g.chat_id,
+                  (f"🔁 <b>FOLLOW-ON ENFORCED!</b> {tname(second)} bat again." if follow else
+                   f"▶️ <b>No follow-on.</b> {tname(first)} bat again."))
+    await _test_next_innings(ctx, g, g.order[2])
+
+
+async def tfollow_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    g = tgames.get(q.message.chat_id)
+    if not g or g.state != "followon" or len(g.inn_log) < 2:
+        return await q.answer("This is no longer possible.", show_alert=True)
+    first, uid = g.inn_log[0]["team"], q.from_user.id
+    if not (uid in (g.captains.get(first), g.vcs.get(first)) or await is_admin(ctx, g, uid)):
+        return await q.answer("Only the leading team's captain (or the host) can decide.", show_alert=True)
+    await q.answer()
+    follow = q.data.endswith(":y")
+    cancel_jobs(ctx, f"tmove:{g.chat_id}")
+    g.seq += 1
+    _drop_warn(ctx, g)
+    g.state = "busy"
+    g.__dict__["busy_since"] = time.time()
+    g.__dict__["busy_phase"] = "followon"
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    await test_begin_third(ctx, g, follow)
+
+
+async def _t_finish_test(ctx, g: TeamGame):
+    _drop_warn(ctx, g)
+    inn, winner, res = test_outcome(g)
+    g.test_result = res
+    result = (f"🏆 {html.escape(test_result_str(res, tname(winner)), quote=False)}" if winner
+              else f"🤝 <b>{test_result_str(res, '')}</b>")
+    if winner:
+        result = result.replace(tname(winner), f"<b>{tname(winner)}</b>", 1)
+    winners = set(g.teams[winner]) if winner else set()
+    if winner is None:
+        closing = random.choice(TIE_QUOTES)
+    else:
+        closing = random.choice(CHASE_WIN_QUOTES if res["kind"] == "wkts" else DEFEND_WIN_QUOTES)
+    ps = list(g.players.values())
+    pool = [p for p in ps if p.uid in winners] or ps
+    potm = max(pool, key=lambda p: p.runs + 5 * p.wickets)
+    orange = max(ps, key=lambda p: p.runs)
+    orange = orange if orange.runs else None
+    purple = max(ps, key=lambda p: (p.wickets, -p.runs_conceded))
+    purple = purple if purple.wickets else None
+    reward_txt = save_match(ps, orange, purple, potm, winners, chat_id=g.chat_id,
+                            kind="tour" if getattr(g, "tour", None) else "team")
+    h2h_record("team", [(x, g.players[x].name, y, g.players[y].name,
+                         x if winner == "A" else y if winner == "B" else None)
+                        for x in g.teams["A"] for y in g.teams["B"] if x in g.players and y in g.players])
+    sections = []
+    for t in "AB":
+        i = inn[t]
+        sections.append(f"<blockquote>{ICON[t]} <b>TEAM {t}</b> · <b>{i['score']}</b> ({i['detail']})\n"
+                        + "\n".join(card_line(g.players[u]) for u in g.teams[t]) + "</blockquote>")
+    card = (f"<b>『 🏁 TEST MATCH · FINAL SCORECARD 』</b>\n{LINE}\n<blockquote>{result}\n<i>“{html.escape(closing, quote=False)}”</i></blockquote>"
+            + "".join(sections) + f"{LINE}\n"
+            f"🟠 <b>ORANGE CAP</b>: {nm(orange) + f' · {orange.runs} runs' if orange else '—'}\n"
+            f"🟣 <b>PURPLE CAP</b>: {nm(purple) + f' · {purple.wickets} wickets' if purple else '—'}\n"
+            f"🏆 <b>PLAYER OF THE MATCH</b>: {nm(potm)}")
+    rewards = (f"🎁 <b>REWARDS</b>\n{reward_txt}\n\n"
+               + f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
+    bet_txt = team_bets_settle(g, winner)
+    cleanup_team(ctx, g)
+    if MEDIA.get("potm"):
+        await say_media(ctx, g.chat_id, "potm", f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
+    await say_card(ctx, g.chat_id, "scorecard", card)
+    if bet_txt:
+        await say_long(ctx, g.chat_id, bet_txt)
+    await say_long(ctx, g.chat_id, rewards,
+                   None if g.tour else Markup([[Btn("🔄 Play Again", callback_data="t:again"),
+                                                Btn("🎮 More Modes", callback_data="other")]]))
+    if g.tour:
+        try:
+            import tournament_mode
+            await tournament_mode.on_finish(ctx, g, winner, inn)
+        except Exception as e:
+            logging.getLogger("cricket").exception("tournament result hook failed: %s", e)
+        finally:
+            persist_live_team_matches()
+    else:
+        try:
+            import club_mode
+            await club_mode.on_team_finish(ctx, g, winner, inn)
+        except Exception as e:
+            logging.getLogger("cricket").exception("club result hook failed: %s", e)
 
 
 def card_line(p: Player) -> str:
@@ -6214,6 +6588,9 @@ async def tbet_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def t_finish(ctx, g: TeamGame):
+    if g.test:
+        await _t_finish_test(ctx, g)
+        return
     _drop_warn(ctx, g)
     f = g.first
     inn = {f["team"]: f, g.bat: {"score": g.score, "wkts": g.wkts, "balls": g.balls}}
@@ -6711,6 +7088,8 @@ def _score_pic_key(g: TeamGame, final: bool):
 
 
 def _score_pic_sync(g: TeamGame, final: bool):
+    if g.test:  # the score picture is drawn for a fixed number of overs
+        return None
     try:
         import score_card
     except ImportError:
@@ -6743,6 +7122,11 @@ async def _score_pic(g: TeamGame, final: bool = False):
 
 def _team_innings(g: TeamGame, t: str):
     """(score, wkts, balls) of team t so far, or None if it has not batted yet."""
+    if g.test:
+        mine = [(i["score"], i["wkts"], i["balls"]) for i in g.inn_log if i["team"] == t]
+        if t == g.bat and len(g.inn_log) < g.innings:  # the innings in progress is not in the log yet
+            mine.append((g.score, g.wkts, g.balls))
+        return tuple(sum(x[k] for x in mine) for k in range(3)) if mine else None
     if g.innings == 1:
         return (g.score, g.wkts, g.balls) if t == g.bat else None
     if g.first and t == g.first["team"]:
@@ -6766,7 +7150,8 @@ def _team_row(g: TeamGame, t: str, uid: int) -> str:
 def team_board(g: TeamGame, final: bool = False) -> str:
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     out = [f"<b>『 📊 LIVE SCOREBOARD · TEAM MATCH 』</b>", LINE,
-           f"{where}🎯 {g.overs} over{'s' if g.overs != 1 else ''} a side · Innings <b>{g.innings}</b>/2"]
+           (f"{where}🏏 Test match · Innings <b>{g.innings}</b>/4" if g.test else
+            f"{where}🎯 {g.overs} over{'s' if g.overs != 1 else ''} a side · Innings <b>{g.innings}</b>/2")]
     for t in "AB":
         inn = _team_innings(g, t)
         head = (f"{ICON[t]} <b>TEAM {t}</b> · <b>{inn[0]}/{inn[1]}</b> ({inn[2] // 6}.{inn[2] % 6} ov)"
@@ -6777,7 +7162,10 @@ def team_board(g: TeamGame, final: bool = False) -> str:
     out.append(LINE)
     if not final:
         info = []
-        if g.innings == 2:
+        if g.test:
+            if chase_line(g):
+                info.append(chase_line(g).strip())
+        elif g.innings == 2:
             info.append(f"🎯 Target <b>{g.target}</b> · need <b>{max(g.target - g.score, 0)}</b> from "
                         f"<b>{max(g.overs * 6 - g.balls, 0)}</b> balls")
         info.append(f"📈 {rate_line(g)}")
@@ -6786,7 +7174,8 @@ def team_board(g: TeamGame, final: bool = False) -> str:
             info.append(f"🎯 This over: {ov_txt} · <b>{ov_runs}</b>")
         bat, bowl = g.players.get(g.striker), g.players.get(g.bowler)
         if bat:
-            info.append(f"🏏 {_pn(bat)} · <b>{bat.runs}</b> ({bat.balls})")
+            info.append(f"🏏 {_pn(bat)} · <b>{bs_runs(g, bat)}</b> ({bs_balls(g, bat)})"
+                        + (f" · {hearts(bat)}" if g.test else ""))
         if bowl:
             info.append(f"⚾ {_pn(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
         out.append("<blockquote>" + "\n".join(info) + "</blockquote>")
@@ -6954,7 +7343,7 @@ async def _post_board(ctx, mode: str, g):
 
 
 # ---------------- /graph : worm graph (scoring comparison) ----------------
-WORM_COLORS = {1: "#ef6f6c", 2: "#aab0b8"}
+WORM_COLORS = {1: "#ef6f6c", 2: "#aab0b8", 3: "#f2a65a", 4: "#7fb3d5"}
 
 
 def _worm_rec(g, wicket: bool):
@@ -6986,7 +7375,10 @@ def _worm_png(g):
         ax.scatter([xs[i] for i in d["wk"]], [d["pts"][i] for i in d["wk"]], color=col, s=46,
                    edgecolors=bg, linewidths=1.4, zorder=4)
         top = max(top, max(d["pts"]))
-    ov = max(int(g.overs), 1)
+    if getattr(g, "test", False):  # Test: no fixed overs, the x-axis fits the longest innings
+        ov = max([1] + [(len(d["pts"]) + 4) // 6 for d in w.values()])
+    else:
+        ov = max(int(g.overs), 1)
     ymax = (int(top * 1.12) // 10 + 1) * 10
     ax.set_xlim(0, ov); ax.set_ylim(0, ymax)
     step = 1 if ov <= 10 else 5 if ov > 20 else 2
@@ -6996,7 +7388,7 @@ def _worm_png(g):
     for sp in ax.spines.values():
         sp.set_visible(False)
     ax.set_xlabel("overs", color="#9aa0a6", fontsize=9)
-    if len(w) == 2 and g.target:  # chase: show the target line
+    if len(w) == 2 and g.target and not getattr(g, "test", False):  # chase: show the target line
         ax.axhline(g.target, color="#e8c26a", lw=1, ls="--", zorder=2)
         ax.text(ov, g.target, f" target {g.target}", color="#e8c26a", fontsize=8, va="bottom", ha="right")
     fig.text(0.07, 0.95, "Worm graph", color=fg, fontsize=17, fontweight="bold", va="top")
@@ -7271,6 +7663,7 @@ def main():
     app.add_handler(CommandHandler(["balance", "bal"], balance_cmd))
     app.add_handler(CommandHandler("bet", bet_cmd))
     app.add_handler(CallbackQueryHandler(tbet_cb, pattern=r"^tbet:"))
+    app.add_handler(CallbackQueryHandler(tfollow_cb, pattern=r"^tfo:(y|n)$"))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("delfile", delfile))
     app.add_handler(CommandHandler("files", files_cmd))

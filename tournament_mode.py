@@ -9,7 +9,7 @@ Team matches only.  Flow:
   /clearschedule [No] (host) removes date, time & venue from ONE unplayed match, e.g. /clearschedule 5
   /schedule scheduled matches, /fixtures matches still waiting for a slot (both paged)
   /hpanel   host panel: venues, date/time/venue per match, fixtures, points table, auto-schedule
-  /edittour tournament rules: overs, playing XI size, mode, pick time, timezone, points
+  /edittour tournament rules: overs, playing XI size, mode, pick time, timezone, points, Test mode (2 innings a side)
   Teams: /addteam /addcap /addvc /addsquad /removesquad /rmsquad /syncsquad /setsquadsize /squadcap /squadvc /setteamlogo /removesquadlogo /changecap /tourteams /squad
   Stats: /tourrecords /orangecap /purplecap /mvprace
   Stat fixes (host): /addtourruns [runs] and /addtourwicket [wickets] (reply to / @mention the player; negative numbers take stats away)
@@ -55,7 +55,8 @@ INPUT_TTL = 600               # a half-finished question is forgotten after 10 m
 DEFAULT_RULES = {"overs": 5, "playing": 11, "spam_free": True, "pick_secs": 480,
                  "tz": "Asia/Kolkata", "win_pts": 2, "tie_pts": 1, "impact": False, "rebat": False,
                  "impact_who": "any", "impact_max": 1, "either_or": False,
-                 "max_bowl": 0, "max_full": 0, "squad_max": 25}  # 0 = no limit (max_bowl / max_full)
+                 "max_bowl": 0, "max_full": 0, "squad_max": 25,  # 0 = no limit (max_bowl / max_full)
+                 "test": False}  # True = Test matches (2 innings a side, no over limit)
 STATUS_ICON = {"pending": "⏳", "scheduled": "🗓", "lineup": "📝", "live": "🔴", "done": "✅"}
 
 
@@ -177,6 +178,7 @@ def setup(bot_module):
         t["rules"].setdefault("impact_who", "any")   # who can be impacted: out / notout / any
         t["rules"].setdefault("impact_max", 1)       # impacts per team per match
         t["rules"].setdefault("either_or", False)    # captain may use Impact OR Rebat, not both
+        t["rules"].setdefault("test", False)         # Test match format
         t["rules"].setdefault("max_bowl", 0)         # max overs one bowler may bowl (0 = no limit)
         t["rules"].setdefault("squad_max", 25)       # players one team may hold
         t["rules"].setdefault("max_full", 0)         # how many bowlers per team may bowl that maximum (0 = no limit)
@@ -1178,7 +1180,7 @@ async def _announce(ctx, t):
     await B.say_long(ctx, t["home"],
                      head(f"🏆 {esc(t['name']).upper()}") +
                      f"👥 {len(t['teams'])} teams · {len(t['groups'])} group(s) · 📅 <b>{len(t['matches'])}</b> matches (round robin)\n"
-                     f"🏏 {t['rules']['overs']} overs · {t['rules']['playing']} playing · "
+                     f"🏏 {_ov_txt(t['rules'])} · {t['rules']['playing']} playing · "
                      f"🏟 {len(t['venues'])} venue(s)\n{B.LINE}\n" + "\n".join(lines) + B.LINE +
                      f"\n👑 {B.link(t['host_id'], t['host_name'])}: open <b>/hpanel</b> to add venues and set "
                      "date, time & venue for each match. Rules can be changed with <b>/edittour</b>.")
@@ -1198,7 +1200,7 @@ def screen_panel(t):
             f"👥 {len(t['teams'])} teams · {len(t['groups'])} group(s)\n"
             f"🏟 {len(t['venues'])} venue(s)\n"
             f"📅 Scheduled <b>{sched}/{len(t['matches'])}</b> · Played <b>{done}</b>\n{B.LINE}\n"
-            f"🏏 {r['overs']} ov · 👥 {r['playing']} playing · "
+            f"🏏 {_ov_txt(r, True)} · 👥 {r['playing']} playing · "
             f"{'🛡 Spam-Free' if r['spam_free'] else '⚔️ Normal'} · 🌍 {esc(r['tz'])}")
     i = t["id"]
     rows = [
@@ -1420,10 +1422,18 @@ def screen_either(t):
             kb([[btn("✅ Either One Only", f"tour:ie:{i}:1"), btn("➕ Both Allowed", f"tour:ie:{i}:0")]]))
 
 
+def _ov_txt(r, short=False):
+    """'5 overs' / '5 ov', or 'Test match' when the tournament plays Tests."""
+    if r.get("test"):
+        return "Test match"
+    return f"{r['overs']} ov" if short else f"{r['overs']} overs"
+
+
 def screen_rules(t):
     r, i = t["rules"], t["id"]
     text = (head("⚙️ TOURNAMENT RULES") + f"✏️ Name: <b>{esc(t['name'])}</b>\n"
-            f"🏏 Overs: <b>{r['overs']}</b>\n👥 Playing: <b>{r['playing']}</b> per side\n"
+            f"🏏 Overs: <b>{'Test (no limit)' if r.get('test') else r['overs']}</b>\n"
+            f"📋 Format: <b>{'Test match (2 innings a side)' if r.get('test') else 'Limited overs'}</b>\n👥 Playing: <b>{r['playing']}</b> per side\n"
             f"🧾 Squad limit: <b>{r.get('squad_max', 25)}</b> players per team\n"
             f"{'🛡' if r['spam_free'] else '⚔️'} Mode: <b>{'Spam-Free' if r['spam_free'] else 'Normal'}</b>\n"
             f"⏱ XI pick time: <b>{r['pick_secs']}s</b>\n🌍 Timezone: <b>{esc(r['tz'])}</b>\n"
@@ -1436,7 +1446,8 @@ def screen_rules(t):
             [btn(RULE_LABEL["tz"], f"tour:re:{i}:tz"), btn(RULE_LABEL["name"], f"tour:re:{i}:name")],
             [btn(RULE_LABEL["win_pts"], f"tour:re:{i}:win_pts"), btn(RULE_LABEL["tie_pts"], f"tour:re:{i}:tie_pts")],
             [btn(RULE_LABEL["max_bowl"], f"tour:re:{i}:max_bowl"), btn(RULE_LABEL["max_full"], f"tour:re:{i}:max_full")],
-            [btn(RULE_LABEL["squad_max"], f"tour:re:{i}:squad_max")],
+            [btn(RULE_LABEL["squad_max"], f"tour:re:{i}:squad_max"),
+             btn(f"🏏 Test mode: {'ON' if r.get('test') else 'OFF'}", f"tour:rt:{i}")],
             [btn(f"⚡ Impact: {'ON' if r.get('impact') else 'OFF'}", f"tour:impact:{i}"),
              btn(f"🔁 Rebat: {'ON' if r.get('rebat') else 'OFF'}", f"tour:rebat:{i}")]]
     if r.get("impact"):
@@ -1845,6 +1856,12 @@ async def tour_cb(update, ctx):
         await edit(screen_rules(t))
     elif act == "r":
         await q.answer()
+        await edit(screen_rules(t))
+    elif act == "rt":
+        t["rules"]["test"] = not t["rules"].get("test", False)
+        _save()
+        await q.answer("Test mode ON: 2 innings a side, no over limit." if t["rules"]["test"]
+                       else "Test mode OFF: limited overs.", show_alert=True)
         await edit(screen_rules(t))
     elif act == "rm":
         t["rules"]["spam_free"] = not t["rules"]["spam_free"]
@@ -2596,7 +2613,7 @@ async def _begin_lineup(ctx, t, m):
     wait = f"{mins} min{f' {secs}s' if secs else ''}"
     await B.say(ctx, chat, head(f"🏆 {esc(t['name']).upper()}") + f"<b>MATCH {no} · {mtitle(m)}</b>\n"
                 f"🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n{B.LINE}\n"
-                f"🏏 {r['overs']} overs · 👥 {r['playing']} playing{late_note}\n"
+                f"🏏 {_ov_txt(r)} · 👥 {r['playing']} playing{late_note}\n"
                 + quote(f"📝 Playing XI — Captain / VC pick: {esc(a['name'])} first, then {esc(b['name'])}.\n"
                         f"🧢 The captain must play.\n"
                         f"⏳ {wait} each, or the other team wins by walkover."))
@@ -2838,7 +2855,8 @@ async def _start_engine(ctx, t, m):
         title = _vtitle(t, chat)
     g = B.TeamGame(chat_id=chat, host_id=t["host_id"], host_name=t["host_name"],
                    spam_free=cfg["spam_free"], chat_title=title, state="overs")
-    g.overs, g.tour = cfg["overs"], (tid, no)
+    g.test = bool(cfg.get("test"))
+    g.overs, g.tour = (0 if g.test else cfg["overs"]), (tid, no)
     g.bowl_rules = {"max": int(cfg.get("max_bowl", 0) or 0), "full": int(cfg.get("max_full", 0) or 0)}
     try:  # Impact / Rebat rules of this match, for the game engine to enforce
         g.impact_rules = {"impact": bool(cfg.get("impact")), "who": cfg.get("impact_who", "any"),
@@ -2891,7 +2909,7 @@ async def _start_engine(ctx, t, m):
         await _send_logo(ctx, chat, tm_, f"{icon} <b>{esc(tm_['name'])}</b> <code>{esc(tm_['code'])}</code>")
     await _banner(ctx, chat, "tour_start", f"🏟 <b>{fancy('MATCH ' + str(no))}</b> · {esc(t['teams'][m['a']]['name'])} 🆚 {esc(t['teams'][m['b']]['name'])}")
     text = (locked_text + f"🔴 Team A = <b>{esc(a['name'])}</b>  ·  🔵 Team B = <b>{esc(b['name'])}</b>\n"
-            f"🎯 {g.overs} over(s) a side")
+            + ("🏏 TEST MATCH · 2 innings a side · no over limit" if g.test else f"🎯 {g.overs} over(s) a side"))
     markup = None
     if clash:
         text += ("\n⚠️ Also playing in another live match right now (their DM can serve only one): "
@@ -4424,7 +4442,7 @@ async def declare_cmd(update, ctx):
     m = _match(t, g.tour[1]) if t else None
     if not m:
         return
-    if g.state not in B.WAIT_STATES:
+    if g.state not in B.WAIT_STATES or g.state == "followon":
         await msg.reply_text("There is no innings to declare right now (wait for the ball to finish, or the toss to end).")
         return
     side = g.bat
@@ -4444,7 +4462,7 @@ async def _declare_cb(update, ctx):
     g = B.tgames.get(q.message.chat_id)
     t = _tour(g.tour[0]) if g and g.tour else None
     m = _match(t, g.tour[1]) if t else None
-    if not m or m["no"] != int(no) or g.innings != int(inn) or g.state not in B.WAIT_STATES:
+    if not m or m["no"] != int(no) or g.innings != int(inn) or g.state not in B.WAIT_STATES or g.state == "followon":
         await q.answer("This is no longer possible.", show_alert=True)
         await _drop(q.message)
         return
@@ -4892,8 +4910,11 @@ def scorecard_text(t, m):
     lines = [f"<b>M{m['no']} · {mtitle(m)}</b>"]
     for key, icon in (("a", "🔴"), ("b", "🔵")):
         s = r[key]
-        lines.append(f"{icon} <b>{esc(_tname(t, m[key]))}</b> · {s['score']}/{s['wkts']} "
-                     f"({s['balls'] // 6}.{s['balls'] % 6} ov)")
+        if r.get("test"):
+            lines.append(f"{icon} <b>{esc(_tname(t, m[key]))}</b> · {s['score']} ({esc(s.get('detail', ''))})")
+        else:
+            lines.append(f"{icon} <b>{esc(_tname(t, m[key]))}</b> · {s['score']}/{s['wkts']} "
+                         f"({s['balls'] // 6}.{s['balls'] % 6} ov)")
         if c:
             lines += [_card_line(p) for p in c[key]]
     lines.append(f"{'🏆' if r['winner'] else '🤝'} <b>{esc(r['text'])}</b>")
@@ -5795,15 +5816,24 @@ async def on_finish(ctx, g, winner, inn):
         return
     stage = m.get("stage", "group")
     cfg = m.get("cfg") or t["rules"]
+    test = bool(getattr(g, "test", False))
     quota = cfg["overs"] * 6
     res = {"winner": None, "overs": cfg["overs"]}
+    if test:
+        res["test"] = True
     for side, key in (("A", "a"), ("B", "b")):
         i = inn[side]
-        all_out = i["wkts"] >= B.wkt_cap(g, side)
+        all_out = (not test) and i["wkts"] >= B.wkt_cap(g, side)
         res[key] = {"score": i["score"], "wkts": i["wkts"], "balls": i["balls"],
                     "faced": quota if all_out else i["balls"], "n": len(g.teams[side])}
+        if test:
+            res[key]["detail"] = i.get("detail", "")
     a, b = _tname(t, m["a"]), _tname(t, m["b"])
-    if winner:
+    if test:  # Test match: 4 innings, a draw only when the totals are level
+        if winner:
+            res["winner"] = m["a"] if winner == "A" else m["b"]
+        res["text"] = B.test_result_str(g.test_result or {"kind": "draw"}, (a if winner == "A" else b) if winner else "")
+    elif winner:
         res["winner"] = m["a"] if winner == "A" else m["b"]
         wn = a if winner == "A" else b
         if winner == g.first["team"]:
@@ -5814,8 +5844,11 @@ async def on_finish(ctx, g, winner, inn):
     else:
         res["text"] = "Match tied"
     sa, sb = res["a"], res["b"]
-    head_txt = (head(f"🏁 MATCH {no} RESULT") + f"🔴 {esc(a)} <b>{sa['score']}/{sa['wkts']}</b> ({sa['balls'] // 6}.{sa['balls'] % 6})\n"
-                f"🔵 {esc(b)} <b>{sb['score']}/{sb['wkts']}</b> ({sb['balls'] // 6}.{sb['balls'] % 6})\n"
+    head_txt = (head(f"🏁 MATCH {no} RESULT") + (
+                f"🔴 {esc(a)} <b>{inn['A']['detail']}</b> = {sa['score']}\n🔵 {esc(b)} <b>{inn['B']['detail']}</b> = {sb['score']}\n"
+                if test else
+                f"🔴 {esc(a)} <b>{sa['score']}/{sa['wkts']}</b> ({sa['balls'] // 6}.{sa['balls'] % 6})\n"
+                f"🔵 {esc(b)} <b>{sb['score']}/{sb['wkts']}</b> ({sb['balls'] // 6}.{sb['balls'] % 6})\n") +
                 f"{'🏆' if winner else '🤝'} <b>{esc(res['text'])}</b>\n{B.LINE}\n")
     if stage == "playoff" and not winner:  # a knockout can't end level: it is replayed
         m.update(status="pending", ts=None, res=None, card=None)
