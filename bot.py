@@ -3052,6 +3052,10 @@ async def _deliver(ctx, g, user, msg, val: int):
     if is_team and is_paused(g):
         await msg.reply_text(PAUSE_MSG)
         return
+    if is_team and g.test and g.striker is not None and not test_power_ball(g.players[g.striker]) and val > 3:
+        # Test mode: the batter may only play 0-3 on a normal ball, so the bowler bowls 1-3 (timer keeps running)
+        await msg.reply_text("🚫 Test mode: bowl 1–3 on this ball. 1–6 is only allowed on the 🔥 power ball.")
+        return
     if repeat_blocked(g, uid, val):  # timer keeps running; they must pick another number
         await msg.reply_text(REPEAT_MSG)
         return
@@ -3392,9 +3396,11 @@ LOBBY_WARN = {
 }
 def test_rules_text() -> str:
     return (f"🧪 <b>TEST MATCH</b> · 2 innings a side · no over limit\n{LINE}\n"
-            f"❤️ Every batter has <b>{TEST_LIVES}</b> lives in each innings\n"
+            f"❤️ Every batter has <b>{TEST_LIVES}</b> hearts in each innings. Getting out costs a heart and he "
+            f"carries on with his score — he is only out when the last heart goes\n"
             f"0️⃣ Max <b>{TEST_MAX_ZEROS}</b> zeros in an over — every extra 0 costs a life\n"
-            f"🔢 Shots <b>0–3</b> only, plus a 🔥 <b>1–6 power ball</b> after every {TEST_POWER_AFTER} balls faced\n"
+            f"🔢 Batter plays <b>0–3</b> and the bowler bowls <b>1–3</b>; after every {TEST_POWER_AFTER} balls faced comes a "
+            f"🔥 <b>power ball</b> where both use <b>1–6</b>\n"
             f"🔁 Follow-on if the first-innings lead is <b>{TEST_FOLLOW_ON}+</b> · a draw only when scores are level")
 
 
@@ -5994,8 +6000,9 @@ async def call_tbowl(ctx, g: TeamGame):
     ball = g.balls % 6 + 1
     await say_media_tmp(ctx, g.chat_id, "bowling_call",
                     f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
-                    f"<blockquote>⚾ {nm(bowler)} to {nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6</blockquote>"
-                    f"📩 <i>Send your delivery in DM</i>",
+                    f"<blockquote>⚾ {nm(bowler)} to {nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
+                    + ((" · 🔥 <b>POWER BALL</b> (bowl 1–6)" if test_power_ball(bat) else " · bowl 1–3") if g.test else "")
+                    + f"</blockquote>📩 <i>Send your delivery in DM</i>",
                     Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     await dm_ready(ctx, bowler.uid,
@@ -6003,7 +6010,10 @@ async def call_tbowl(ctx, g: TeamGame):
                    f"🏏 <b>Batter:</b> {nm(bat)} ({bat.runs} off {bat.balls})\n"
                    f"📈 <b>Score:</b> {score_line(g)}{chase_line(g)}\n"
                    f"🥎 <b>Ball:</b> {ball}/6 of over {g.balls // 6 + 1}\n"
-                   f"🔻 <b>Your turn:</b> type a number (1–6) here to bowl.")
+                   + (f"🔻 <b>Your turn:</b> type a number (<b>1–6</b> — 🔥 power ball!) here to bowl."
+                      if g.test and test_power_ball(bat) else
+                      f"🔻 <b>Your turn:</b> type a number (<b>1–3</b>) here to bowl."
+                      if g.test else f"🔻 <b>Your turn:</b> type a number (1–6) here to bowl."))
 
 
 async def team_dm(update: Update, ctx: ContextTypes.DEFAULT_TYPE, g: TeamGame):
@@ -6103,8 +6113,20 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
                     life_msg = (f"\n💔 {nm(bat)} played too many 0s this over and lost a life · "
                                 f"{hearts(bat)} <b>({bat.lives} left)</b>")
     br, bb = (bat.inn_runs, bat.inn_balls) if g.test else (bat.runs, bat.balls)
+    survived = False
+    if g.test and not timed_out and not lives_out and shot == g.bowl_value:
+        bat.lives -= 1  # Test: being "out" costs a heart; he only walks off when the last one is gone
+        survived = bat.lives > 0
 
-    if timed_out or lives_out or shot == g.bowl_value:
+    if survived:
+        bowl.wkt_streak = 0
+        _log(g, ovs, 0, bat, bowl, "life lost")
+        await say(ctx, g.chat_id,
+                  f"💔 <b>OUT... BUT A LIFE SAVES HIM!</b>\n{LINE}\n"
+                  f"⚾ {nm(bowl)} got {nm(bat)}, but he still has hearts left!\n"
+                  f"❤️ {hearts(bat)} <b>({bat.lives} left)</b>\n"
+                  f"👤 {nm(bat)} carries on · <b>{br}</b> ({bb}b)\n📊 {score_line(g)}")
+    elif timed_out or lives_out or shot == g.bowl_value:
         g.wkts += 1
         g.out.add(bat.uid)
         g.striker = None
@@ -6161,7 +6183,7 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         except Exception:
             logging.getLogger("cricket").exception("partnership post failed")
 
-    _worm_rec(g, timed_out or lives_out or shot == g.bowl_value)
+    _worm_rec(g, not survived and (timed_out or lives_out or shot == g.bowl_value))
     over_done = g.balls % 6 == 0
     if over_done:  # ends change, and the bowler is rested
         if g.test:  # a new over: every batter gets his 0s back
