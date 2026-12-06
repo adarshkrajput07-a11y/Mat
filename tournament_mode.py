@@ -5056,14 +5056,26 @@ def _board_rows(t, kind, n=10):
     return [{"name": a["name"], "team": _tname(t, a["tid"]), "v": mk(a)} for a in top]
 
 
-async def _send_board_pic(ctx, chat_id, t, kind) -> bool:
-    """Send the Matrix Cricket Bot leaderboard poster; False when it could not be made."""
+def _fit_caption(text, limit=1024):
+    """Telegram captions hold 1024 visible characters: drop cards from the end of the list until it fits."""
+    vis = lambda x: len(re.sub(r"<[^>]+>", "", html.unescape(x)))
+    if vis(text) <= limit:
+        return text
+    parts = text.split("</blockquote>")
+    while len(parts) > 2 and vis("</blockquote>".join(parts)) > limit:
+        parts.pop(-2)  # keep the last part (the closing note / quote), drop a card before it
+    out = "</blockquote>".join(parts)
+    return out if vis(out) <= limit else re.sub(r"<[^>]+>", "", out)[:limit]
+
+
+async def _send_board_pic(msg, t, kind, caption) -> bool:
+    """Reply with the Matrix Cricket Bot leaderboard poster + the text as its caption; False if it failed."""
     try:
         import leaderboard_card as lc
         rows = _board_rows(t, kind)
         played = sum(1 for m in t["matches"] if m["status"] == "done")
         png = await asyncio.to_thread(lc.board_png, kind, t["name"], played, rows)
-        await B._retry(ctx.bot.send_photo, chat_id, png)
+        await B._retry(msg.reply_photo, png, caption=_fit_caption(caption), parse_mode=B.HTML)
         return True
     except Exception:
         logging.getLogger("cricket").exception("leaderboard poster failed")
@@ -5079,10 +5091,12 @@ async def _stat_cmd(update, ctx, title, fn, foot="", key=None, board=None):
     if not body:
         await update.message.reply_text("No matches have been completed yet.")
         return
-    sent = bool(board) and await _send_board_pic(ctx, update.effective_chat.id, t, board)
-    if key and not sent:
+    text = head(f"{title} · {esc(t['name']).upper()}") + body + foot
+    if board and await _send_board_pic(update.message, t, board, text):
+        return  # poster and text went out as one message
+    if key:
         await _banner(ctx, update.effective_chat.id, key, f"<b>{fancy(title.split(' ', 1)[1])}</b>")
-    await _reply(update.message, head(f"{title} · {esc(t['name']).upper()}") + body + foot)
+    await _reply(update.message, text)
 
 
 async def _add_tour_stat(update, ctx, field, label, cmd):
