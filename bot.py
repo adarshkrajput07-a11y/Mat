@@ -5420,12 +5420,79 @@ async def rejointeams_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await open_team_lobby(ctx, g)
 
 
+def _team_names(g: "TeamGame"):
+    """(name A, name B) of a tournament match; (None, None) in a normal team match."""
+    if g.tour:
+        try:
+            import tournament_mode as tmod
+            t = tmod._tour(g.tour[0])
+            m = tmod._match(t, g.tour[1])
+            return t["teams"][m["a"]]["name"], t["teams"][m["b"]]["name"]
+        except Exception:
+            pass
+    return None, None
+
+
+def teams_blocks(g: "TeamGame") -> list:
+    """One block per side:  🅰️ TEAM <captain> 🥎  +  the numbered players in a quote, 🧢 captain, 🎖️ vice-captain."""
+    tour_names = _team_names(g)
+    out = []
+    for i, side in enumerate("AB"):
+        cap = g.captains.get(side)
+        if tour_names[i]:
+            title = html.escape(tour_names[i])
+        elif cap in g.players:
+            title = html.escape(g.players[cap].name)
+        else:
+            title = side
+        rows = []
+        for n, uid in enumerate(g.teams[side], 1):
+            p = g.players[uid]
+            tag = " [🧢]" if uid == cap else (" [🎖️]" if g.vcs.get(side) == uid else "")
+            rows.append(f'{n}.  <a href="tg://user?id={uid}">{html.escape(p.name)}</a>{tag}')
+        quote = f"<blockquote>{chr(10).join(rows)}</blockquote>" if rows else "<blockquote>—</blockquote>"
+        out.append(f"{'🅰️' if side == 'A' else '🅱️'} <b>TEAM {title}</b> {'🥎' if side == 'A' else '🏏'}\n{quote}")
+    return out
+
+
+async def send_teams_card(ctx, g: "TeamGame"):
+    """/teams: the Matrix Cricket Bot banner (real team names on the shields in a tournament match) with both
+    squads as its caption. Whatever does not fit the 1024-character caption follows as a normal message."""
+    blocks = teams_blocks(g)
+    vis = lambda x: len(html.unescape(re.sub(r"<[^>]+>", "", x)))
+    try:
+        import teams_banner
+        a, b = _team_names(g)
+        png = await asyncio.to_thread(teams_banner.teams_png, a, b)
+    except Exception:
+        logging.getLogger("cricket").exception("teams banner failed")
+        await say_long(ctx, g.chat_id, "\n\n".join(blocks))
+        return
+    try:
+        cap_blocks = []
+        for blk in blocks:
+            if vis("\n\n".join(cap_blocks + [blk])) <= 1000:
+                cap_blocks.append(blk)
+            else:
+                break
+        rest = blocks[len(cap_blocks):]
+        if cap_blocks:
+            await _retry(ctx.bot.send_photo, g.chat_id, png, caption="\n\n".join(cap_blocks), parse_mode=HTML)
+        else:
+            await _retry(ctx.bot.send_photo, g.chat_id, png)
+        if rest:
+            await say_long(ctx, g.chat_id, "\n\n".join(rest))
+    except Exception:
+        logging.getLogger("cricket").exception("could not send the teams banner")
+        await say_long(ctx, g.chat_id, "\n\n".join(blocks))
+
+
 async def teams_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     g = tgames.get(update.effective_chat.id)
     if not g or g.state in ("host", "mode"):
         await update.message.reply_text("No team match is set up here yet.")
         return
-    await say_long(ctx, g.chat_id, f"<b>『 👥 TEAMS 』</b>\n{LINE}\n{teams_body(g)}")
+    await send_teams_card(ctx, g)
 
 
 async def setover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
