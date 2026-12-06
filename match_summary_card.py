@@ -304,12 +304,20 @@ _TEMPLATE = os.path.join(HERE, "summary_template.png")
 _FONTS = os.path.join(HERE, "fonts")
 
 
+def _find_font(name):
+    """The font file inside the fonts/ folder, or (when it was uploaded without a folder) next to this file."""
+    for p in (os.path.join(_FONTS, name), os.path.join(HERE, name)):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(_FONTS, name)
+
+
 def _sans(size, weight=700):
     key = ("sans", size, weight)
     if key in _FONT_CACHE:
         return _FONT_CACHE[key]
     try:
-        f = ImageFont.truetype(os.path.join(_FONTS, "OpenSans.ttf"), size)
+        f = ImageFont.truetype(_find_font("OpenSans.ttf"), size)
         f.set_variation_by_axes([weight, 100])
     except Exception:
         f = _font(size, True)
@@ -322,7 +330,7 @@ def _narrow(size):
     if key in _FONT_CACHE:
         return _FONT_CACHE[key]
     f = None
-    for p in (os.path.join(_FONTS, "LiberationSansNarrow-BoldItalic.ttf"),
+    for p in (_find_font("LiberationSansNarrow-BoldItalic.ttf"),
               "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-BoldItalic.ttf"):
         try:
             f = ImageFont.truetype(p, size)
