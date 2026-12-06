@@ -5901,6 +5901,14 @@ async def _send_summary_pic(ctx, t, m, res, card):
         logging.getLogger("cricket").exception("match summary picture failed")
 
 
+async def _backup_now(ctx):
+    """After every finished tournament match: update the bot's automatic backup, so nothing is lost on a reset."""
+    try:
+        await B.full_backup(ctx, force=True)
+    except Exception:
+        logging.getLogger("cricket").exception("backup after match failed")
+
+
 async def on_finish(ctx, g, winner, inn):
     tid, no = g.tour
     t = _tour(tid)
@@ -5957,6 +5965,8 @@ async def on_finish(ctx, g, winner, inn):
     m["res"], m["card"], m["status"] = res, card, "done"
     _save()
     B.persist_live_team_matches()
+    flush()  # write the result to disk now ...
+    asyncio.ensure_future(_backup_now(ctx))  # ... and refresh the automatic backup (pinned zip in the owner's DM)
     text = head_txt
     if stage == "group":
         text += f"📊 <b>GROUP {m['group']}</b>\n" + table_text(t, "group", only=m["group"])
