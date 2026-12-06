@@ -3164,12 +3164,9 @@ async def call_bat(ctx, g: Game):
 
 
 def parse_shot(text) -> Optional[int]:
-    """A batter's shot from a message: 0-6, or None if it isn't one.
-    Accepts superscripts/subscripts/full-width digits (², ⁵, ５) and leading zeros (0000005 -> 5, 00 -> 0)."""
+    """A batter's shot from a message: a single digit 0-6, or None if it isn't one.
+    Superscript/subscript/full-width digits (², ⁵, ₄) count as that digit; padded numbers like 0000005 do not."""
     t = unicodedata.normalize("NFKC", text or "").strip()
-    if not t or len(t) > 12 or not re.fullmatch(r"[0-9]+", t):
-        return None
-    t = t.lstrip("0") or "0"
     return int(t) if t in ("0", "1", "2", "3", "4", "5", "6") else None
 
 
