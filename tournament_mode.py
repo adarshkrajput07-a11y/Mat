@@ -5937,7 +5937,9 @@ async def on_finish(ctx, g, winner, inn):
     elif winner:
         res["winner"] = m["a"] if winner == "A" else m["b"]
         wn = a if winner == "A" else b
-        if winner == g.first["team"]:
+        if getattr(g, "so_text", ""):  # decided by a Super Over
+            res["text"] = f"{wn} won the Super Over"
+        elif winner == g.first["team"]:
             res["text"] = f"{wn} won by {abs(inn['A']['score'] - inn['B']['score'])} runs"
         else:
             left = B.wkt_cap(g, winner) - inn[winner]["wkts"]

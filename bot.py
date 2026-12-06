@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -57,7 +58,7 @@ TIMEOUT_PENALTY = 6  # runs deducted from a team when its batter/bowler times ou
 TOUR_PICK_TIMEOUT = 150
 TOUR_PICK_WARN_AT = [90, 60, 30, 15]
 # Test mode (team / tournament matches): 2 innings a side, no over limit
-TEST_LIVES = 4          # hearts a batter has in each innings
+TEST_LIVES = 3          # hearts a batter has in each innings
 TEST_MAX_ZEROS = 2      # 0s a batter may play in ONE over; every extra 0 costs a life
 TEST_POWER_AFTER = 10   # after this many balls a batter faces, the next ball is a free 1-6 "power ball"
 TEST_FOLLOW_ON = 100    # first-innings lead that allows the follow-on
@@ -498,7 +499,7 @@ class Player:
     batted: bool = True  # team mode: False until the player reaches the crease
     inn_runs: int = 0    # Test mode: runs / balls in the CURRENT innings (runs / balls above are the match total)
     inn_balls: int = 0
-    lives: int = 4       # Test mode: hearts left in this innings
+    lives: int = 3       # Test mode: hearts left in this innings
     ov_zeros: int = 0    # Test mode: 0s played in the current over
 
 
@@ -3162,6 +3163,22 @@ async def call_bat(ctx, g: Game):
         ctx.application.create_task(ai_bat(ctx, g))
 
 
+def parse_shot(text) -> Optional[int]:
+    """A batter's shot from a message: 0-6, or None if it isn't one.
+    Accepts superscripts/subscripts/full-width digits (², ⁵, ５) and leading zeros (0000005 -> 5, 00 -> 0)."""
+    t = unicodedata.normalize("NFKC", text or "").strip()
+    if not t or len(t) > 12 or not re.fullmatch(r"[0-9]+", t):
+        return None
+    t = t.lstrip("0") or "0"
+    return int(t) if t in ("0", "1", "2", "3", "4", "5", "6") else None
+
+
+class ShotFilter(filters.MessageFilter):
+    """Matches a text message that parse_shot() reads as a number from 0 to 6."""
+    def filter(self, message) -> bool:
+        return parse_shot(message.text) is not None
+
+
 async def group_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id in tgames:
         await team_shot(update, ctx)
@@ -3171,10 +3188,13 @@ async def group_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     if g.state == "await_bat" and uid == g.order[g.bat_idx]:
-        if update.message.text == "0":  # solo batters play 1-6 only; the timer keeps running
+        shot = parse_shot(update.message.text)
+        if shot is None:
+            return
+        if shot == 0:  # solo batters play 1-6 only; the timer keeps running
             await update.message.reply_text("Bat from 1-6")
             return
-        await resolve(ctx, g, int(update.message.text))
+        await resolve(ctx, g, shot)
     elif g.spam_free:  # keep the chat clean
         try:
             await update.message.delete()
@@ -3382,6 +3402,9 @@ OVERS_SECONDS = 90        # host time to /setover before defaulting to 2 overs
 MIN_TEAM, MAX_TEAM, MAX_OVERS = 2, 11, 20
 # Bound slow Telegram/network transitions so a match cannot remain busy indefinitely.
 TEAM_RESOLVE_TIMEOUT = 40
+SUPER_OVER_ON = True      # a tied team match is settled by a 1-over-a-side Super Over
+SUPER_OVER_WKTS = 2       # wickets that end a Super Over innings
+SUPER_OVER_MAX = 3        # Super Over rounds before the match is finally called a tie
 TEAM_RECOVERY_TIMEOUT = 20
 TEAM_BUSY_RECOVERY_AFTER = 45
 ICON = {"A": "🔴", "B": "🔵"}
@@ -3415,7 +3438,7 @@ TMODE_KB = Markup([[Btn("🛡️ Spam-Free Mode", callback_data="t:gm:spam"),
                     Btn("⚔️ Normal Mode", callback_data="t:gm:normal")],
                    [Btn("⬅️ Back", callback_data="t:fmtback")]])
 TFMT_TEXT = ("🏏 <b>Normal Mode</b> · limited overs, 1 innings each\n"
-             "🧪 <b>Test Match Mode</b> · 2 innings each, no over limit, 4 lives, follow-on, draws")
+             "🧪 <b>Test Match Mode</b> · 2 innings each, no over limit, 3 lives, follow-on, draws")
 TEAM_KB = Markup([[Btn("🔴 Join Team A", callback_data="t:join:A"),
                    Btn("🔵 Join Team B", callback_data="t:join:B")],
                   [Btn("🚪 Leave Lobby", callback_data="t:leave")]])
@@ -3470,6 +3493,11 @@ class TeamGame:
     tcarry: dict = field(default_factory=dict)    # Test: penalty runs waiting for a team's next innings
     follow_on: bool = False
     test_result: dict = field(default_factory=dict)
+    so: int = 0                                   # Super Over round in progress (0 = normal match)
+    so_overs: int = 0                             # overs of the normal match, put back after the Super Over
+    so_main: Optional[dict] = None                # the tied normal match: {"first": {...}, "bat": side, score, wkts, balls}
+    so_snap: dict = field(default_factory=dict)   # uid -> player stats of the normal match (restored afterwards)
+    so_log: list = field(default_factory=list)    # finished Super Over rounds, one line each
 
 
 tgames: dict = {}  # chat_id -> TeamGame
@@ -4086,6 +4114,8 @@ def _bowl_limits(g: TeamGame):
 
 def bowl_block(g: TeamGame, uid: int) -> str:
     """Why this player can't bowl the next over under the tournament's over limits ('' = can)."""
+    if getattr(g, "so", 0):  # Super Over: over limits of the normal match don't apply
+        return ""
     mx, full = _bowl_limits(g)
     p = g.players.get(uid)
     side = team_of(g, uid)
@@ -4115,6 +4145,8 @@ def eligible_bowlers(g: TeamGame) -> list:
 def wkt_cap(g: TeamGame, side: str) -> int:
     """Wickets that end `side`'s innings: team size - 1, plus one for every Impact Player who came in for a
     batter who was already dismissed (he is an extra batter, so one more wicket can fall)."""
+    if getattr(g, "so", 0):  # Super Over: 2 wickets and the innings is over
+        return min(SUPER_OVER_WKTS, max(len(g.teams[side]) - 1, 1))
     return len(g.teams[side]) - 1 + (getattr(g, "wkt_bonus", None) or {}).get(side, 0)
 
 
@@ -4517,6 +4549,9 @@ async def impact_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not g or g.state not in PLAY_STATES:
         await update.message.reply_text("/impact is available only in a live team match.")
         return
+    if g.so:
+        await update.message.reply_text("⚡ /impact can't be used during a Super Over.")
+        return
     if club:
         await _club_impact(update, g, uid, club)
         return
@@ -4552,6 +4587,9 @@ async def rebat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     club = _club_rules(g) if g else None
     if not g or not (g.tour or club) or g.state not in PLAY_STATES:
         await update.message.reply_text("/rebat is available only in a live tournament or club match.")
+        return
+    if g.so:
+        await update.message.reply_text("🔁 /rebat can't be used during a Super Over.")
         return
     try:
         tour, no = None, None
@@ -5573,6 +5611,9 @@ async def changeover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if g.test:
         await msg.reply_text("This is a Test match: the overs are not fixed.")
         return
+    if g.so:
+        await msg.reply_text("A Super Over is being played: it is always 1 over a side.")
+        return
     if not await is_admin(ctx, g, user.id):
         await msg.reply_text("Only the match host can change the overs.")
         return
@@ -6165,8 +6206,11 @@ async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     logging.getLogger("cricket").info(
         "Team group input received (chat=%s, state=%s)", g.chat_id, g.state)
     if g.state == "await_bat" and update.effective_user.id == g.striker:
+        shot = parse_shot(update.message.text)
+        if shot is None:
+            return
         if g.test:  # Test rules: 0-3 on normal balls, 1-6 on the power ball (the timer keeps running)
-            sh = int(update.message.text)
+            sh = shot
             if test_power_ball(g.players[g.striker]):
                 if sh == 0:
                     await update.message.reply_text("🔥 Power ball! Play any shot from 1–6.")
@@ -6175,10 +6219,10 @@ async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("🚫 Test mode: play 0–3 on this ball. "
                                                 "4–6 are only allowed on the 🔥 power ball.")
                 return
-        if update.message.text == "0" and hattrick_ball(g, g.bowler):  # hat-trick ball: 1-6 only
+        if shot == 0 and hattrick_ball(g, g.bowler):  # hat-trick ball: 1-6 only
             await update.message.reply_text("🎩 Hat-trick ball! Bat from 1-6")
             return  # the timer keeps running
-        await t_resolve(ctx, g, int(update.message.text))
+        await t_resolve(ctx, g, shot)
     elif g.spam_free:  # keep the chat clean
         try:
             await update.message.delete()
@@ -6599,7 +6643,7 @@ BET_MIN = 100
 
 
 def _bet_open(g) -> bool:
-    return (not g.tour) and g.innings == 1 and g.first is None and g.state in PLAY_STATES
+    return (not g.tour) and not g.so and g.innings == 1 and g.first is None and g.state in PLAY_STATES
 
 
 def team_bet_pool(g) -> dict:
@@ -6728,14 +6772,101 @@ async def _send_team_poster(ctx, g, inn, result_html, potm):
         logging.getLogger("cricket").exception("team match poster failed")
 
 
+_SO_STATS = ("runs", "balls", "fours", "sixes", "wickets", "balls_bowled", "runs_conceded",
+             "wkt_streak", "fifties", "hundreds", "ducks", "hattricks")
+
+
+def _so_summary(g: TeamGame, winner) -> str:
+    rounds = "\n".join(f"Super Over {i}: {line}" for i, line in enumerate(g.so_log, 1))
+    head = (f"🏆 {tname(winner)} won the <b>Super Over</b>!" if winner
+            else "🤝 <b>MATCH TIED</b> even after the Super Over!")
+    return f"🤝 Scores were level · {head}\n<i>{rounds}</i>"
+
+
+def _so_restore(g: TeamGame):
+    """After the Super Over: the normal match's scores, player stats and overs come back."""
+    m = g.so_main or {}
+    for uid, snap in (g.so_snap or {}).items():
+        p = g.players.get(int(uid))
+        if p:
+            p.__dict__.update(snap)
+    for k, v in (g.__dict__.pop("so_stash", None) or {}).items():
+        if v is None:
+            g.__dict__.pop(k, None)
+        else:
+            g.__dict__[k] = v
+    g.overs = g.so_overs or g.overs
+    g.first = dict(m.get("first") or g.first)
+    g.innings, g.bat = 2, m.get("bat", other(g.first["team"]))
+    g.score, g.wkts, g.balls = m.get("score", 0), m.get("wkts", 0), m.get("balls", 0)
+    g.target = g.first["score"] + 1
+    g.so = 0
+    g.so_snap = {}
+
+
+async def start_super_over(ctx, g: TeamGame):
+    """The normal match is tied (or the last Super Over was): play 1 over a side, 2 wickets, captains pick again.
+    The side that batted second in the match bats first; each further round swaps the order."""
+    cancel_jobs(ctx, f"tmove:{g.chat_id}")
+    if not g.so:  # first Super Over: remember the tied match and park every player's stats
+        g.so_overs = g.overs
+        g.so_main = {"first": dict(g.first), "bat": g.bat, "score": g.score, "wkts": g.wkts, "balls": g.balls}
+        g.so_snap = {str(u): dict(p.__dict__) for u, p in g.players.items()}
+        g.so_log = []
+        g.__dict__["so_stash"] = {k: g.__dict__.get(k) for k in ("log", "worm")}  # ball log + worm of the match
+        first_bat = g.bat
+        intro = (f"<b>『 ⚡ MATCH TIED · SUPER OVER 』</b>\n{LINE}\n"
+                 f"<blockquote>{tname(g.first['team'])} <b>{g.first['score']}/{g.first['wkts']}</b> · "
+                 f"{tname(g.bat)} <b>{g.score}/{g.wkts}</b>\nScores are level!</blockquote>")
+    else:  # level again: the side that batted second last time goes first now
+        first_bat = g.bat
+        intro = (f"<b>『 ⚡ SUPER OVER TIED · ANOTHER ONE 』</b>\n{LINE}\n"
+                 f"<blockquote>{g.so_log[-1]}\nStill level!</blockquote>")
+    g.so += 1
+    for p in g.players.values():  # clean slate: the Super Over's own runs, balls and wickets
+        for k in _SO_STATS:
+            setattr(p, k, 0)
+        p.batted = False
+    g.__dict__.pop("log", None)   # the Super Over gets its own ball log / worm (innings numbers repeat)
+    g.__dict__.pop("worm", None)
+    g.overs = 1
+    g.innings, g.bat = 1, first_bat
+    g.first, g.target = None, 0
+    g.carry = 0
+    g.__dict__.pop("wkt_bonus", None)
+    reset_innings(g)
+    await say(ctx, g.chat_id, intro + f"\n🏏 <b>1 over a side</b> · <b>{SUPER_OVER_WKTS}</b> wickets and the innings ends\n"
+                                     f"🔁 Captains, pick your batters and a bowler again.\n"
+                                     f"{tname(first_bat)} bat first.")
+    await prompt_bat(ctx, g)
+
+
 async def t_finish(ctx, g: TeamGame):
     if g.test:
         await _t_finish_test(ctx, g)
         return
     _drop_warn(ctx, g)
+    so_winner, so_text = None, ""
+    if g.so:  # a Super Over round has just finished
+        f = g.first
+        g.so_log.append(f"{tname(f['team'])} <b>{f['score']}/{f['wkts']}</b> · "
+                        f"{tname(g.bat)} <b>{g.score}/{g.wkts}</b>")
+        if g.score == f["score"] and g.so < SUPER_OVER_MAX:
+            await start_super_over(ctx, g)  # level again: another Super Over
+            return
+        if g.score != f["score"]:
+            so_winner = g.bat if g.score > f["score"] else f["team"]
+        so_text = _so_summary(g, so_winner)
+        _so_restore(g)  # back to the normal match's scores, stats and overs
+    elif SUPER_OVER_ON and g.first and g.score == g.first["score"]:
+        await start_super_over(ctx, g)  # the match is tied
+        return
     f = g.first
     inn = {f["team"]: f, g.bat: {"score": g.score, "wkts": g.wkts, "balls": g.balls}}
-    if g.score > f["score"]:
+    if so_text:
+        winner = so_winner
+        result = so_text
+    elif g.score > f["score"]:
         winner = g.bat
         wk = wkt_cap(g, winner) - g.wkts
         result = (f"🏆 {tname(winner)} won by <b>{wk}</b> wicket{'s' if wk != 1 else ''} "
@@ -6746,8 +6877,11 @@ async def t_finish(ctx, g: TeamGame):
     else:
         winner, result = None, "🤝 <b>MATCH TIED!</b>"
     winners = set(g.teams[winner]) if winner else set()
+    g.so_text = so_text  # read by tournament_mode.on_finish
     if winner is None:
         closing = random.choice(TIE_QUOTES)
+    elif so_text:
+        closing = random.choice(CLOSE_QUOTES)
     elif winner == g.bat:  # the chasing side won
         left = wkt_cap(g, winner) - g.wkts
         closing = random.choice(CLOSE_QUOTES if left <= 1 else CHASE_WIN_QUOTES)
@@ -7813,7 +7947,7 @@ def main():
     app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CommandHandler("restore", restore_cmd))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Regex(r"^[1-6]$"), dm_delivery))
-    app.add_handler(MessageHandler(grp & filters.Regex(r"^[0-6]$"), group_shot))
+    app.add_handler(MessageHandler(grp & ShotFilter(), group_shot))
     app.run_polling()
 
 
