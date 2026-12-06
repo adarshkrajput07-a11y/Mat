@@ -6609,6 +6609,28 @@ async def tbet_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+async def _send_team_poster(ctx, g, inn, result_html, potm):
+    """The Matrix Cricket Bot scorecard poster (match_summary_card.py) for a finished Team match."""
+    try:
+        import match_summary_card as msc
+
+        def side(t):
+            ps = [g.players[u] for u in g.teams[t] if u in g.players]
+            return ([(p.name, p.runs, p.balls) for p in ps if p.batted],
+                    [(p.name, p.wickets, p.runs_conceded) for p in ps if p.balls_bowled])
+        teams = []
+        for t in "AB":
+            bat, bowl = side(t)
+            teams.append({"name": f"Team {t}", "score": inn[t]["score"], "wkts": inn[t]["wkts"],
+                          "balls": inn[t]["balls"], "bat": bat, "bowl": bowl})
+        text = html.unescape(re.sub(r"<[^>]+>", "", result_html)).strip()
+        png = await asyncio.to_thread(msc.summary_png, "TEAM MATCH", None, teams, text, potm.name,
+                                      "MODE", "TEAM A VS TEAM B")
+        await _retry(ctx.bot.send_photo, g.chat_id, png)
+    except Exception:
+        logging.getLogger("cricket").exception("team match poster failed")
+
+
 async def t_finish(ctx, g: TeamGame):
     if g.test:
         await _t_finish_test(ctx, g)
@@ -6665,6 +6687,8 @@ async def t_finish(ctx, g: TeamGame):
     if MEDIA.get("potm"):
         await say_media(ctx, g.chat_id, "potm", f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
     await say_card(ctx, g.chat_id, "scorecard", card)  # scorecard image + scorecard text together
+    if not g.tour:  # tournament matches get their poster from tournament_mode.on_finish
+        await _send_team_poster(ctx, g, inn, result, potm)
     if bet_txt:
         await say_long(ctx, g.chat_id, bet_txt)
     await say_long(ctx, g.chat_id, rewards,

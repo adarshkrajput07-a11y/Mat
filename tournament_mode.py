@@ -5013,16 +5013,64 @@ def purple_text(t, n=5):
     return "\n".join(cards)
 
 
+MVP_QUOTES = [
+    "Form is temporary, class is permanent.",
+    "Champions are made when the pressure is highest.",
+    "Every great innings starts with a single run.",
+    "Numbers tell the story, legends write it.",
+    "Wickets win matches, runs win hearts, MVPs win both.",
+    "The crown is heavy, but the grind is heavier.",
+    "Don't chase the spotlight, earn it every over.",
+    "Greatness is a habit, not a moment.",
+]
+
+
 def mvp_text(t, n=5):
     rows = sorted((a for a in player_totals(t).values() if mvp_points(a) > 0),
                   key=lambda a: (-mvp_points(a), -a["wkts"], -a["runs"]))[:n]
     if not rows:
         return None
-    return "\n".join(f"{MEDALS[i]} <b>{esc(a['name'])}</b> <code>{_code_of(t, a)}</code> · <b>{mvp_points(a)}</b> pts · "
-                     f"{a['runs']} runs · {a['wkts']} wkts · {a['potm']} POTM" for i, a in enumerate(rows))
+    cards = []
+    for i, a in enumerate(rows):
+        crown = "  👑 <i>MVP</i>" if i == 0 else ""
+        cards.append(quote(
+            f"{MEDALS[i]} {_plink(a)}  <code>{_code_of(t, a)}</code>{crown}\n"
+            f"⭐ <b>{mvp_points(a)}</b> points\n"
+            f"🏏 <b>{a['runs']}</b> runs  ·  🎯 <b>{a['wkts']}</b> wkts  ·  🏅 <b>{a['potm']}</b> POTM"))
+    return "\n".join(cards)
 
 
-async def _stat_cmd(update, ctx, title, fn, foot="", key=None):
+def _board_rows(t, kind, n=10):
+    """Top-n rows for the Purple Cap / Orange Cap / Best Players posters (leaderboard_card.py)."""
+    tot = player_totals(t).values()
+    if kind == "orange":
+        top = sorted((a for a in tot if a["runs"] > 0), key=lambda a: (-a["runs"], a["balls"]))[:n]
+        mk = lambda a: [a["m"], a["hs"], f"{a['runs'] * 100 / a['balls']:.1f}" if a["balls"] else "0.0", a["runs"]]
+    elif kind == "purple":
+        top = sorted((a for a in tot if a["wkts"] > 0), key=lambda a: (-a["wkts"], a["rc"], a["bb"]))[:n]
+        mk = lambda a: [a["m"], f"{a['bw']}/{a['br']}", f"{a['rc'] * 6 / a['bb']:.2f}" if a["bb"] else "0.00", a["wkts"]]
+    else:
+        top = sorted((a for a in tot if mvp_points(a) > 0),
+                     key=lambda a: (-mvp_points(a), -a["wkts"], -a["runs"]))[:n]
+        mk = lambda a: [a["runs"], a["wkts"], a["potm"], mvp_points(a)]
+    return [{"name": a["name"], "team": _tname(t, a["tid"]), "v": mk(a)} for a in top]
+
+
+async def _send_board_pic(ctx, chat_id, t, kind) -> bool:
+    """Send the Matrix Cricket Bot leaderboard poster; False when it could not be made."""
+    try:
+        import leaderboard_card as lc
+        rows = _board_rows(t, kind)
+        played = sum(1 for m in t["matches"] if m["status"] == "done")
+        png = await asyncio.to_thread(lc.board_png, kind, t["name"], played, rows)
+        await B._retry(ctx.bot.send_photo, chat_id, png)
+        return True
+    except Exception:
+        logging.getLogger("cricket").exception("leaderboard poster failed")
+        return False
+
+
+async def _stat_cmd(update, ctx, title, fn, foot="", key=None, board=None):
     t = _read_tour(update)
     if not t:
         await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
@@ -5031,7 +5079,8 @@ async def _stat_cmd(update, ctx, title, fn, foot="", key=None):
     if not body:
         await update.message.reply_text("No matches have been completed yet.")
         return
-    if key:
+    sent = bool(board) and await _send_board_pic(ctx, update.effective_chat.id, t, board)
+    if key and not sent:
         await _banner(ctx, update.effective_chat.id, key, f"<b>{fancy(title.split(' ', 1)[1])}</b>")
     await _reply(update.message, head(f"{title} · {esc(t['name']).upper()}") + body + foot)
 
@@ -5092,17 +5141,18 @@ async def addtourwicket_cmd(update, ctx):
 
 
 async def orangecap_cmd(update, ctx):
-    await _stat_cmd(update, ctx, "🟠 ORANGE CAP", orange_text, key="tour_orange")
+    await _stat_cmd(update, ctx, "🟠 ORANGE CAP", orange_text, key="tour_orange", board="orange")
 
 
 async def purplecap_cmd(update, ctx):
-    await _stat_cmd(update, ctx, "🟣 PURPLE CAP", purple_text, key="tour_purple")
+    await _stat_cmd(update, ctx, "🟣 PURPLE CAP", purple_text, key="tour_purple", board="purple")
 
 
 async def mvprace_cmd(update, ctx):
-    await _stat_cmd(update, ctx, "🏅 MAN OF THE TOURNAMENT RACE", mvp_text,
-                    "\n\n" + quote("1 pt per run · +1 per four · +2 per six · 20 per wicket · 25 per Player of the Match"),
-                    key="tour_mvp")
+    foot = ("\n\n" + quote("1 pt per run · +1 per four · +2 per six · 20 per wicket · 25 per Player of the Match")
+            + "\n" + quote(f"💬 <i>“{random.choice(MVP_QUOTES)}”</i>"))
+    await _stat_cmd(update, ctx, "🏅 MAN OF THE TOURNAMENT RACE", mvp_text, foot,
+                    key="tour_mvp", board="mvp")
 
 
 def _records_screen(t, page=0):
@@ -5808,6 +5858,35 @@ async def restoretour_cmd(update, ctx):
     await _reply(msg, head("💾 TOURNAMENT RESTORED") + "\n".join(lines))
 
 
+def _summary_pic_sync(t, m, res, card):
+    """PNG bytes of the Matrix Cricket Bot match-summary picture, or None when it can't be drawn."""
+    if res.get("test") or not card:  # Test matches have no single score line
+        return None
+    try:
+        import match_summary_card as msc
+    except ImportError:
+        return None
+    teams = []
+    for key in ("a", "b"):
+        r = res[key]
+        rows = card[key]
+        teams.append({
+            "name": _tname(t, m[key]), "score": r["score"], "wkts": r["wkts"], "balls": r["balls"],
+            "bat": [(p["name"], p["runs"], p["balls"]) for p in rows if p["bat"]],
+            "bowl": [(p["name"], p["wkts"], p["rc"]) for p in rows if p["bb"]],
+        })
+    return msc.summary_png(t["name"], m["no"], teams, res["text"], card.get("potm_name") or "-")
+
+
+async def _send_summary_pic(ctx, t, m, res, card):
+    try:
+        png = await asyncio.to_thread(_summary_pic_sync, t, m, res, card)
+        if png:
+            await B._retry(ctx.bot.send_photo, t["home"], png)
+    except Exception:
+        logging.getLogger("cricket").exception("match summary picture failed")
+
+
 async def on_finish(ctx, g, winner, inn):
     tid, no = g.tour
     t = _tour(tid)
@@ -5879,6 +5958,7 @@ async def on_finish(ctx, g, winner, inn):
                  f"👑 {B.link(t['host_id'], t['host_name'])}: send <b>/startplayoffs</b> "
                  "(the top 4 go through).")
     await _banner(ctx, t["home"], "tour_result", f"🏁 <b>{fancy('MATCH ' + str(no) + ' RESULT')}</b>")
+    await _send_summary_pic(ctx, t, m, res, card)  # the scorecard summary picture
     await B.say_long(ctx, t["home"], text)
     await _settle_bets(ctx, t, m)
     if stage == "playoff":
