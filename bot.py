@@ -4699,6 +4699,29 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await edit_any(q.message, "❌ Match cancelled.")
 
+    elif act == "ov":  # the host taps the match length
+        if g.state != "overs":
+            await q.answer("The match length is already set.", show_alert=True)
+            return
+        if not await is_admin(ctx, g, user.id):
+            await q.answer("Only the host can choose the overs.", show_alert=True)
+            return
+        pick = parts[2] if len(parts) > 2 else ""
+        if pick == "test":
+            g.test, g.overs = True, 0
+        elif pick.isdigit() and 1 <= int(pick) <= MAX_OVERS:
+            g.overs, g.test = int(pick), False
+        else:
+            await q.answer()
+            return
+        await q.answer()
+        await edit_any(q.message, f"✅ {link(user.id, user.full_name)} selected "
+                                  + ("a <b>Test match</b>." if g.test else
+                                     f"<b>{g.overs}</b> over{'s' if g.overs != 1 else ''} a side."))
+        if g.test:
+            await say(ctx, g.chat_id, test_rules_text())
+        await begin_toss(ctx, g)
+
     elif act in ("back", "gm", "fmt", "fmtback"):
         if g.state != "mode" or user.id != g.host_id:
             await q.answer("Only the host can use these buttons.", show_alert=True)
@@ -4919,6 +4942,14 @@ async def t_cap_timeout(ctx):
     await after_captains(ctx, g)
 
 
+def overs_kb():
+    """Buttons 1..MAX_OVERS (5 per row) + a Test match button."""
+    btns = [Btn(str(n), callback_data=f"t:ov:{n}") for n in range(1, MAX_OVERS + 1)]
+    rows = [btns[i:i + 5] for i in range(0, len(btns), 5)]
+    rows.append([Btn("🏆 Test Match", callback_data="t:ov:test")])
+    return Markup(rows)
+
+
 async def after_captains(ctx, g: TeamGame):
     if g.state != "captains":
         return
@@ -4939,9 +4970,8 @@ async def after_captains(ctx, g: TeamGame):
         await begin_toss(ctx, g)
         return
     await say(ctx, g.chat_id,
-              f"👑 {link(g.host_id, g.host_name)}, set the match length with "
-              f"<code>/setover &lt;overs&gt;</code> (1–{MAX_OVERS}) or <code>/setover test</code> for a Test match\n"
-              f"⏳ Defaults to 2 overs in {OVERS_SECONDS}s.")
+              f"👑 {link(g.host_id, g.host_name)}, select the match length 👇\n"
+              f"⏳ Defaults to 2 overs in {OVERS_SECONDS}s.", overs_kb())
     ctx.job_queue.run_once(t_over_default, OVERS_SECONDS, data=g.chat_id,
                            name=f"tover:{g.chat_id}")
 

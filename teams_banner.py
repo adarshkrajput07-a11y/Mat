@@ -9,12 +9,14 @@ import io
 import os
 from functools import lru_cache
 
-import cv2
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+# cv2 / numpy / Pillow are only imported when a tournament banner is drawn, so the plain banner of a
+# normal team match never depends on them.
 
 _DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
-BANNER = os.path.join(_DIR, "teams_banner.png")
+BANNER = next((p for p in (os.path.join(_DIR, "teams_banner.png"),
+                           os.path.join(os.path.dirname(_DIR), "teams_banner.png"),
+                           os.path.join(os.path.dirname(_DIR), "assets", "teams_banner.png"))
+               if os.path.exists(p)), os.path.join(_DIR, "teams_banner.png"))
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 _FONTS = [os.path.join(d, f) for f in ("Poppins-Bold.ttf", "Poppins-Bold (1).ttf", "Poppins-Bold__1_.ttf", "Poppins-BoldItalic.ttf")
           for d in (_ROOT, _DIR, os.path.join(_ROOT, "fonts"))]
@@ -28,6 +30,7 @@ _SHIELDS = {"A": {"wipe": (238, 526, 442, 756), "text": (232, 560, 468, 740), "g
 
 
 def _font(size):
+    from PIL import ImageFont
     for p in _FONTS:
         if os.path.exists(p):
             try:
@@ -42,8 +45,11 @@ def banner_bytes() -> bytes:
         return f.read()
 
 
-def _wipe(img: Image.Image, box) -> Image.Image:
+def _wipe(img, box):
     """Remove the 'TEAM A' lettering inside `box` by inpainting the bright pixels."""
+    import cv2
+    import numpy as np
+    from PIL import Image
     arr = np.array(img)
     x0, y0, x1, y1 = box
     roi = arr[y0:y1, x0:x1]
@@ -77,7 +83,8 @@ def _fit(draw, text, w, h, max_lines=3):
     return 18, [text[:14]], f, 22
 
 
-def _draw_name(img: Image.Image, text: str, box, glow) -> Image.Image:
+def _draw_name(img, text: str, box, glow):
+    from PIL import Image, ImageDraw, ImageFilter
     x0, y0, x1, y1 = box
     w, h = x1 - x0, y1 - y0
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
@@ -100,6 +107,7 @@ def _draw_name(img: Image.Image, text: str, box, glow) -> Image.Image:
 
 @lru_cache(maxsize=64)
 def _render(a_name: str, b_name: str) -> bytes:
+    from PIL import Image
     img = Image.open(BANNER).convert("RGB")
     for side, name in (("A", a_name), ("B", b_name)):
         sh = _SHIELDS[side]
@@ -114,4 +122,9 @@ def teams_png(a_name: str = None, b_name: str = None) -> bytes:
     """Plain banner when no names are given, else the banner carrying the two team names."""
     if not a_name or not b_name:
         return banner_bytes()
-    return _render(a_name.strip(), b_name.strip())
+    try:
+        return _render(a_name.strip(), b_name.strip())
+    except Exception:  # cv2 / numpy missing or the drawing failed: still send the plain banner
+        import logging
+        logging.getLogger("cricket").exception("tournament teams banner failed, sending the plain one")
+        return banner_bytes()
