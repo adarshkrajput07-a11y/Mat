@@ -1613,6 +1613,37 @@ async def tour_cb(update, ctx):
         text_pt, markup_pt = _pt_screen(t_pt, ix)
         await _edit_view(q, text_pt, markup_pt)
         return
+    if act == "spm":  # "My Time": /schedule in the viewer's own /mytimezone, sent to their DM
+        t_pg = _tour(p[2]) if len(p) > 3 else None
+        if not t_pg:
+            await q.answer("Tournament not found", show_alert=True); return
+        try:
+            pg = int(p[3])
+        except ValueError:
+            pg = 0
+        try:
+            import profile_mode as PM
+            mytz = PM.tz_of(uid)
+        except Exception:
+            mytz = None
+        if not mytz:
+            await q.answer("Set your timezone first: send /mytimezone to me in a private chat.", show_alert=True)
+            return
+        await _fill_links(ctx, t_pg)
+        text_pg, markup_pg = _schedule_screen(t_pg, pg, mytz)
+        if text_pg is None:
+            await q.answer("No match is scheduled yet.", show_alert=True); return
+        if q.message.chat.type == "private":  # already in the DM: turn the page in place
+            await q.answer()
+            await _edit_view(q, text_pg, markup_pg)
+            return
+        try:
+            await ctx.bot.send_message(uid, text_pg, parse_mode=B.HTML, reply_markup=markup_pg,
+                                       disable_web_page_preview=True)
+            await q.answer("🕒 Sent to your DM in your time")
+        except TelegramError:
+            await q.answer("Open my DM and press Start first, then tap again.", show_alert=True)
+        return
     if act in ("sp", "fp", "fu"):  # page buttons of /schedule and the fixtures list (open to everyone)
         t_pg = _tour(p[2]) if len(p) > 3 else None
         if not t_pg:
@@ -3697,9 +3728,14 @@ async def _remind_send_inner(ctx, t, m, a, b, mins, group):
     text = (f"⏰ <b>{fancy('MATCH REMINDER')}</b>\n{B.LINE}\n"
             f"🏆 {esc(t['name'])} · <b>M{m['no']}</b>\n"
             f"🔴 {esc(a['name'])}  🆚  🔵 {esc(b['name'])}\n"
-            f"🕒 {when.strftime('%a %d %b, %I:%M %p')} ({when.tzname()})\n"
+            f"🕒 {{WHEN}}\n"
             f"🏟 {esc(_vtitle(t, m['venue']))}\n{B.LINE}\n"
             f"🚨 Your match starts in <b>{mins} minute{'s' if mins != 1 else ''}</b>. Be ready!")
+    when_default = f"{when.strftime('%a %d %b, %I:%M %p')} ({when.tzname()})"
+    try:
+        import profile_mode as PM
+    except Exception:
+        PM = None
     failed, seen = [], set()
     for tm in (a, b):
         for pl in tm["players"]:
@@ -3711,7 +3747,12 @@ async def _remind_send_inner(ctx, t, m, a, b, mins, group):
                 continue
             # dm_ready retries flood limits and only reports "not started" for a real Forbidden, so a
             # player who pressed Start is no longer blamed for a timeout / flood error
-            if not await B.dm_ready(ctx, pl["uid"], text):
+            own = PM.tz_of(pl["uid"]) if PM else None  # the player's own /mytimezone, if set
+            try:
+                when_s = PM.fmt_when(m["ts"], own) if own else when_default
+            except Exception:
+                when_s = when_default
+            if not await B.dm_ready(ctx, pl["uid"], text.replace("{WHEN}", when_s)):
                 failed.append(pl)
             await asyncio.sleep(0.08)  # gentle pacing: DMing a whole squad at once trips Telegram's flood limit
     if failed and not m.get("rem_told"):  # one note in the group for players the bot can't DM yet
@@ -3739,9 +3780,10 @@ def _nav_row(prefix, tid, page, pages):
     return nav
 
 
-def _schedule_screen(t, page=0):
-    """(text, markup) for one page of /schedule. Returns (None, None) when nothing is upcoming."""
-    now, tz = time.time(), t["rules"]["tz"]
+def _schedule_screen(t, page=0, mytz=None):
+    """(text, markup) for one page of /schedule. Returns (None, None) when nothing is upcoming.
+    mytz: a viewer's own timezone - then times are shown in it and the page buttons keep it."""
+    now, tz = time.time(), (mytz or t["rules"]["tz"])
     # matches that already have a date, time & venue (plus live / picking XI); the ones still waiting
     # for a slot are listed by /fixtures
     rows = [m for m in t["matches"] if m["status"] in ("lineup", "live", "scheduled")]
@@ -3778,7 +3820,12 @@ def _schedule_screen(t, page=0):
         out.append("")
     if unset and page + 1 == pages:
         out.append(f"🗓 {unset} more match(es) are waiting for a date, time & venue — see /fixtures.")
-    markup = kb([_nav_row("tour:sp", t["id"], page, pages)]) if pages > 1 else None
+    rows = [_nav_row("tour:spm" if mytz else "tour:sp", t["id"], page, pages)] if pages > 1 else []
+    if mytz:
+        out.append(f"🕒 <i>Shown in your timezone: {esc(mytz)} · change it with /mytimezone</i>")
+    else:
+        rows.append([btn("🕒 My Time", f"tour:spm:{t['id']}:{page}")])
+    markup = kb(rows) if rows else None
     return "\n".join(out).rstrip(), markup
 
 

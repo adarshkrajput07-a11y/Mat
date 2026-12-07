@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from styled_buttons import Btn
+from solo_arena_image import make_solo_arena_image
 from telegram import InlineKeyboardMarkup, InlineKeyboardMarkup as Markup, InlineKeyboardButton
 from telegram import Update
 from telegram.constants import ChatType, ParseMode
@@ -578,7 +579,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "💵 <b>Cash</b>\n<blockquote>/balance · your Cash\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
-             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/jersey [0-99] · take your jersey number</blockquote>")
+             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
 def menu_kb(uid: int):
@@ -1504,7 +1505,7 @@ def _card_font(size: int, bold: bool = False):
 
 
 def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role: str,
-              streak: int, jersey, avatar: bytes = None) -> bytes:
+              streak: int, jersey, avatar: bytes = None, country: str = None) -> bytes:
     """A 1060x580 stats card: stats tiles on the left, jersey number + round profile picture on the right."""
     import io
     from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -1531,6 +1532,12 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
     # header
     d.rounded_rectangle([34, 12, 146, 32], 10, outline=(40, 90, 190), fill=(12, 32, 84))
     d.text((90, 22), f"UID · {uid}", font=_card_font(11), fill=BLUE, anchor="mm")
+    if country:  # the player's country, as a second pill beside the UID
+        cf = _card_font(11, True)
+        label = country.upper()[:22]
+        cw = int(d.textlength(label, font=cf)) + 26
+        d.rounded_rectangle([154, 12, 154 + cw, 32], 10, outline=(60, 170, 110), fill=(10, 52, 40))
+        d.text((154 + cw // 2, 22), label, font=cf, fill=(110, 235, 160), anchor="mm")
     nm = (name or "PLAYER").upper()
     nf = _card_font(44, True)
     while d.textlength(nm, font=nf) > 560 and nf.size > 20:
@@ -1699,12 +1706,20 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         avatar = None
     try:
         import asyncio
-        png = await asyncio.to_thread(_card_png, r, target.id, r["name"], lvl, cur, tier, role, streak, jersey, avatar)
+        try:
+            import profile_mode
+            ctry = profile_mode.country_of(target.id)  # (flag, name) or None
+        except Exception:
+            ctry = None
+        png = await asyncio.to_thread(_card_png, r, target.id, r["name"], lvl, cur, tier, role, streak, jersey, avatar,
+                                      ctry[1] if ctry else None)
         # the card text stays exactly as before; the picture is the new stats card
         if jersey is not None:
             cap = text.replace(f"👤 <b>{name}</b>\n", f"👤 <b>{name}</b> · 👕 <b>#{jersey}</b>\n", 1)
         else:
             cap = text
+        if ctry:
+            cap = cap.replace("\n  ✦ Level:", f"\n  ✦ Country: {ctry[0]} {html.escape(ctry[1])}\n  ✦ Level:", 1)
         if len(cap) <= 1024:
             await _retry(ctx.bot.send_photo, chat_id, png, caption=cap, parse_mode=HTML)
         else:  # too long for a caption: picture first, then the full text card
@@ -2895,6 +2910,20 @@ async def endgame_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- match flow ----------
+async def send_solo_arena(ctx, g: Game, text: str):
+    """Post the Solo Arena message with a generated player-list image:
+    more than 5 players -> 10-slot image, 5 or fewer -> 5-slot image.
+    Falls back to the old saved-media post if the image can't be made or sent."""
+    try:
+        names = [g.players[u].name for u in g.order]
+        buf = await asyncio.to_thread(make_solo_arena_image, names)  # Pillow work off the event loop
+        if buf is not None:
+            return await _retry(ctx.bot.send_photo, g.chat_id, buf, caption=text, parse_mode=HTML)
+    except Exception:
+        logging.getLogger("cricket").exception("solo arena image failed")
+    return await say_media(ctx, g.chat_id, "solo_arena", text)
+
+
 async def start_game(ctx, g: Game):
     await sweep(ctx, g.chat_id)
     cancel_jobs(ctx, f"lobby:{g.chat_id}")
@@ -2915,9 +2944,9 @@ async def start_game(ctx, g: Game):
     g.bat_idx, g.bowl_ptr = 0, 0
     pick_bowler(g)           # random-order neighbour becomes first bowler
     order = "\n".join(f"  {i}. {nm(g.players[u])}" for i, u in enumerate(g.order, 1))
-    await say_media(ctx, g.chat_id, "solo_arena",
-              f"<b>『 🏟 SOLO ARENA: LIVE 』</b>\n{LINE}\n📋 <b>Order:</b>\n{order}\n\n"
-              f"🏏 Striker: {nm(striker(g))}\n🎯 Bowler: {nm(g.players[g.bowler_id])}")
+    arena_text = (f"<b>『 🏟 SOLO ARENA: LIVE 』</b>\n{LINE}\n📋 <b>Order:</b>\n{order}\n\n"
+                  f"🏏 Striker: {nm(striker(g))}\n🎯 Bowler: {nm(g.players[g.bowler_id])}")
+    await send_solo_arena(ctx, g, arena_text)
     await call_bowl(ctx, g)
 
 
@@ -7862,6 +7891,11 @@ def main():
         club_mode.register(app)
     except Exception as e:  # pragma: no cover - the rest of the bot still runs without it
         logging.getLogger("cricket").warning("Club mode not loaded: %s", e)
+    try:  # Player profile extras (profile_mode.py): /country and /mytimezone
+        import profile_mode
+        profile_mode.register(app, sys.modules[__name__])
+    except Exception as e:  # pragma: no cover - the rest of the bot still runs without it
+        logging.getLogger("cricket").warning("Profile mode not loaded: %s", e)
     try:  # Mini app (miniapp.py + index.html) - needs MINIAPP_URL in .env, otherwise it stays off
         import miniapp
         miniapp.register(app, sys.modules[__name__])
