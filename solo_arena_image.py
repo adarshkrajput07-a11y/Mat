@@ -7,6 +7,7 @@ Uses assets/solo_arena_full.png (10 slots, used for MORE than 5 players) and
 assets/solo_arena_small.png (5 slots, used for 5 or fewer). Needs only Pillow.
 """
 import io
+import logging
 import os
 import re
 
@@ -61,4 +62,5 @@ def make_solo_arena_image(names):
         buf.name = "solo_arena.png"
         return buf
     except Exception:
+        logging.getLogger("cricket").exception("solo_arena_image failed (assets dir: %s)", _DIR)
         return None
