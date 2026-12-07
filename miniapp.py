@@ -255,6 +255,38 @@ def _club_logo(cid):
     return _LOGOS[key]
 
 
+def bold_text(text: str) -> str:
+    """Telegram buttons can't be formatted, so 'bold' is done with the Unicode bold letters (A-Z, a-z, 0-9)."""
+    out = []
+    for ch in text:
+        if "A" <= ch <= "Z":
+            out.append(chr(0x1D5D4 + ord(ch) - 65))
+        elif "a" <= ch <= "z":
+            out.append(chr(0x1D5EE + ord(ch) - 97))
+        elif "0" <= ch <= "9":
+            out.append(chr(0x1D7EC + ord(ch) - 48))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def open_button(**kw):
+    """The 'open the mini app' button (pass url=... or web_app=...). Label and colour come from
+    MINIAPP_BUTTON_TEXT and MINIAPP_BUTTON_STYLE (success = green, primary = blue, danger = red, none = plain).
+    Colours need a recent Telegram app; older ones just show the plain button."""
+    from telegram import InlineKeyboardButton
+    label = os.getenv("MINIAPP_BUTTON_TEXT", "").strip() or "🏏 Open Matrix Cricket"
+    if os.getenv("MINIAPP_BUTTON_BOLD", "1").strip().lower() not in ("0", "false", "no"):
+        label = bold_text(label)
+    style = os.getenv("MINIAPP_BUTTON_STYLE", "success").strip().lower()
+    if style not in ("success", "primary", "danger"):
+        return InlineKeyboardButton(label, **kw)
+    try:
+        return InlineKeyboardButton(label, style=style, **kw)  # python-telegram-bot 22.7+
+    except TypeError:
+        return InlineKeyboardButton(label, api_kwargs={"style": style}, **kw)
+
+
 def app_link(username, param=""):
     """Link that opens the mini app directly (never just the bot's DM).
     With MINIAPP_SHORTNAME (BotFather /newapp) it is https://t.me/<bot>/<short>?startapp=...
@@ -637,7 +669,7 @@ async def _start_app(update, ctx):
     from telegram.ext import ApplicationHandlerStop
     if update.effective_chat.type != "private" or ctx.args != ["app"]:
         return  # normal /start handling carries on
-    btn = InlineKeyboardButton("🏏 Open Tournament App", web_app=WebAppInfo(url=CFG["url"]))
+    btn = open_button(web_app=WebAppInfo(url=CFG["url"]))
     await update.message.reply_text("📱 Live matches, tournament, clubs, squads and your stats — tap below.",
                                     reply_markup=InlineKeyboardMarkup([[btn]]))
     raise ApplicationHandlerStop
@@ -647,7 +679,7 @@ async def app_cmd(update, ctx):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
     chat, T = update.effective_chat, CFG["T"]
     if chat.type == "private":
-        btn = InlineKeyboardButton("🏏 Open Tournament App", web_app=WebAppInfo(url=CFG["url"]))
+        btn = open_button(web_app=WebAppInfo(url=CFG["url"]))
         await update.message.reply_text("📱 Live matches, tournament, clubs, squads and your stats — tap below.",
                                         reply_markup=InlineKeyboardMarkup([[btn]]))
         return
@@ -662,4 +694,4 @@ async def app_cmd(update, ctx):
     else:  # no BotFather mini app set up (or MINIAPP_DIRECT=0): DM the bot, it answers with the open button
         link = f"https://t.me/{me.username}?start=app"
     await update.message.reply_text("📱 Open the Tournament App:", reply_markup=InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🏏 Open Tournament App", url=link)]]))
+        [[open_button(url=link)]]))
