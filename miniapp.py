@@ -580,6 +580,18 @@ def _serve():
 
 
 # ------------------------------------------------------------------ bot side
+def _public_url() -> str:
+    """MINIAPP_URL, or - when it is not set - the domain Railway generated for this service."""
+    url = os.getenv("MINIAPP_URL", "").strip().rstrip("/")
+    rail = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if not url and rail:
+        return "https://" + rail
+    if url and rail and rail not in url:
+        print(f"[miniapp] WARNING: MINIAPP_URL ({url}) is not this service's Railway domain ({rail}). "
+              f"If the app shows Railway's 'Not Found' page, fix MINIAPP_URL.", flush=True)
+    return url
+
+
 def register(app, bot_module):
     """Call once from main(): adds /app, the menu button and starts the web server."""
     import tournament_mode
@@ -590,7 +602,7 @@ def register(app, bot_module):
     except Exception as e:
         log.warning("Clubs not available in the mini app: %s", e)
     CFG.update(token=bot_module.TOKEN, T=tournament_mode, B=bot_module,
-               url=os.getenv("MINIAPP_URL", "").strip().rstrip("/"),
+               url=_public_url(),
                port=int(os.getenv("PORT") or os.getenv("MINIAPP_PORT") or 8080),
                short=os.getenv("MINIAPP_SHORTNAME", "").strip(),
                dev=os.getenv("MINIAPP_DEV") == "1")
@@ -600,6 +612,7 @@ def register(app, bot_module):
     if not CFG["url"].startswith("https://"):
         log.warning("MINIAPP_URL must start with https:// - Telegram refuses anything else.")
         return
+    print(f"[miniapp] serving on 0.0.0.0:{CFG['port']} - Telegram opens {CFG['url']}  (test: {CFG['url']}/healthz)", flush=True)
     threading.Thread(target=_serve, daemon=True, name="miniapp").start()
     app.add_handler(CommandHandler("app", app_cmd))
     app.add_handler(CommandHandler("start", _start_app), group=-1)  # runs before the normal /start
@@ -643,9 +656,10 @@ async def app_cmd(update, ctx):
     has_main = getattr(me, "has_main_web_app", None)  # BotFather "Configure Mini App" is on
     if has_main is None:
         has_main = (getattr(me, "api_kwargs", None) or {}).get("has_main_web_app")
-    if CFG["short"] or has_main:
-        link = app_link(me.username, f"tour{tid}" if tid else "")  # opens the mini app itself
-    else:  # no BotFather mini app set up: DM the bot, it answers with the open button at once
+    direct = os.getenv("MINIAPP_DIRECT", "1").strip().lower() not in ("0", "false", "no")  # MINIAPP_DIRECT=0: DM route
+    if direct and (CFG["short"] or has_main):  # opens the mini app itself, from the address saved in BotFather
+        link = app_link(me.username, f"tour{tid}" if tid else "")
+    else:  # no BotFather mini app set up (or MINIAPP_DIRECT=0): DM the bot, it answers with the open button
         link = f"https://t.me/{me.username}?start=app"
     await update.message.reply_text("📱 Open the Tournament App:", reply_markup=InlineKeyboardMarkup(
         [[InlineKeyboardButton("🏏 Open Tournament App", url=link)]]))
