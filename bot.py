@@ -1686,7 +1686,7 @@ def _mixed_width(text: str, size: int, bold: bool = True) -> float:
     return w
 
 
-def _draw_mixed(img, xy, text: str, size: int, bold: bool, fill, anchor: str = "l"):
+def _draw_mixed(img, xy, text: str, size: int, bold: bool, fill, anchor: str = "l", stroke=None):
     """Draw `text` with per-character font fallback. anchor: 'l' = x is the left edge, 'm' = x is the centre."""
     from PIL import ImageDraw
     d = ImageDraw.Draw(img)
@@ -1704,11 +1704,14 @@ def _draw_mixed(img, xy, text: str, size: int, bold: bool, fill, anchor: str = "
                 img.paste(em, (int(x), int(base - em.height * 0.84)), em)
                 x += em.width + 2
         else:
-            d.text((x, base), s, font=kind, fill=fill, anchor="ls")
+            if stroke:
+                d.text((x, base), s, font=kind, fill=fill, anchor="ls", stroke_width=stroke[0], stroke_fill=stroke[1])
+            else:
+                d.text((x, base), s, font=kind, fill=fill, anchor="ls")
             x += d.textlength(s, font=kind)
 
 
-def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role: str,
+def _card_png_classic(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role: str,
               streak: int, jersey, avatar: bytes = None, country: str = None) -> bytes:
     """A 1060x580 stats card: stats tiles on the left, jersey number + round profile picture on the right."""
     import io
@@ -1853,6 +1856,145 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
 
     out = io.BytesIO()
     img.convert("RGB").save(out, format="PNG")
+    return out.getvalue()
+
+
+
+# ---------- /usercard: the Matrix Cricket Bot poster-style card ----------
+_CARD_TEMPLATE_PATHS = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "usercard_template.png"),
+                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "usercard_template.png")]
+
+
+def _patch(img, box, feather: int = 8):
+    """Erase the old text inside `box`: blend the pixels just left of it into the ones just right of it,
+    with soft edges so no visible rectangle is left behind."""
+    from PIL import Image, ImageDraw, ImageFilter
+    f = feather
+    x0, y0, x1, y1 = box[0] - f, box[1] - f, box[2] + f, box[3] + f
+    w, h = x1 - x0, y1 - y0
+    left = img.crop((x0 - 4, y0, x0 - 1, y1)).resize((1, h), Image.BOX).resize((w, h))
+    right = img.crop((x1 + 1, y0, x1 + 4, y1)).resize((1, h), Image.BOX).resize((w, h))
+    grad = Image.linear_gradient("L").rotate(90).resize((w, h))  # black on the left -> white on the right
+    fill = Image.composite(right, left, grad)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rectangle([f, f, w - f - 1, h - f - 1], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(f / 2.2))
+    img.paste(fill, (x0, y0), mask)
+
+
+def _card_upper(text: str) -> str:
+    """Upper-case a name; fancy maths-style letters (𝓜𝓼) are turned into plain letters first so they upper-case too."""
+    return "".join(_ud.normalize("NFKC", c) if 0x1D400 <= ord(c) <= 0x1D7FF else c for c in text).upper()
+
+
+def _poster_text(img, center, text, size, fill=(255, 255, 255), maxw=None, italic=True,
+                 stroke=(2, (4, 18, 60)), minsize=14, bold=True):
+    """Centred text (any characters), shrunk to maxw, slanted like the template's lettering."""
+    from PIL import Image
+    text = str(text)
+    while maxw and size > minsize and _mixed_width(text, size, bold) > maxw:
+        size -= 2
+    pad = size
+    w = int(_mixed_width(text, size, bold)) + 2 * pad
+    hh = int(size * 2)
+    lay = Image.new("RGBA", (w, hh), (0, 0, 0, 0))
+    mid = size * 0.9
+    _draw_mixed(lay, (w / 2, mid), text, size, bold, fill, anchor="m", stroke=stroke)
+    if italic:
+        yb = mid + size * 0.36
+        k = 0.2
+        lay = lay.transform(lay.size, Image.AFFINE, (1, k, -k * yb, 0, 1, 0), Image.BICUBIC)
+    img.alpha_composite(lay, (int(center[0] - w / 2), int(center[1] - mid)))
+
+
+def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role: str,
+              streak: int, jersey, avatar: bytes = None, country: str = None) -> bytes:
+    """1672x941 poster card (assets/usercard_template.png) filled with the player's data.
+    Falls back to the old plain card if the template file is missing."""
+    import io
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+    tpl = next((p for p in _CARD_TEMPLATE_PATHS if os.path.exists(p)), None)
+    if tpl is None:
+        return _card_png_classic(r, uid, name, lvl, cur, tier, role, streak, jersey, avatar, country)
+    img = Image.open(tpl).convert("RGBA")
+    W, H = img.size
+    WHITE, GOLD = (255, 255, 255), (255, 222, 120)
+
+    # ---- header: UID, name (any characters), tier/role/level, win streak
+    _patch(img, (132, 38, 343, 64))
+    _poster_text(img, (237, 50), f"UID: {uid}", 27, WHITE, maxw=200, stroke=None)
+    _patch(img, (100, 98, 395, 160))
+    _poster_text(img, (247, 128), _card_upper(name or "PLAYER"), 46, WHITE, maxw=300, stroke=(3, (6, 28, 90)), minsize=20)
+    _patch(img, (112, 166, 392, 196))
+    _poster_text(img, (250, 181), f"{tier} · {role} · LVL {lvl}".upper(), 25, WHITE, maxw=270, stroke=(2, (6, 28, 90)))
+    _patch(img, (150, 216, 345, 249), feather=4)  # the banner stays; only its text changes
+    _poster_text(img, (247, 232), f"{streak} WIN STREAK" if streak >= 2 else "NO ACTIVE STREAK", 28, GOLD,
+                 maxw=185, stroke=(2, (40, 22, 0)))
+
+    # ---- jersey number
+    _patch(img, (1026, 62, 1196, 182))
+    _poster_text(img, (1108, 122), f"#{jersey}" if jersey is not None else "#--", 112, WHITE, maxw=150,
+                 stroke=(5, (10, 50, 170)), minsize=40)
+
+    # ---- stat tiles (labels are already in the template)
+    avg_conc = r["conceded"] / r["wkts"] if r["wkts"] else 0
+    sr = r["runs"] / r["balls"] * 100 if r["balls"] else 0
+    eco = r["conceded"] / (r["bowl_balls"] / 6) if r["bowl_balls"] else 0
+    wr = r["wins"] / r["matches"] * 100 if r["matches"] else 0
+    bsr = r["bowl_balls"] / r["wkts"] if r["wkts"] else 0
+    rows = (381, 478, 575, 672)
+    cols = (  # (patch x0, patch x1, centre x, max text width, values top->bottom)
+        (185, 385, 258, 150, [f"{r['runs']:,}", f"{sr:.1f}", f"{r['hs']}", f"{r['fours']}/{r['sixes']}"]),
+        (575, 785, 650, 190, [f"{r['wkts']}", f"{r['hattricks']}", f"{r['bowl_balls']}", f"{avg_conc:.1f}"]),
+        (950, 1150, 1022, 185, [f"{eco:.2f}", f"{wr:.1f}%", f"{r['conceded']:,}", f"{bsr:.1f}"]),
+    )
+    for x0, x1, cx, mw, vals in cols:
+        for cy, val in zip(rows, vals):
+            _patch(img, (x0, cy - 25, x1, cy + 21))
+            _poster_text(img, (cx, cy), val, 46, WHITE, maxw=mw, stroke=None, minsize=22)
+
+    # ---- form lights (last 5 results, oldest first)
+    form = (r.get("form") or "")[-5:]
+    d = ImageDraw.Draw(img)
+    for i, cx in enumerate((285, 340, 396, 452, 508)):
+        c = form[i] if i < len(form) else ""
+        base = (60, 235, 100) if c == "W" else (240, 60, 60) if c == "L" else (28, 40, 62)
+        d.ellipse([cx - 22, 753, cx + 22, 797], fill=tuple(int(v * 0.55) for v in base))
+        d.ellipse([cx - 19, 756, cx + 19, 794], fill=base)
+        if c:
+            d.ellipse([cx - 11, 759, cx + 5, 771], fill=tuple(min(255, v + 110) for v in base))  # glossy highlight
+
+    # ---- footer line
+    _patch(img, (126, 826, 1000, 864))
+    foot = f"XP: {cur}/1000  •  {r['matches']} MATCHES  •  {r['wins']} WINS  •  CASH: {cash_total(uid, r):,}"
+    fs = 25
+    while fs > 14 and _mixed_width(foot, fs, True) > 860:
+        fs -= 1
+    wfoot = _mixed_width(foot, fs, True)
+    _poster_text(img, (135 + wfoot / 2 + fs, 845), foot, fs, WHITE, italic=True, stroke=None)
+
+    # ---- round profile picture + caption plate
+    cx, cy, R = 1422, 492, 178
+    pic = None
+    if avatar:
+        try:
+            pic = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGB"), (2 * R, 2 * R), Image.LANCZOS)
+        except Exception:
+            pic = None
+    if pic is None:  # no picture: first letter on a blue disc
+        pic = Image.new("RGB", (2 * R, 2 * R), (18, 52, 130))
+        _draw_mixed(pic, (R, R), ((name or "?").strip() or "?")[:1].upper(), 190, True, (120, 180, 255), anchor="m")
+    mask = Image.new("L", (2 * R * 3, 2 * R * 3), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, 2 * R * 3 - 1, 2 * R * 3 - 1], fill=255)
+    mask = mask.resize((2 * R, 2 * R), Image.LANCZOS)
+    img.paste(pic, (cx - R, cy - R), mask)
+    _patch(img, (1335, 682, 1520, 757))
+    _poster_text(img, (1427, 701), (f"#{jersey} - " if jersey is not None else "") + tier.upper(), 34, WHITE,
+                 maxw=170, stroke=(2, (6, 28, 90)), minsize=18)
+    _poster_text(img, (1427, 738), f"LEVEL {lvl}", 25, WHITE, maxw=150, stroke=(2, (6, 28, 90)))
+
+    out = io.BytesIO()
+    img.convert("RGB").save(out, format="JPEG", quality=93, subsampling=0)
     return out.getvalue()
 
 
