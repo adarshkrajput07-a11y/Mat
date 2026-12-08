@@ -1,6 +1,9 @@
 """ᴍᴀᴛʀɪx ᴀᴜᴄᴛɪᴏɴ ʙᴏᴛ
-- Flow: Become Auctioneer -> tournament name -> number of teams -> /addcap [Username] [Team Name] one by one
-  -> optional /addvc [Username] [Team Name] -> /addset (manual or import registered players)
+- Flow: Become Auctioneer (or /openreg) -> tournament GROUP -> tournament CHANNEL -> number of teams
+  -> player registration goes live
+  -> host adds teams ANY time before the start: /addaucteam [Team_Name]
+  -> then each captain: /addcap [Team_Code] [@Username | reply to his message | User_ID]
+  -> optional /addvc [Team_Code] [@Username] -> /addset (manual or import registered players)
   -> /startauction (asks purse, base price, max / min players if not set yet)
 - Before every set the bot posts the full set, pins it and starts bidding SET_WAIT seconds (60) later
 - Sets are added as "1. Name | Username | Userid" lists (/addset) or via DM registration
@@ -13,7 +16,8 @@
 - SUDO: only the owner (OWNER_ID) and sudo users can run auctions: /addsudo @user, /rmsudo @user, /sudo
 - /start in a group = auction setup buttons; /start in the bot's DM = Player Registration button
   (host: /openreg asks tournament name, group id, channel id, then opens registration;
-  players in DM: /register -> 1 join group+channel and verify, 2 name, 3 username; then posts to the log channel set with /setlog;
+  players in DM: /register -> join group+channel and verify -> done (name + username are taken from their
+  Telegram profile automatically); then posts to the log channel set with /setlog;
   everyone gets the default base price; sets are random)
 
 Run:  python bot.py   (token is read from .env)
@@ -901,13 +905,13 @@ def parse_team_args(args, a=None):
     return name, user
 
 
-def who_has(a: Auction, username: str):
-    """(Team, 'manager'|'vice-captain') if this @username is already on a team."""
-    un = username.lower()
+def who_has(a: Auction, username: str, uid: int | None = None):
+    """(Team, 'manager'|'vice-captain') if this @username (or Telegram id) is already on a team."""
+    un = (username or "").lower()
     for t in a.teams.values():
-        if t.manager_username.lower() == un:
+        if (un and t.manager_username.lower() == un) or (uid and t.manager_id == uid):
             return t, "manager"
-        if t.vc_username.lower() == un:
+        if (un and t.vc_username.lower() == un) or (uid and t.vc_id == uid):
             return t, "vice-captain"
     return None, None
 
@@ -928,7 +932,9 @@ def find_team(a: Auction, user):
 
 def people_line(t: Team) -> str:
     vc = nm("@" + t.vc_username) if t.vc_username else "—"
-    return f"🧢 Captain: {nm('@' + t.manager_username)} · 🎖 VC: {vc}"
+    cap = (nm("@" + t.manager_username) if t.manager_username
+           else nm(t.manager_name) if t.manager_name else "—")
+    return f"🧢 Captain: {cap} · 🎖 VC: {vc}"
 
 
 # ======================================================================
@@ -940,8 +946,9 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Tournament auctions with live bidding, right in your group chat.\n\n"
         f"📖 {cmd('auc_help')} — <b>full step-by-step guide</b>\n\n"
         "👑 <b>HOST</b>\n"
-        f"{cmd('start')} → tap <b>Auction</b> → <b>Become Auctioneer</b> — tournament name, number of teams 🚀\n"
-        f"{cmd('addcap')} [@Captain_Username] [Team_Name] — add a team 🧢\n"
+        f"{cmd('start')} → tap <b>Auction</b> → <b>Become Auctioneer</b> — tournament group, channel, number of teams, then registration opens 🚀\n"
+        f"{cmd('addaucteam')} [Team_Name] — add a team any time before the start 🏟\n"
+        f"{cmd('addcap')} [Team_Code] [@Username / reply / User_ID] — set the team's captain 🧢\n"
         f"{cmd('addvc')} / {cmd('changevc')} [Team_Code] [@Username] — vice-captain 🎖 (e.g. /addvc ST @amit)\n"
         f"{cmd('teamcode')} — see / change team codes 🔖\n"
         f"{cmd('addset')} — add players: manually or import registered ones 📦\n"
@@ -997,7 +1004,9 @@ class ArgCtx:
 
 SETUP_PROMPTS = {
     "name": ("✏️ <b>AUCTION NAME</b>", "Send the name, e.g. <i>Soul Strikers Premier League</i>"),
-    "team": ("🏟 <b>ADD A TEAM</b>", "Send <i>@captain_username Team_Name</i>\nExample: @raj_k Mumbai_Indians"),
+    "team": ("🏟 <b>ADD A TEAM</b>", "Send the <i>Team_Name</i>\nExample: Mumbai_Indians"),
+    "cap": ("🧢 <b>SET A CAPTAIN</b>",
+            "Send <i>Team_Code @username</i> (or the person's User ID)\nExample: MI @raj_k"),
     "vc": ("🎖 <b>VICE-CAPTAIN</b>", "Send <i>@vc_username Team_Name</i> — adds, or replaces, that team's VC"),
     "budget": ("💰 <b>PURSE</b>", "Send the points each team gets, e.g. 100"),
     "squad": ("👥 <b>SQUAD SIZE</b>", "Send how many players each team buys, e.g. 4"),
@@ -1032,14 +1041,15 @@ def panel_keyboard():
     def b(emoji, label, key):
         return Btn(f"{emoji} {sc(label)}", callback_data=f"su:{key}")
     return Markup([
-        [b("🏟", "add team", "team"), b("🎖", "vice-captain", "vc")],
-        [b("💰", "purse", "budget"), b("👥", "squad size", "squad")],
-        [b("🏷", "base price", "base"), b("⏱", "timer", "timer")],
-        [b("⏳", "gap", "gap"), b("📦", "players per set", "setsize")],
-        [b("📋", "add sets", "sets"), b("🖼", "media", "media")],
-        [b("📝", "open registration", "openreg"), b("🔒", "close registration", "closereg")],
-        [b("📦", "view sets", "viewsets"), b("🏟", "teams", "teams")],
-        [b("🔨", "start auction", "start"), b("❓", "help", "help")],
+        [b("🏟", "add team", "team"), b("🧢", "captain", "cap")],
+        [b("🎖", "vice-captain", "vc"), b("💰", "purse", "budget")],
+        [b("👥", "squad size", "squad"), b("🏷", "base price", "base")],
+        [b("⏱", "timer", "timer"), b("⏳", "gap", "gap")],
+        [b("📦", "players per set", "setsize"), b("📋", "add sets", "sets")],
+        [b("🖼", "media", "media"), b("📝", "open registration", "openreg")],
+        [b("🔒", "close registration", "closereg"), b("📦", "view sets", "viewsets")],
+        [b("🏟", "teams", "teams"), b("🔨", "start auction", "start")],
+        [b("❓", "help", "help")],
     ])
 
 
@@ -1141,7 +1151,9 @@ async def setup_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if key == "name":
         await setname(update, ArgCtx(ctx, parts))
     elif key == "team":
-        await addteam(update, ArgCtx(ctx, parts))
+        await addaucteam(update, ArgCtx(ctx, parts))
+    elif key == "cap":
+        await addcap(update, ArgCtx(ctx, parts))
     elif key == "vc":
         parsed = parse_team_args(parts, a)
         t = resolve_team(a, parsed[0]) if a and parsed else None
@@ -1174,24 +1186,26 @@ async def join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Managers can't join by themselves any more - the owner / auctioneer adds them."""
     await rep(update.message,
         "🚫 Managers can't join by themselves.\n"
-        f"👑 The owner or auctioneer adds you with {cmd('addcap')} [Username] [Team_Name].")
+        f"👑 The owner or auctioneer adds your team with {cmd('addaucteam')} [Team_Name] and makes you its captain with {cmd('addcap')} [Team_Code] [@Username].")
 
 
 async def addteam(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/addcap [Captain_Username] [Team_Name]  (owner / auctioneer, before the start)."""
+    """/addteam [Captain_Username] [Team_Name] - old one-step way (team + captain together).
+    The new flow is /addaucteam [Team_Name] then /addcap [Team_Code] [@Username]."""
     a = await host_auction(update)
     if not a:
         return
     if a.team_count and len(a.teams) >= a.team_count:
         return await rep(update.message,
             f"🚫 All <b>{a.team_count}</b> teams are added. Need more? {cmd('editauc')} teams [number]\n"
-            f"🎖 Vice-captains: {cmd('addvc')} [Username] [Team_Name] · 📦 Players: {cmd('addset')}")
+            f"🎖 Vice-captains: {cmd('addvc')} [Team_Code] [@Username] · 📦 Players: {cmd('addset')}")
     parsed = parse_team_args(ctx.args)
     if not parsed:
         return await rep(update.message,
             "🏟 <b>ADD A TEAM</b>\n"
-            f"{cmd('addcap')} [Captain_Username] [Team_Name]\n"
-            f"Example: {cmd('addcap')} @raj_k Mumbai_Indians\n\n"
+            f"{cmd('addteam')} [Captain_Username] [Team_Name]\n"
+            f"Example: {cmd('addteam')} @raj_k Mumbai_Indians\n\n"
+            f"💡 Or in two steps: {cmd('addaucteam')} [Team_Name], then {cmd('addcap')} [Team_Code] [@Username]\n"
             f"🎖 Vice-captain (optional): {cmd('addvc')} [Username] [Team_Name]")
     name, user = parsed
     if tkey(name) in a.teams:
@@ -1212,12 +1226,146 @@ async def addteam(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                f"🎖 Vice-captains (optional): {cmd('addvc')} [Username] [Team_Name]\n"
                f"📦 Next, the players: {cmd('addset')}")
     else:
-        nxt = (f"➕ Next team ({n + 1}/{total or '?'}): {cmd('addcap')} [Username] [Team_Name]\n"
+        nxt = (f"➕ Next team ({n + 1}/{total or '?'}): {cmd('addaucteam')} [Team_Name]\n"
                f"🎖 VC for this team: {cmd('addvc')} {nm(t.code)} @Username")
     await rep(update.message,
         f"✅ Team <b>{nm(name)}</b> added! 🏟\n🔖 Team code: <code>{html.escape(t.code)}</code>\n"
         f"🧢 Captain: {nm('@' + user)}\n"
         f"👥 Teams: <b>{n}/{total or '?'}</b>\n{nxt}")
+
+
+async def addaucteam(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/addaucteam [Team_Name] - owner / auctioneer adds a team (no captain yet) any time before the
+    auction starts, also while player registration is open. The captain comes next: /addcap."""
+    a = await host_auction(update)
+    if not a:
+        return
+    name = re.sub(r"[^\w \-'.&]", "", re.sub(r"[\s_]+", " ", " ".join(ctx.args or []))).strip()[:30]
+    if not name:
+        return await rep(update.message,
+            "🏟 <b>ADD A TEAM</b>\n"
+            f"{cmd('addaucteam')} [Team_Name]\n"
+            f"Example: {cmd('addaucteam')} Mumbai_Indians\n\n"
+            f"🧢 Then its captain: {cmd('addcap')} [Team_Code] [@Username / User_ID]")
+    if a.team_count and len(a.teams) >= a.team_count:
+        return await rep(update.message,
+            f"🚫 All <b>{a.team_count}</b> teams are added. Need more? {cmd('editauc')} teams [number]")
+    if tkey(name) in a.teams:
+        return await rep(update.message, f"🚫 A team called <b>{nm(name)}</b> already exists.")
+    if any(t.code.upper() == name.upper() for t in a.teams.values()):
+        return await rep(update.message, f"🚫 <code>{html.escape(name.upper())}</code> is already a team code. Pick another name.")
+    t = Team(name=name, budget=a.budget)
+    t.code = make_code(a.teams.values(), name)
+    a.teams[tkey(name)] = t
+    save_auctions(force=True)
+    n, total = len(a.teams), a.team_count
+    nxt = (f"🎉 <b>All {total} teams are added!</b>\n" if total and n >= total
+           else f"➕ Next team ({n + 1}/{total or '?'}): {cmd('addaucteam')} [Team_Name]\n")
+    await rep(update.message,
+        f"✅ Team <b>{nm(name)}</b> added! 🏟\n🔖 Team code: <code>{html.escape(t.code)}</code>\n"
+        f"👥 Teams: <b>{n}/{total or '?'}</b>\n"
+        f"🧢 Captain: {cmd('addcap')} {nm(t.code)} @Username (or his User ID, or reply to his message)\n{nxt}")
+
+
+async def captain_person(update: Update, ctx: ContextTypes.DEFAULT_TYPE, rest: list):
+    """Who /addcap names: '@Username', a User ID, a tag (text mention) or the message replied to.
+    Returns (username, user_id, full_name), an error text (str), or None when nobody was named."""
+    msg, chat_id = update.message, update.effective_chat.id
+    tok = (rest[0] if rest else "").strip()
+
+    def from_user(u):
+        if u.is_bot:
+            return "🚫 A bot can't be a captain."
+        remember_user(chat_id, u)
+        return (u.username or "", u.id, u.full_name)
+
+    if tok.isdigit():  # User ID
+        uid = int(tok)
+        if uid < 10000:
+            return "🚫 That doesn't look like a Telegram User ID."
+        try:
+            return from_user((await ctx.bot.get_chat_member(chat_id, uid)).user)
+        except Exception:
+            pass
+        try:
+            c = await ctx.bot.get_chat(uid)
+            return (c.username or "", uid, getattr(c, "full_name", "") or c.title or "")
+        except Exception:
+            return ("", uid, "")  # unknown to me for now: he is matched by this id when he bids
+    if tok.startswith("@"):
+        un = tok.lstrip("@")
+        if not USER_RE.match(un):
+            return "🚫 That @Username doesn't look right."
+        seen = SEEN.get(chat_id, {}).get(un.lower())
+        return (un, seen[0] if seen else None, seen[1] if seen else "")
+    for e in (msg.entities or []):  # tagged a person who has no @username
+        if e.type == "text_mention" and e.user:
+            return from_user(e.user)
+    if tok:  # bare username
+        if not USER_RE.match(tok):
+            return "🚫 That @Username doesn't look right."
+        seen = SEEN.get(chat_id, {}).get(tok.lower())
+        return (tok, seen[0] if seen else None, seen[1] if seen else "")
+    r = msg.reply_to_message
+    if r and r.from_user:  # replied to his message
+        return from_user(r.from_user)
+    return None
+
+
+async def addcap(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/addcap [Team_Code] [@Username | User_ID | reply to his message] - sets a team's captain."""
+    a = await host_auction(update, lobby_only=False)
+    if not a:
+        return
+    if a.status == "finished":
+        return await rep(update.message, "🚫 The auction is over.")
+    usage = ("🧢 <b>SET A CAPTAIN</b>\n"
+             f"{cmd('addcap')} [Team_Code] [@Username or User_ID]\n"
+             f"Example: {cmd('addcap')} MI @raj_k\n"
+             f"Or <b>reply</b> to the person's message with {cmd('addcap')} MI\n\n"
+             f"🏟 New team first: {cmd('addaucteam')} [Team_Name] · 📋 {cmd('teams')}")
+    args = list(ctx.args or [])
+    if not args:
+        return await rep(update.message, usage)
+    t, rest = resolve_team(a, args[0]), args[1:]
+    if not t and len(args) >= 2:  # also accept: /addcap @raj_k MI
+        t, rest = resolve_team(a, args[-1]), args[:-1]
+    if not t:
+        return await rep(update.message,
+            f"🚫 No team called <b>{nm(args[0])}</b>. Add it with {cmd('addaucteam')} [Team_Name] · see {cmd('teams')}.")
+    person = await captain_person(update, ctx, rest)
+    if person is None:
+        return await rep(update.message, usage)
+    if isinstance(person, str):
+        return await rep(update.message, person)
+    user, uid, name = person
+    if t.manager_username or t.manager_id:
+        cur = t.manager_name or ("@" + t.manager_username if t.manager_username else str(t.manager_id))
+        return await rep(update.message,
+            f"🚫 <b>{nm(t.name)}</b> already has a captain: {nm(cur)}.\n"
+            f"Change it with {cmd('auccap')} {nm(t.code)} @Username")
+    other, role = who_has(a, user, uid)
+    if other:
+        who = nm("@" + user) if user else nm(name or uid)
+        return await rep(update.message,
+            f"🚫 {who} is already the {role} of <b>{nm(other.name)}</b>.")
+    t.manager_username, t.manager_id, t.manager_name = user, uid, name
+    save_auctions(force=True)
+    label = nm("@" + user) if user else nm(name or f"ID {uid}")
+    have = sum(1 for x in a.teams.values() if x.manager_username or x.manager_id)
+    total = len(a.teams)
+    left = [x for x in a.teams.values() if not (x.manager_username or x.manager_id)]
+    if left:
+        nxt = f"➕ Next: {cmd('addcap')} {nm(left[0].code)} @Username  ({nm(left[0].name)})\n"
+    elif a.team_count and total < a.team_count:
+        nxt = f"➕ Next team ({total + 1}/{a.team_count}): {cmd('addaucteam')} [Team_Name]\n"
+    else:
+        nxt = (f"🎉 <b>Every team has a captain!</b>\n"
+               f"🎖 Vice-captains (optional): {cmd('addvc')} [Team_Code] [@Username]\n")
+    await rep(update.message,
+        f"✅ Captain of <b>{nm(t.name)}</b> (<code>{html.escape(t.code)}</code>) is {label} 🧢\n"
+        f"👥 Captains: <b>{have}/{total}</b>\n{nxt}"
+        "💡 The captain (and the vice-captain) can bid for the team.")
 
 
 async def removeteam(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1393,7 +1541,7 @@ async def send_blocks(bot, chat_id, head: str, blocks: list, limit: int = 3500):
 async def teams_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     a = AUCTIONS.get(update.effective_chat.id)
     if not a or not a.teams:
-        return await rep(update.message, f"📭 No teams yet. Host: {cmd('addcap')} [Username] [Team_Name]")
+        return await rep(update.message, f"📭 No teams yet. Host: {cmd('addaucteam')} [Team_Name]")
     await send_blocks(ctx.bot, update.effective_chat.id, teams_head(a),
                       [team_block(i, a, t) for i, t in enumerate(a.teams.values(), 1)])
 
@@ -1427,7 +1575,7 @@ async def openreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     a.wiz_user = update.effective_user.id
     if a.reg_configured and not again:
         return await open_registration(ctx, chat_id, a)
-    await wiz_ask(ctx.bot, chat_id, a, "regname")
+    await wiz_ask(ctx.bot, chat_id, a, "reggroup")  # group -> channel -> number of teams -> open
 
 
 async def open_registration(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, a: Auction):
@@ -1453,7 +1601,7 @@ async def open_registration(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, a: Auc
     save_auctions()
 
 
-REG_WIZ = ("regname", "reggroup", "regchannel")
+REG_WIZ = ("regname", "reggroup", "regchannel", "regteams")
 
 
 async def resolve_join(bot, text: str, kind: str, here_id=None):
@@ -1510,6 +1658,18 @@ async def reg_wizard_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, a: Au
         await rep(msg, f"✅ Tournament: <b>{nm(a.title)}</b>")
         await wiz_ask(ctx.bot, chat_id, a, "reggroup")
         return True
+    if a.wiz == "regteams":
+        if not text.isdigit() or not 2 <= int(text) <= 30:
+            await rep(msg, "🚫 Send a number from 2 to 30.")
+            return True
+        if int(text) < len(a.teams):
+            await rep(msg, f"🚫 You already added <b>{len(a.teams)}</b> teams. Send {len(a.teams)} or more.")
+            return True
+        a.team_count = int(text)
+        await rep(msg, f"✅ Teams: <b>{a.team_count}</b>")
+        await open_registration(ctx, chat_id, a)
+        await say(ctx.bot, chat_id, flow_text(a))
+        return True
     kind = "group" if a.wiz == "reggroup" else "channel"
     if text in ("-", "skip"):
         entry, err = None, None
@@ -1527,7 +1687,7 @@ async def reg_wizard_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, a: Au
     a.reg_channel = entry
     await rep(msg, f"✅ Tournament channel: <b>{nm(entry['title']) if entry else '—'}</b>"
 )
-    await open_registration(ctx, chat_id, a)
+    await wiz_ask(ctx.bot, chat_id, a, "regteams")
     return True
 
 
@@ -1540,7 +1700,7 @@ async def auto_close_reg(ctx: ContextTypes.DEFAULT_TYPE):
 async def closereg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     a = await group_auction(update)
     if not a:
-        return await rep(update.message, f"🤷 No auction here. Use {cmd('addcap')} or {cmd('openreg')}.")
+        return await rep(update.message, f"🤷 No auction here. Use {cmd('addaucteam')} or {cmd('openreg')}.")
     if not is_host(a, update.effective_user.id):
         return await rep(update.message, "🚫 Only the <b>host</b> can do that.")
     if not a.reg_open:
@@ -2448,9 +2608,13 @@ async def auc_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send_long(ctx.bot, update.effective_chat.id,
         "📖 <b>HOW TO RUN AN AUCTION</b>\n\n"
         "1️⃣ In your group send /start and tap <b>Auction</b>, then <b>Become Auctioneer</b>. "
-        "I ask the <b>tournament name</b> and the <b>number of teams</b> — just send the answers, no command.\n\n"
-        f"2️⃣ Add every team one by one: {cmd('addcap')} [@Captain_Username] [Team_Name]\n"
-        f"    e.g. {cmd('addcap')} @raj_k Mumbai_Indians\n\n"
+        "I ask the <b>tournament group</b>, the <b>tournament channel</b> and the <b>number of teams</b> — "
+        "just send the answers, no command. Then <b>player registration opens</b>.\n\n"
+        f"2️⃣ Add the teams any time: {cmd('addaucteam')} [Team_Name]\n"
+        f"    e.g. {cmd('addaucteam')} Mumbai_Indians — I give it a team code (MI)\n"
+        f"    Then its captain: {cmd('addcap')} [Team_Code] [@Username or User_ID], or reply to his message "
+        f"with {cmd('addcap')} [Team_Code]\n"
+        f"    e.g. {cmd('addcap')} MI @raj_k\n\n"
         f"3️⃣ Optional vice-captain: {cmd('addvc')} [@VC_Username] [Team_Name] "
         f"(change it any time with {cmd('changevc')}). The captain and the VC can both bid.\n\n"
         f"4️⃣ Add the players with {cmd('addset')}. I ask: <b>add manually</b> or <b>import from registered players</b>.\n"
@@ -2566,11 +2730,17 @@ async def startauction(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if a.wiz and a.wiz not in PRE_STEPS:
         return await rep(update.message, "✏️ Finish the setup questions first (tournament name / teams).")
     if len(a.teams) < 2:
-        return await rep(update.message, f"🚫 Need at least <b>2 teams</b> ({cmd('addcap')}).")
+        return await rep(update.message, f"🚫 Need at least <b>2 teams</b> ({cmd('addaucteam')}).")
     if a.team_count and len(a.teams) < a.team_count:
         return await rep(update.message,
-            f"🚫 <b>{len(a.teams)}/{a.team_count}</b> teams added. Add the rest with {cmd('addcap')} "
+            f"🚫 <b>{len(a.teams)}/{a.team_count}</b> teams added. Add the rest with {cmd('addaucteam')} "
             f"or lower the number: {cmd('editauc')} teams [number]")
+    nocap = [t for t in a.teams.values() if not (t.manager_username or t.manager_id)]
+    if nocap:
+        rows = "\n".join(f"<code>{html.escape(t.code)}</code> — {nm(t.name)}" for t in nocap)
+        return await rep(update.message,
+            f"🚫 <b>{len(nocap)}</b> team(s) still have no captain:\n<blockquote>{rows}</blockquote>"
+            f"Set one with {cmd('addcap')} [Team_Code] [@Username or User_ID] (or reply to his message).")
     wants_demo = bool(ctx.args and ctx.args[0].lower() == "default")
     if not (a.reg_sets or a.custom_sets or wants_demo):
         return await rep(update.message,
@@ -2722,7 +2892,7 @@ async def aucteams(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_host(a, update.effective_user.id):
         return await rep(update.message, "🚫 Only the <b>auctioneer</b> can do that.")
     if not a.teams:
-        return await rep(update.message, f"📭 No teams yet. Host: {cmd('addcap')} [Username] [Team_Name]")
+        return await rep(update.message, f"📭 No teams yet. Host: {cmd('addaucteam')} [Team_Name]")
     blocks = []
     for i, t in enumerate(a.teams.values(), 1):
         cap = t.manager_name or ("@" + t.manager_username if t.manager_username else "—")
@@ -2812,7 +2982,7 @@ async def purse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not a:
         return await rep(update.message, "🤷 No auction here.")
     if not a.teams:
-        return await rep(update.message, f"📭 No teams yet. Host: {cmd('addcap')} [Username] [Team_Name]")
+        return await rep(update.message, f"📭 No teams yet. Host: {cmd('addaucteam')} [Team_Name]")
     rows = [f"<b>{i}. {nm(t.name.upper())}</b>\n    💰 Purse <b>{t.budget}</b> · 👥 Slots <b>{len(t.squad)}/{a.squad_size}</b>"
             for i, t in enumerate(a.teams.values(), 1)]
     head = (f"💰 <b>TEAM PURSES</b>\n<i>{len(a.teams)} teams · starting purse {a.budget} · "
@@ -3009,9 +3179,10 @@ async def ask_join(message, chat_id: int):
     what = " and ".join(w for e, w in ((a.reg_channel, "channel"), (a.reg_group, "group")) if e)
     both = "BOTH the" if a.reg_group and a.reg_channel else "the"
     await rep(message, "🔐 <b>MANDATORY STEP</b>\n"
-                       f"<b>1/{REG_STEPS}</b> · <b>Member Verification</b>\n{DIV}\n"
+                       f"<b>Member Verification</b>\n{DIV}\n"
                        f"<blockquote>Before registration, join <b>{both}</b> official <b>{nm(a.title)}</b> "
-                       f"tournament <b>{what}</b>. Then tap <b>Verify Membership</b>.</blockquote>",
+                       f"tournament <b>{what}</b>. Then tap <b>Verify Membership</b> — "
+                       "I take your name and username from your Telegram profile automatically.</blockquote>",
               reply_markup=Markup(rows))
 
 
@@ -3032,7 +3203,7 @@ async def reg_check(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     await q.answer(sc("✅ verified"))
     try:
-        await q.edit_message_text(fancy(f"<b>1/{REG_STEPS}</b> 🔐 Membership: <b>Verified</b> ✅"), parse_mode=ParseMode.HTML)
+        await q.edit_message_text(fancy("🔐 Membership: <b>Verified</b> ✅"), parse_mode=ParseMode.HTML)
     except Exception:
         pass
     return await begin_reg(update, ctx, chat_id, checked=True, edit=True)
@@ -3141,19 +3312,19 @@ async def begin_reg(update: Update, ctx: ContextTypes.DEFAULT_TYPE, chat_id: int
             f"<blockquote>🧢 Name ➳ <b>{nm(mine['name'])}</b>\n"
             f"👤 Username ➳ <b>{nm('@' + mine['username']) if mine.get('username') else '—'}</b></blockquote>\n"
             f"{spot_line(a, mine)}",
-            reply_markup=Markup([[Btn("✏️ " + sc("edit my details"), callback_data=f"reg:edit:{chat_id}")]]))
+            reply_markup=Markup([[Btn("🔄 " + sc("refresh my details"), callback_data=f"reg:edit:{chat_id}")]]))
         return ConversationHandler.END
-    if not checked and (a.reg_group or a.reg_channel):  # step 1: join + verify
+    if not (checked or edit) and (a.reg_group or a.reg_channel):  # join the group + channel and verify
         await ask_join(msg, chat_id)
         return ConversationHandler.END
-    ctx.user_data["reg_chat"], ctx.user_data["reg"] = chat_id, {}
-    old = a.players.get(user.id)
-    prefix = (f"🔁 You're already registered as <b>{nm(old['name'])}</b>. "
-              "Continue to update your details.\n\n" if old else "")
+    # no name / username questions: both are taken from the player's Telegram profile
+    ctx.user_data["reg_chat"] = chat_id
+    ctx.user_data["reg"] = {"name": (user.full_name or user.first_name or "Player")[:40],
+                            "username": user.username or ""}
     await send_media(ctx.bot, update.effective_chat.id, "register",
                      "📝 <b>PLAYER REGISTRATION</b> 🏏" + (f"\n🏆 <b>{nm(a.title)}</b>" if a.title else ""),
                      media_chat=chat_id)
-    return await ask_name(msg, user, prefix)
+    return await finish_reg(update, ctx)
 
 
 async def ask_name(message, user, prefix: str = ""):
@@ -5169,6 +5340,8 @@ async def end_auction(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def _handle(username: str, name: str = "") -> str:
+    if not username:
+        return name or "—"
     return f"@{username}" + (f" ({name})" if name else "")
 
 
@@ -5325,6 +5498,8 @@ WIZ_ASK = {
                    "Send the tournament channel's id (e.g. -1001234567890) or @username. "
                    "Make me an admin there first. Send <b>-</b> to skip."),
     "teams": ("🏟 <b>NUMBER OF TEAMS</b>", "How many teams will play? (2-30)"),
+    "regteams": ("🏟 <b>NUMBER OF TEAMS</b>",
+                 "How many teams will play in the auction? (2-30) — player registration opens right after this."),
     "purse": ("💰 <b>PURSE</b>", "Points every team gets to spend, e.g. 100"),
     "base": ("<b>BASE PRICE</b>", "Base price of each player, e.g. 1 (a set line with its own base keeps it)"),
     "min": ("👥 <b>MINIMUM PLAYERS PER TEAM</b>", "The fewest players a team must have, e.g. 4"),
@@ -5352,15 +5527,20 @@ async def wiz_ask(bot, chat_id, a: Auction, step: str, banner: bool = False):
 
 
 def flow_text(a: Auction) -> str:
+    reg = (f"📝 Player registration is <b>open</b> — players land in the sets live ({cmd('auctionsets')}). "
+           f"Close it with {cmd('closereg')}" if a.reg_open
+           else f"📝 Players: {cmd('openreg')} — they join the sets live as they register "
+                f"(or {cmd('addset')} to add sets by hand)")
     return (f"✅ <b>SETUP SAVED</b> — {nm(a.title)}\n"
             f"🏟 Teams: <b>{a.team_count}</b>\n\n"
             "📋 <b>NEXT STEPS</b>\n"
-            f"1️⃣ Add the teams one by one: {cmd('addcap')} [Username] [Team_Name]\n"
-            f"2️⃣ Vice-captains (optional): {cmd('addvc')} [Username] [Team_Name]\n"
-            f"3️⃣ Players: {cmd('openreg')} — they join the sets live as they register "
-            f"(or {cmd('addset')} to add sets by hand). Cricket games keep working until {cmd('startauction')}\n"
-            f"4️⃣ After the players are added: {cmd('next')} — I ask the purse, base price, min / max players and the set order\n"
-            f"5️⃣ Start: {cmd('startauction')}\n\n"
+            f"1️⃣ {reg}\n"
+            f"2️⃣ Add the teams any time: {cmd('addaucteam')} [Team_Name]\n"
+            f"3️⃣ Then each captain: {cmd('addcap')} [Team_Code] [@Username / User_ID] — or reply to his message "
+            f"with {cmd('addcap')} [Team_Code]\n"
+            f"4️⃣ Vice-captains (optional): {cmd('addvc')} [Team_Code] [@Username]\n"
+            f"5️⃣ After the players are added: {cmd('next')} — I ask the purse, base price, min / max players and the set order\n"
+            f"6️⃣ Start: {cmd('startauction')} (cricket games keep working until then)\n\n"
             f"⚙️ Change anything later (base price, gap, timer...): {cmd('editauc')}")
 
 
@@ -5506,8 +5686,8 @@ async def on_become(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer("✅ You are now the Auctioneer!", show_alert=True)
     await edit_card(q.message,
                     f"🔨 <b>AUCTIONEER</b> ➳ {nm(user.full_name)}\n{DIV}\n"
-                    "🏆 Let's set up your tournament 👇")
-    await wiz_ask(ctx.bot, chat.id, a, "name")
+                    "🏆 Let's open player registration 👇")
+    await wiz_ask(ctx.bot, chat.id, a, "reggroup")  # group -> channel -> number of teams -> registration opens
 
 
 def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, game_busy=None):
@@ -5555,7 +5735,9 @@ def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, ga
         def filter(self, update):
             return bool(in_auction_chat(update))
     in_auc = _InAuction()
-    app.add_handler(CommandHandler(["addcap", "createteam", "addteam"], addteam, filters=in_auc))
+    app.add_handler(CommandHandler(["createteam", "addteam"], addteam, filters=in_auc))  # old one-step way
+    app.add_handler(CommandHandler("addcap", addcap, filters=in_auc))
+    app.add_handler(CommandHandler("addaucteam", addaucteam))
     app.add_handler(CommandHandler("addvc", addvc, filters=in_auc))
     app.add_handler(CommandHandler("teamcode", teamcode, filters=in_auc))
     app.add_handler(CommandHandler("skip", skip_cmd, filters=in_auc))
