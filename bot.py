@@ -2345,8 +2345,8 @@ async def arenatest_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if buf is None:
         d = getattr(solo_arena_image, "_DIR", "?")
         files = ["solo_arena_full.png", "solo_arena_small.png", "Montserrat-Italic.ttf"]
-        state = ", ".join(f"{f}: {'ok' if os.path.exists(os.path.join(d, f)) else 'MISSING'}" for f in files)
-        await msg.reply_text(f"❌ Image failed. Assets folder: {d}\n{state}\nSee the bot log for the error.")
+        state = ", ".join(f"{f}: {'ok' if os.path.exists(solo_arena_image._path(f)) else 'MISSING'}" for f in files)
+        await msg.reply_text(f"❌ Image failed. Looked in: {d}, its parent folder and the working folder\n{state}\nSee the bot log for the error.")
         return
     await ctx.bot.send_photo(msg.chat_id, buf, caption=f"✅ Solo Arena image works ({n} players)")
 

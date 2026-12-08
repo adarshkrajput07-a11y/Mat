@@ -189,19 +189,81 @@ def _resolve_tz(text):
     return None
 
 
-# ---------------------------------------------------------------- /country
-def _country_kb(uid):
+# ---------------------------------------------------------------- /country (premium look)
+_STYLES = ("primary", "success", "danger")      # Telegram button colours: blue, green, red
+_PAGE = 18                                      # countries per page (3 columns x 6 rows)
+_ORDER = _POPULAR + sorted((c for c, _, _ in _COUNTRIES if c not in _POPULAR), key=lambda c: _BY_CODE[c][1])
+_PAGES = max(1, -(-len(_ORDER) // _PAGE))
+
+
+def _line():
+    return getattr(_BOT, "LINE", None) or "━━━━━━━━━━━━━━━━━━━━"
+
+
+def _btn(text, data, style=None):
+    """A coloured button. Uses the bot's own styled Btn (premium icons) when it accepts a colour,
+    otherwise a plain Telegram button with the colour passed straight to the Bot API."""
+    try:
+        from styled_buttons import Btn
+    except Exception:
+        Btn = None
+    if Btn is not None and style:
+        try:
+            return Btn(text, callback_data=data, style=style)
+        except TypeError:
+            pass
+    if style:
+        try:
+            return InlineKeyboardButton(text, callback_data=data, api_kwargs={"style": style})
+        except Exception:
+            pass
+    return Btn(text, callback_data=data) if Btn is not None else InlineKeyboardButton(text, callback_data=data)
+
+
+def _country_kb(uid, page=0):
+    page = max(0, min(_PAGES - 1, page))
+    chunk = _ORDER[page * _PAGE:(page + 1) * _PAGE]
+    cur = _data()["country"].get(str(uid))
     rows, row = [], []
-    for code in _POPULAR:
+    for i, code in enumerate(chunk):
         flag, name = _BY_CODE[code]
-        row.append(InlineKeyboardButton(f"{flag} {name}", callback_data=f"pf:c:{uid}:{code}"))
+        label = f"✅ {name}" if code == cur else f"{flag} {name}"
+        row.append(_btn(label, f"pf:c:{uid}:{code}", "success" if code == cur else _STYLES[i % 3]))
         if len(row) == 3:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("🗑 Remove my country", callback_data=f"pf:c:{uid}:-")])
+    if _PAGES > 1:
+        nav = []
+        nav.append(_btn("⬅️ Back", f"pf:p:{uid}:{page - 1}", "primary") if page > 0
+                   else _btn("🏠 Top", f"pf:p:{uid}:0", "primary"))
+        nav.append(_btn(f"📄 {page + 1}/{_PAGES}", "pf:n:0:0"))
+        nav.append(_btn("More ➡️", f"pf:p:{uid}:{page + 1}", "primary") if page < _PAGES - 1
+                   else _btn("🔁 Start", f"pf:p:{uid}:0", "primary"))
+        rows.append(nav)
+    rows.append([_btn("🗑 Remove my country", f"pf:c:{uid}:-", "danger")])
     return InlineKeyboardMarkup(rows)
+
+
+def _country_card(uid):
+    cur = country_of(uid)
+    now = (f"<blockquote>🌍 Your country: <b>{cur[0]} {html.escape(cur[1])}</b></blockquote>\n" if cur
+           else "<blockquote>🌍 Your country: <b>not set</b></blockquote>\n")
+    return (f"<b>『 🌍 CHOOSE YOUR COUNTRY 』</b>\n{_line()}\n{now}"
+            "🏏 It shows on your <b>/usercard</b>.\n"
+            "<i>Not listed? Send</i> <code>/country [name]</code>, <i>e.g.</i> <code>/country Kenya</code>")
+
+
+def _done_card(code):
+    flag, name = _BY_CODE[code]
+    return (f"<b>『 {flag} COUNTRY SAVED 』</b>\n{_line()}\n"
+            f"<blockquote>✨ You now represent <b>{flag} {html.escape(name)}</b></blockquote>\n"
+            "🪪 See it on your <b>/usercard</b> · change it any time with /country")
+
+
+def _removed_card():
+    return f"<b>『 🗑 COUNTRY REMOVED 』</b>\n{_line()}\n<blockquote>Your country is cleared from your profile.</blockquote>"
 
 
 async def country_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -213,52 +275,56 @@ async def country_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if arg.lower() in ("remove", "clear", "reset", "none", "off"):
         _data()["country"].pop(str(user.id), None)
         _save()
-        await msg.reply_text("🗑 Country removed from your profile.")
+        await msg.reply_text(_removed_card(), parse_mode=HTML)
         return
     if arg:
         code = _find_country(arg)
         if not code:
-            await msg.reply_text("❓ I don't know that country. Pick one from the buttons with /country, "
-                                 "or try the full name, e.g. /country India")
+            await msg.reply_text("<b>『 ❓ COUNTRY NOT FOUND 』</b>\n" + _line() + "\n"
+                                 "<blockquote>I don't know that one. Pick it from the buttons with /country, "
+                                 "or try the full name, e.g. <code>/country India</code></blockquote>", parse_mode=HTML)
             return
         _data()["country"][str(user.id)] = code
         _save()
-        flag, name = _BY_CODE[code]
-        await msg.reply_text(f"{flag} Country set to <b>{html.escape(name)}</b>. It now shows on your /usercard.",
-                             parse_mode=HTML)
+        await msg.reply_text(_done_card(code), parse_mode=HTML)
         return
-    cur = country_of(user.id)
-    head = f"🌍 Your country: <b>{cur[0]} {html.escape(cur[1])}</b>\n\n" if cur else ""
-    await msg.reply_text(head + "Choose your country (shown on your /usercard).\n"
-                         "Not listed? Send <code>/country [name]</code>, e.g. <code>/country Kenya</code>.",
-                         parse_mode=HTML, reply_markup=_country_kb(user.id))
+    await msg.reply_text(_country_card(user.id), parse_mode=HTML, reply_markup=_country_kb(user.id))
 
 
 async def profile_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     p = (q.data or "").split(":")
-    if len(p) != 4 or p[1] != "c":
-        await q.answer()
+    if len(p) != 4 or p[1] not in ("c", "p"):
+        await q.answer()                      # the page counter button does nothing
         return
     if str(q.from_user.id) != p[2]:
         await q.answer("This menu belongs to someone else. Send /country to get your own.", show_alert=True)
+        return
+    if p[1] == "p":                           # next / previous page, edited in place
+        try:
+            page = int(p[3])
+        except ValueError:
+            page = 0
+        await q.answer()
+        try:
+            await q.edit_message_reply_markup(reply_markup=_country_kb(p[2], page))
+        except Exception:
+            pass
         return
     code = p[3]
     if code == "-":
         _data()["country"].pop(p[2], None)
         _save()
         await q.answer("Country removed")
-        await q.edit_message_text("🗑 Country removed from your profile.")
+        await q.edit_message_text(_removed_card(), parse_mode=HTML)
         return
     if code not in _BY_CODE:
         await q.answer("Unknown country", show_alert=True)
         return
     _data()["country"][p[2]] = code
     _save()
-    flag, name = _BY_CODE[code]
-    await q.answer(f"{name} saved")
-    await q.edit_message_text(f"{flag} Country set to <b>{html.escape(name)}</b>. It now shows on your /usercard.",
-                              parse_mode=HTML)
+    await q.answer(f"{_BY_CODE[code][1]} saved ✅")
+    await q.edit_message_text(_done_card(code), parse_mode=HTML)
 
 
 # ---------------------------------------------------------------- /mytimezone
