@@ -1537,6 +1537,177 @@ def _card_font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
+# ---------- fonts that can draw ANY name (fancy letters, symbols, CJK, Arabic, emoji...) ----------
+import functools as _ft
+import glob as _glob
+import os as _os
+import unicodedata as _ud
+
+_FONT_ROOTS = [_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "fonts"),
+               "/usr/share/fonts", "/usr/local/share/fonts", _os.path.expanduser("~/.fonts"),
+               "/Library/Fonts", "/System/Library/Fonts", "C:/Windows/Fonts"]
+# tried in this order for every character the main font cannot draw
+_FALLBACK_HINTS = ["DejaVuSans", "NotoSans-", "NotoSansSymbols2", "NotoSansSymbols-", "NotoSansMath",
+                   "NotoSansCJK", "NotoSansJP", "NotoSansKR", "NotoSansSC", "NotoSansArabic",
+                   "NotoSansDevanagari", "NotoSansBengali", "NotoSansTamil", "NotoSansThai",
+                   "NotoSansHebrew", "NotoSansGeorgian", "NotoSansArmenian", "NotoSansEthiopic",
+                   "NotoSansMono", "Symbola", "FreeSans", "unifont", "arialuni", "seguisym", "msyh", "arial"]
+
+
+@_ft.lru_cache(maxsize=1)
+def _all_font_files():
+    files = []
+    for root in _FONT_ROOTS:
+        for ext in ("ttf", "otf", "ttc"):
+            files += _glob.glob(_os.path.join(root, "**", f"*.{ext}"), recursive=True)
+    return sorted(set(files))
+
+
+@_ft.lru_cache(maxsize=None)
+def _font_chain(size: int, bold: bool):
+    from PIL import ImageFont
+    files = _all_font_files()
+    chain, seen = [], set()
+    for hint in _FALLBACK_HINTS:
+        h = hint.lower()
+        cand = [f for f in files if h in _os.path.basename(f).lower()
+                and not any(w in _os.path.basename(f).lower() for w in ("italic", "oblique", "light", "thin", "condensed", "ui"))]
+        if not cand:
+            continue
+        cand.sort(key=lambda f: (("bold" in _os.path.basename(f).lower()) != bold, len(f)))
+        for f in cand[:1]:
+            if f in seen:
+                continue
+            try:
+                chain.append(ImageFont.truetype(f, size))
+                seen.add(f)
+            except Exception:
+                pass
+    if not chain:
+        chain.append(_card_font(size, bold))
+    else:
+        chain.insert(0, _card_font(size, bold))  # the card's usual font stays first
+    return chain
+
+
+@_ft.lru_cache(maxsize=1)
+def _emoji_font():
+    from PIL import ImageFont
+    for f in _all_font_files():
+        if "coloremoji" in _os.path.basename(f).lower():
+            try:
+                return ImageFont.truetype(f, 109)  # CBDT colour fonts only work at 109px
+            except Exception:
+                pass
+    return None
+
+
+_GLYPH_CACHE = {}
+
+
+def _has_glyph(font, ch: str) -> bool:
+    key = (id(font), ch)
+    if key in _GLYPH_CACHE:
+        return _GLYPH_CACHE[key]
+    try:
+        m = font.getmask(ch)
+        nd = font.getmask("\uffff")
+        ok = (m.size != nd.size or bytes(m) != bytes(nd)) and (ch.isspace() or m.getbbox() is not None)
+    except Exception:
+        ok = False
+    _GLYPH_CACHE[key] = ok
+    return ok
+
+
+def _is_emoji(ch: str) -> bool:
+    o = ord(ch)
+    return o >= 0x1F000 or 0x2600 <= o <= 0x27BF or 0x2B00 <= o <= 0x2BFF or o in (0x2122, 0x2139, 0x00A9, 0x00AE)
+
+
+def _split_runs(text: str, size: int, bold: bool):
+    """-> list of [font | 'emoji', string]; every character goes to the first font that can draw it."""
+    chain = _font_chain(size, bold)
+    runs = []
+
+    def add(kind, s):
+        if runs and runs[-1][0] is kind:
+            runs[-1][1] += s
+        else:
+            runs.append([kind, s])
+
+    def place(ch, depth=0):
+        if ch in "\u200b\u200c\u200d\ufe0e\ufe0f" or _ud.category(ch) == "Cf":
+            return
+        if ch.isspace():
+            add(chain[0], " ")
+            return
+        if _ud.category(ch) in ("Mn", "Mc", "Me") and runs and runs[-1][0] != "emoji" and _has_glyph(runs[-1][0], ch):
+            add(runs[-1][0], ch)  # keep accents / combining marks on their base letter
+            return
+        if _is_emoji(ch) and ord(ch) >= 0x1F000 and _emoji_font():
+            add("emoji", ch)
+            return
+        for f in chain:
+            if _has_glyph(f, ch):
+                add(f, ch)
+                return
+        if _is_emoji(ch) and _emoji_font():
+            add("emoji", ch)
+            return
+        norm = _ud.normalize("NFKC", ch)  # e.g. 𝓜 -> M, ａ -> a, ① -> 1
+        if norm != ch and depth < 2:
+            for c in norm:
+                place(c, depth + 1)
+
+    for ch in text:
+        place(ch)
+    return runs
+
+
+def _emoji_img(ch: str, size: int):
+    from PIL import Image, ImageDraw
+    f = _emoji_font()
+    im = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+    ImageDraw.Draw(im).text((10, 10), ch, font=f, embedded_color=True)
+    bb = im.getbbox()
+    if not bb:
+        return None
+    im = im.crop(bb)
+    h = int(size * 1.05)
+    return im.resize((max(1, int(im.width * h / im.height)), h), Image.LANCZOS)
+
+
+def _mixed_width(text: str, size: int, bold: bool = True) -> float:
+    from PIL import Image, ImageDraw
+    d = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    w = 0.0
+    for kind, s in _split_runs(text, size, bold):
+        w += len(s) * size * 1.1 if kind == "emoji" else d.textlength(s, font=kind)
+    return w
+
+
+def _draw_mixed(img, xy, text: str, size: int, bold: bool, fill, anchor: str = "l"):
+    """Draw `text` with per-character font fallback. anchor: 'l' = x is the left edge, 'm' = x is the centre."""
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(img)
+    x, y = xy
+    runs = _split_runs(text, size, bold)
+    if anchor == "m":
+        x -= _mixed_width(text, size, bold) / 2
+    base = y + size * 0.36  # shared baseline so mixed fonts line up
+    for kind, s in runs:
+        if kind == "emoji":
+            for ch in s:
+                em = _emoji_img(ch, size)
+                if em is None:
+                    continue
+                img.paste(em, (int(x), int(base - em.height * 0.84)), em)
+                x += em.width + 2
+        else:
+            d.text((x, base), s, font=kind, fill=fill, anchor="ls")
+            x += d.textlength(s, font=kind)
+
+
 def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role: str,
               streak: int, jersey, avatar: bytes = None, country: str = None) -> bytes:
     """A 1060x580 stats card: stats tiles on the left, jersey number + round profile picture on the right."""
@@ -1572,10 +1743,11 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
         d.rounded_rectangle([154, 12, 154 + cw, 32], 10, outline=(60, 170, 110), fill=(10, 52, 40))
         d.text((154 + cw // 2, 22), label, font=cf, fill=(110, 235, 160), anchor="mm")
     nm = (name or "PLAYER").upper()
-    nf = _card_font(44, True)
-    while d.textlength(nm, font=nf) > 560 and nf.size > 20:
-        nf = _card_font(nf.size - 2, True)
-    d.text((36, 74), nm, font=nf, fill=BLUE, anchor="lm")
+    ns = 44  # font size; shrinks until the name fits (any symbols / languages / emoji are supported)
+    while _mixed_width(nm, ns, True) > 560 and ns > 20:
+        ns -= 2
+    _draw_mixed(img, (36, 74), nm, ns, True, BLUE)
+    d = ImageDraw.Draw(img)
     d.text((36, 108), f"{tier.upper()}  ·  {role.upper()}  ·  LVL {lvl}", font=_card_font(14), fill=DIM, anchor="lm")
     if streak >= 2:
         d.rounded_rectangle([36, 124, 160, 146], 8, fill=(70, 46, 10), outline=(210, 150, 50))
@@ -1668,7 +1840,7 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
             pic = None
     if pic is None:  # no picture: the first letter on a blue disc
         pic = Image.new("RGB", (2 * R, 2 * R), (18, 52, 130))
-        ImageDraw.Draw(pic).text((R, R), (name or "?")[:1].upper(), font=_card_font(110, True), fill=BLUE, anchor="mm")
+        _draw_mixed(pic, (R, R), ((name or "?").strip() or "?")[:1].upper(), 110, True, BLUE, anchor="m")
     mask = Image.new("L", (2 * R * 3, 2 * R * 3), 0)  # supersampled mask = smooth circle edge
     ImageDraw.Draw(mask).ellipse([0, 0, 2 * R * 3 - 1, 2 * R * 3 - 1], fill=255)
     mask = mask.resize((2 * R, 2 * R), Image.LANCZOS)
