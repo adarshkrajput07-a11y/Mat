@@ -3046,7 +3046,15 @@ async def register_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if q:
         await q.answer()
     msg = update.effective_message
-    open_chats = [c for c, a in AUCTIONS.items() if a.reg_open]
+    chat = update.effective_chat
+    if chat.type != "private":  # in a group: only the auction of this group / its tournament group
+        linked = [c for c, a in AUCTIONS.items()
+                  if c == chat.id or (a.reg_group and a.reg_group.get("id") == chat.id)]
+        if not linked:
+            return ConversationHandler.END  # a group with no auction: stay silent
+        open_chats = [c for c in linked if AUCTIONS[c].reg_open]
+    else:
+        open_chats = [c for c, a in AUCTIONS.items() if a.reg_open]
     if not open_chats:
         await rep(msg, "🔒 <b>No registration is open right now.</b>\n"
                        "Ask your host to open it, then tap <b>Player Registration</b> again 🙏")
@@ -3100,7 +3108,7 @@ async def begin_reg(update: Update, ctx: ContextTypes.DEFAULT_TYPE, chat_id: int
     old = a.players.get(user.id)
     prefix = (f"🔁 You're already registered as <b>{nm(old['name'])}</b>. "
               "Continue to update your details.\n\n" if old else "")
-    await send_media(ctx.bot, user.id, "register",
+    await send_media(ctx.bot, update.effective_chat.id, "register",
                      "📝 <b>PLAYER REGISTRATION</b> 🏏" + (f"\n🏆 <b>{nm(a.title)}</b>" if a.title else ""),
                      media_chat=chat_id)
     return await ask_name(msg, user, prefix)
@@ -5482,7 +5490,7 @@ def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, ga
     app.add_handler(ConversationHandler(
         entry_points=[CommandHandler("start", start_payload,
                                      filters=private & filters.Regex(r"^/start\s+(reg_-?\d+|register)\b")),
-                      CommandHandler("register", register_cmd, filters=private),
+                      CommandHandler("register", register_cmd),  # DM and the tournament group
                       CallbackQueryHandler(reg_edit, pattern=r"^reg:edit:"),
                       CallbackQueryHandler(register_cmd, pattern=r"^reg:start$"),
                       CallbackQueryHandler(reg_pick, pattern=r"^reg:pick:"),
