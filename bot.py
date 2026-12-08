@@ -18,6 +18,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from styled_buttons import Btn
+try:  # Player of the Match picture (potm_image.py + potm_template.png)
+    from potm_image import make_potm_image
+except Exception:  # pragma: no cover
+    make_potm_image = None
 try:  # Solo Arena player-list image (solo_arena_image.py + assets/); the bot still runs without it
     import solo_arena_image
     from solo_arena_image import make_solo_arena_image
@@ -630,6 +634,30 @@ async def _retry(fn, *a, **k):
 async def say(ctx, chat_id, text, markup=None):
     return await _retry(ctx.bot.send_message, chat_id, text, parse_mode=HTML,
                         reply_markup=markup)
+
+
+async def send_potm(ctx, chat_id, potm):
+    """Player of the Match: the winner's profile photo on the Matrix POTM picture, name on the plate.
+    Falls back to the saved 'potm' media (if any) when the picture cannot be made or sent."""
+    caption = f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}"
+    try:
+        if make_potm_image is not None:
+            avatar = None
+            if potm.uid > 0:
+                try:
+                    photos = await ctx.bot.get_user_profile_photos(potm.uid, limit=1)
+                    if photos.total_count and photos.photos:
+                        f = await ctx.bot.get_file(photos.photos[0][-1].file_id)
+                        avatar = bytes(await f.download_as_bytearray())
+                except Exception:
+                    avatar = None  # no photo / hidden by privacy: the picture uses a default silhouette
+            buf = await asyncio.to_thread(make_potm_image, potm.name, avatar)
+            if buf is not None:
+                return await _retry(ctx.bot.send_photo, chat_id, buf, caption=caption, parse_mode=HTML)
+    except Exception:
+        logging.getLogger("cricket").exception("potm picture failed")
+    if MEDIA.get("potm"):
+        return await say_media(ctx, chat_id, "potm", caption)
 
 
 async def say_media(ctx, chat_id, key, text, markup=None):
@@ -2654,6 +2682,13 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if gm and uid in gm.players and not gm.players[uid].dm_ok:
                 gm.players[uid].dm_ok = True
                 await say(ctx, gm.chat_id, f"✅ {nm(gm.players[uid])} is ready, DM connected!")
+        if ctx.args and ctx.args[0] == "country":  # "Choose in DM" button of /country in a group
+            try:
+                import profile_mode
+                await profile_mode.country_picker(update, ctx)
+                return
+            except Exception:
+                logging.getLogger("cricket").exception("country picker failed")
         name = html.escape(update.effective_user.first_name)
         add_url = f"https://t.me/{ctx.bot.username}?startgroup=true"
         pz, chl = playzone_link(), channel_link()
@@ -3437,9 +3472,7 @@ async def finish(ctx, g: Game):
             f"🏆 <b>PLAYER OF THE MATCH</b> ➜ {nm(potm)}\n{LINE}\n"
             f"🎁 <b>REWARDS</b>\n<blockquote>{reward_txt}</blockquote>\n"
             f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
-    if MEDIA.get("potm"):
-        await say_media(ctx, g.chat_id, "potm",
-                        f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
+    await send_potm(ctx, g.chat_id, potm)
     again = f"again:{g.spell}:{int(g.spam_free)}"
     cleanup(ctx, g)
     await say_card(ctx, g.chat_id, "scorecard", text,  # scorecard image + scorecard text together
@@ -6655,8 +6688,7 @@ async def _t_finish_test(ctx, g: TeamGame):
                + f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
     bet_txt = team_bets_settle(g, winner)
     cleanup_team(ctx, g)
-    if MEDIA.get("potm"):
-        await say_media(ctx, g.chat_id, "potm", f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
+    await send_potm(ctx, g.chat_id, potm)
     await say_card(ctx, g.chat_id, "scorecard", card)
     if bet_txt:
         await say_long(ctx, g.chat_id, bet_txt)
@@ -6969,8 +7001,7 @@ async def t_finish(ctx, g: TeamGame):
                + f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
     bet_txt = team_bets_settle(g, winner)  # pay the bets before cleanup_team would refund them
     cleanup_team(ctx, g)
-    if MEDIA.get("potm"):
-        await say_media(ctx, g.chat_id, "potm", f"🏆 <b>PLAYER OF THE MATCH</b>\n{nm(potm)}")
+    await send_potm(ctx, g.chat_id, potm)
     await say_card(ctx, g.chat_id, "scorecard", card)  # scorecard image + scorecard text together
     if not g.tour:  # tournament matches get their poster from tournament_mode.on_finish
         await _send_team_poster(ctx, g, inn, result, potm)

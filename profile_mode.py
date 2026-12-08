@@ -200,24 +200,25 @@ def _line():
     return getattr(_BOT, "LINE", None) or "━━━━━━━━━━━━━━━━━━━━"
 
 
-def _btn(text, data, style=None):
+def _btn(text, data, style=None, url=None):
     """A coloured button. Uses the bot's own styled Btn (premium icons) when it accepts a colour,
     otherwise a plain Telegram button with the colour passed straight to the Bot API."""
     try:
         from styled_buttons import Btn
     except Exception:
         Btn = None
+    kw = {"url": url} if url else {"callback_data": data}
     if Btn is not None and style:
         try:
-            return Btn(text, callback_data=data, style=style)
+            return Btn(text, style=style, **kw)
         except TypeError:
             pass
     if style:
         try:
-            return InlineKeyboardButton(text, callback_data=data, api_kwargs={"style": style})
+            return InlineKeyboardButton(text, api_kwargs={"style": style}, **kw)
         except Exception:
             pass
-    return Btn(text, callback_data=data) if Btn is not None else InlineKeyboardButton(text, callback_data=data)
+    return Btn(text, **kw) if Btn is not None else InlineKeyboardButton(text, **kw)
 
 
 def _country_kb(uid, page=0):
@@ -288,7 +289,22 @@ async def country_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _save()
         await msg.reply_text(_done_card(code), parse_mode=HTML)
         return
-    await msg.reply_text(_country_card(user.id), parse_mode=HTML, reply_markup=_country_kb(user.id))
+    if update.effective_chat.type != "private":      # in a group: choose it in the bot's DM instead
+        url = f"https://t.me/{ctx.bot.username}?start=country"
+        await msg.reply_text(
+            f"<b>『 🌍 CHOOSE YOUR COUNTRY 』</b>\n{_line()}\n"
+            "<blockquote>Tap the button to pick your country in my DM, so this chat stays clean.</blockquote>\n"
+            "<i>Or type it here:</i> <code>/country India</code>",
+            parse_mode=HTML, reply_markup=InlineKeyboardMarkup([[_btn("🌍 Choose in DM", None, "success", url=url)]]))
+        return
+    await country_picker(update, ctx)
+
+
+async def country_picker(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """The full country menu (used in DM, and by the /start country link from a group)."""
+    user = update.effective_user
+    await update.effective_message.reply_text(_country_card(user.id), parse_mode=HTML,
+                                              reply_markup=_country_kb(user.id))
 
 
 async def profile_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
