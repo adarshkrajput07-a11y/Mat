@@ -1,5 +1,5 @@
 """ᴍᴀᴛʀɪx ᴀᴜᴄᴛɪᴏɴ ʙᴏᴛ
-- Flow: Become Auctioneer (or /openreg) -> tournament GROUP -> tournament CHANNEL -> number of teams
+- Flow: Become Auctioneer (or /openreg) -> tournament NAME -> tournament GROUP -> tournament CHANNEL -> number of teams
   -> player registration goes live
   -> host adds teams ANY time before the start: /addaucteam [Team_Name]
   -> then each captain: /addcap [Team_Code] [@Username | reply to his message | User_ID]
@@ -946,7 +946,7 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Tournament auctions with live bidding, right in your group chat.\n\n"
         f"📖 {cmd('auc_help')} — <b>full step-by-step guide</b>\n\n"
         "👑 <b>HOST</b>\n"
-        f"{cmd('start')} → tap <b>Auction</b> → <b>Become Auctioneer</b> — tournament group, channel, number of teams, then registration opens 🚀\n"
+        f"{cmd('start')} → tap <b>Auction</b> → <b>Become Auctioneer</b> — tournament name, group, channel, number of teams, then registration opens 🚀\n"
         f"{cmd('addaucteam')} [Team_Name] — add a team any time before the start 🏟\n"
         f"{cmd('addcap')} [Team_Code] [@Username / reply / User_ID] — set the team's captain 🧢\n"
         f"{cmd('addvc')} / {cmd('changevc')} [Team_Code] [@Username] — vice-captain 🎖 (e.g. /addvc ST @amit)\n"
@@ -1575,7 +1575,7 @@ async def openreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     a.wiz_user = update.effective_user.id
     if a.reg_configured and not again:
         return await open_registration(ctx, chat_id, a)
-    await wiz_ask(ctx.bot, chat_id, a, "reggroup")  # group -> channel -> number of teams -> open
+    await wiz_ask(ctx.bot, chat_id, a, "regname")  # name -> group -> channel -> number of teams -> open
 
 
 async def open_registration(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, a: Auction):
@@ -2608,7 +2608,7 @@ async def auc_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send_long(ctx.bot, update.effective_chat.id,
         "📖 <b>HOW TO RUN AN AUCTION</b>\n\n"
         "1️⃣ In your group send /start and tap <b>Auction</b>, then <b>Become Auctioneer</b>. "
-        "I ask the <b>tournament group</b>, the <b>tournament channel</b> and the <b>number of teams</b> — "
+        "I ask the <b>tournament name</b>, the <b>tournament group</b>, the <b>tournament channel</b> and the <b>number of teams</b> — "
         "just send the answers, no command. Then <b>player registration opens</b>.\n\n"
         f"2️⃣ Add the teams any time: {cmd('addaucteam')} [Team_Name]\n"
         f"    e.g. {cmd('addaucteam')} Mumbai_Indians — I give it a team code (MI)\n"
@@ -5687,7 +5687,7 @@ async def on_become(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await edit_card(q.message,
                     f"🔨 <b>AUCTIONEER</b> ➳ {nm(user.full_name)}\n{DIV}\n"
                     "🏆 Let's open player registration 👇")
-    await wiz_ask(ctx.bot, chat.id, a, "reggroup")  # group -> channel -> number of teams -> registration opens
+    await wiz_ask(ctx.bot, chat.id, a, "regname")  # name -> group -> channel -> number of teams -> registration opens
 
 
 def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, game_busy=None):
