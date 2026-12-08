@@ -18,7 +18,12 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from styled_buttons import Btn
-from solo_arena_image import make_solo_arena_image
+try:  # Solo Arena player-list image (solo_arena_image.py + assets/); the bot still runs without it
+    import solo_arena_image
+    from solo_arena_image import make_solo_arena_image
+    _ARENA_IMPORT_ERR = None
+except Exception as _e:  # pragma: no cover
+    make_solo_arena_image, solo_arena_image, _ARENA_IMPORT_ERR = None, None, repr(_e)
 from telegram import InlineKeyboardMarkup, InlineKeyboardMarkup as Markup, InlineKeyboardButton
 from telegram import Update
 from telegram.constants import ChatType, ParseMode
@@ -2323,6 +2328,29 @@ async def _ban_target(update, ctx):
     return None
 
 
+async def arenatest_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/arenatest [players 1-10] - owners only: sends a sample Solo Arena image, or says exactly what is missing."""
+    msg, u = update.message, update.effective_user
+    if not u or u.id not in OWNER_IDS:
+        return
+    if make_solo_arena_image is None:
+        await msg.reply_text(f"❌ solo_arena_image.py could not be imported: {_ARENA_IMPORT_ERR}")
+        return
+    n = 7
+    if ctx.args and ctx.args[0].isdigit():
+        n = max(1, min(10, int(ctx.args[0])))
+    sample = ["Ronaldo7", "Thala_Fan", "MatrixKing", "CricMaster", "DhoniForever",
+              "Legend7", "PowerHitter", "Dream11", "StrikerX", "GameChanger"][:n]
+    buf = await asyncio.to_thread(make_solo_arena_image, sample)
+    if buf is None:
+        d = getattr(solo_arena_image, "_DIR", "?")
+        files = ["solo_arena_full.png", "solo_arena_small.png", "Montserrat-Italic.ttf"]
+        state = ", ".join(f"{f}: {'ok' if os.path.exists(os.path.join(d, f)) else 'MISSING'}" for f in files)
+        await msg.reply_text(f"❌ Image failed. Assets folder: {d}\n{state}\nSee the bot log for the error.")
+        return
+    await ctx.bot.send_photo(msg.chat_id, buf, caption=f"✅ Solo Arena image works ({n} players)")
+
+
 async def check_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/check @username | /check <id> | reply + /check - tells whether that user has started the bot in DM."""
     msg = update.message
@@ -2916,7 +2944,7 @@ async def send_solo_arena(ctx, g: Game, text: str):
     Falls back to the old saved-media post if the image can't be made or sent."""
     try:
         names = [g.players[u].name for u in g.order]
-        buf = await asyncio.to_thread(make_solo_arena_image, names)  # Pillow work off the event loop
+        buf = await asyncio.to_thread(make_solo_arena_image, names) if make_solo_arena_image else None  # Pillow work off the event loop
         if buf is not None:
             return await _retry(ctx.bot.send_photo, g.chat_id, buf, caption=text, parse_mode=HTML)
     except Exception:
@@ -7868,6 +7896,7 @@ def main():
     app.add_handler(CommandHandler("unban", unban_cmd))
     app.add_handler(CommandHandler("banlist", banlist_cmd))
     app.add_handler(CommandHandler("check", check_cmd))
+    app.add_handler(CommandHandler("arenatest", arenatest_cmd))
     if auction_mode:  # registered first so its DM registration conversation wins while active
         auction_mode.BACKUP_SOON = backup_soon  # registrations are pushed to the Telegram backup right away
         auction_mode.register(app, OWNER_IDS, in_auction,
