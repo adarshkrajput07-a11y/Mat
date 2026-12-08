@@ -1580,22 +1580,64 @@ async def close_registration(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int):
                 pass
 
 
-async def players_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/playerlist (or /players) - everyone who has registered so far."""
-    a = await group_auction(update)
-    if not a:
-        return
+def players_text(a: "Auction") -> str:
+    """The registered-players list (used in DM and in the group)."""
     state = "🔓 Open" if a.reg_open else "🔒 Closed"
     if not a.players:
-        return await rep(update.message, f"📋 <b>No players registered yet.</b>\n"
-                                         f"<blockquote>Registration ➳ <b>{state}</b></blockquote>")
+        return (f"📋 <b>No players registered yet.</b>\n"
+                f"<blockquote>Registration ➳ <b>{state}</b></blockquote>")
     lines = [f"📋 <b>REGISTERED PLAYERS</b>\n{DIV}\n"
              f"<blockquote>🏆 Tournament ➳ <b>{nm(a.title or TOURNAMENT)}</b>\n"
              f"🧢 Total ➳ <b>{len(a.players)}</b>\n"
              f"📝 Registration ➳ <b>{state}</b></blockquote>\n{DIV}"]
     for n, p in enumerate(a.players.values(), 1):
         lines.append(f"<b>{n}.</b> <b>{ment(p)}</b>")
-    await send_long(ctx.bot, update.effective_chat.id, "\n".join(lines))
+    return "\n".join(lines)
+
+
+async def players_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/playerlist (or /players). The host / sudo users get a premium card with a button that opens the
+    full registered list in the bot's DM; everybody else sees the list in the group as before."""
+    a = await group_auction(update)
+    if not a:
+        return
+    chat, user = update.effective_chat, update.effective_user
+    if is_host(a, user.id) or is_sudo(user.id):
+        state = "🔓 Open" if a.reg_open else "🔒 Closed"
+        rows = [[Btn("👑 " + sc("view registered players"), style="success",
+                     url=f"https://t.me/{ctx.bot.username}?start=pl_{chat.id}")]]
+        if a.reg_open:
+            rows.append([Btn("📝 " + sc("register players in dm"), style="primary",
+                             url=f"https://t.me/{ctx.bot.username}?start=reg_{chat.id}")])
+        return await rep(update.message,
+            "👑 <b>PLAYER REGISTRATION · HOST PANEL</b> ✨\n"
+            f"{DIV}\n"
+            f"<blockquote>🏆 Tournament ➳ <b>{nm(a.title or TOURNAMENT)}</b>\n"
+            f"🧢 Registered ➳ <b>{len(a.players)}</b>\n"
+            f"📝 Registration ➳ <b>{state}</b></blockquote>\n"
+            f"{DIV}\n"
+            "🔐 <i>The full list is private: tap the button to open it in my DM.</i> 👇",
+            reply_markup=Markup(rows))
+    if not a.players:
+        return await rep(update.message, players_text(a))
+    await send_long(ctx.bot, chat.id, players_text(a))
+
+
+async def players_dm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """DM deep link /start pl_<chat_id> from the host panel: the registered list, for the host / sudo only."""
+    user, msg = update.effective_user, update.effective_message
+    try:
+        chat_id = int((ctx.args or [""])[0][3:])
+    except ValueError:
+        return
+    a = AUCTIONS.get(chat_id)
+    if not a:
+        return await rep(msg, "📭 <b>That auction no longer exists.</b>")
+    if not (is_host(a, user.id) or is_sudo(user.id)):
+        return await rep(msg, "🔒 <b>Only the host or a sudo user can see this list.</b>")
+    await send_long(ctx.bot, user.id, players_text(a))
+    await rep(msg, "✨ <b>That's everyone registered so far.</b>\n"
+                   f"🔁 Send /players in the group again to get a fresh list.")
 
 
 # ======================================================================
@@ -5487,6 +5529,7 @@ def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, ga
     if app.job_queue:   # catch-all: every change (teams, settings, sets...) is saved within 10 s
         app.job_queue.run_repeating(_autosave, interval=10, first=10, name="auction-autosave")
 
+    app.add_handler(CommandHandler("start", players_dm, filters=private & filters.Regex(r"^/start\s+pl_-?\d+")))
     app.add_handler(ConversationHandler(
         entry_points=[CommandHandler("start", start_payload,
                                      filters=private & filters.Regex(r"^/start\s+(reg_-?\d+|register)\b")),
