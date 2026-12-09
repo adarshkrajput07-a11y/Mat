@@ -976,7 +976,7 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{cmd('removeplayer')} [@Username] — remove a not-yet-sold player from a later set / the unsold list (auction keeps running) 🗑\n"
         f"{cmd('removeauc')} [Team_Code] [Player_Number] — remove a bought player by his /team number + refund (auction keeps running) 🗑\n"
         f"{cmd('pauseauction')} / {cmd('resumeauction')} — freeze / continue bidding and timers ⏸▶️\n"
-        f"{cmd('cancel')} — cancel everything 🛑\n"
+        f"{cmd('cancelauc')} — cancel the whole auction (asks to confirm) 🛑\n"
         f"{cmd('squadsize')} [Tour_Code] [Size] — squad size of a saved tournament, Captain and Vice-Captain included 👥\n"
         f"{cmd('squadcap')} / {cmd('squadvc')} [Team_Code] [@Username] — change the Captain / Vice-Captain of a saved team 🧢\n"
         f"{cmd('deltour')} [Tour_Name or Tour_Code] — owner only: delete a saved tournament 🗑\n\n"
@@ -1756,8 +1756,8 @@ def players_text(a: "Auction") -> str:
 
 
 async def players_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/playerlist (or /players). The host / sudo users get a premium card with a button that opens the
-    full registered list in the bot's DM; everybody else sees the list in the group as before."""
+    """/playerlist (or /players). Everybody gets a card with a button that opens the full registered
+    list in the bot's DM (the host / sudo users get the host panel version)."""
     a = await group_auction(update)
     if not a:
         return
@@ -1778,13 +1778,25 @@ async def players_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"{DIV}\n"
             "🔐 <i>The full list is private: tap the button to open it in my DM.</i> 👇",
             reply_markup=Markup(rows))
-    if not a.players:
-        return await rep(update.message, players_text(a))
-    await send_long(ctx.bot, chat.id, players_text(a))
+    state = "🔓 Open" if a.reg_open else "🔒 Closed"  # normal players: same button, plain card
+    rows = [[Btn("📋 " + sc("view registered players"), style="success",
+                 url=f"https://t.me/{ctx.bot.username}?start=pl_{chat.id}")]]
+    if a.reg_open:
+        rows.append([Btn("📝 " + sc("register in dm"), style="primary",
+                         url=f"https://t.me/{ctx.bot.username}?start=reg_{chat.id}")])
+    await rep(update.message,
+        "📋 <b>REGISTERED PLAYERS</b> ✨\n"
+        f"{DIV}\n"
+        f"<blockquote>🏆 Tournament ➳ <b>{nm(a.title or TOURNAMENT)}</b>\n"
+        f"🧢 Registered ➳ <b>{len(a.players)}</b>\n"
+        f"📝 Registration ➳ <b>{state}</b></blockquote>\n"
+        f"{DIV}\n"
+        "👇 <i>Tap the button to see the full list in my DM.</i>",
+        reply_markup=Markup(rows))
 
 
 async def players_dm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """DM deep link /start pl_<chat_id> from the host panel: the registered list, for the host / sudo only."""
+    """DM deep link /start pl_<chat_id> from the /players button: the registered list, for everyone."""
     user, msg = update.effective_user, update.effective_message
     try:
         chat_id = int((ctx.args or [""])[0][3:])
@@ -1793,8 +1805,6 @@ async def players_dm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     a = AUCTIONS.get(chat_id)
     if not a:
         return await rep(msg, "📭 <b>That auction no longer exists.</b>")
-    if not (is_host(a, user.id) or is_sudo(user.id)):
-        return await rep(msg, "🔒 <b>Only the host or a sudo user can see this list.</b>")
     await send_long(ctx.bot, user.id, players_text(a))
     await rep(msg, "✨ <b>That's everyone registered so far.</b>\n"
                    f"🔁 Send /players in the group again to get a fresh list.")
@@ -2852,14 +2862,42 @@ async def auctions_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/cancelauc - the host (or a sudo user) cancels the whole auction. Asks to confirm first."""
     chat_id = update.effective_chat.id
     a = AUCTIONS.get(chat_id)
-    if a and is_host(a, update.effective_user.id):
-        for n in ("lot", "next", "reg"):
-            cancel_jobs(ctx, f"{n}-{chat_id}")
-        del AUCTIONS[chat_id]
-        save_auctions()
-        await rep(update.message, "🛑 <b>Auction cancelled.</b>")
+    if not a:
+        return await rep(update.message, "🤷 No auction here.")
+    uid = update.effective_user.id
+    if not (is_host(a, uid) or is_sudo(uid)):
+        return await rep(update.message, "🚫 Only the <b>host</b> or a <b>sudo user</b> can cancel the auction.")
+    state = {"lobby": "Setting up", "running": "Running", "paused": "Paused"}.get(a.status, str(a.status).title())
+    await rep(update.message,
+        "🛑 <b>CANCEL THE AUCTION?</b>\n"
+        f"{DIV}\n<blockquote>📍 Status ➳ <b>{state}</b>\n"
+        f"🏟 Teams ➳ <b>{len(a.teams)}</b>\n"
+        f"🧢 Registered players ➳ <b>{len(a.players)}</b></blockquote>\n"
+        "⚠️ Teams, squads, sets and registrations are all deleted. This can't be undone.",
+        reply_markup=Markup([[Btn("🛑 " + sc("yes, cancel it"), callback_data="aucx:y"),
+                              Btn("↩️ " + sc("no, keep it"), callback_data="aucx:n")]]))
+
+
+async def on_cancel_auction(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    chat_id = q.message.chat.id
+    a = AUCTIONS.get(chat_id)
+    if not a:
+        await q.answer()
+        return await edit_card(q.message, "🤷 There is no auction here any more.")
+    if not (is_host(a, q.from_user.id) or is_sudo(q.from_user.id)):
+        return await q.answer(sc("🚫 only the host or a sudo user can do that."), show_alert=True)
+    await q.answer()
+    if q.data.endswith(":n"):
+        return await edit_card(q.message, "✅ <b>Kept.</b> The auction goes on.")
+    for n in ("lot", "next", "reg"):
+        cancel_jobs(ctx, f"{n}-{chat_id}")
+    AUCTIONS.pop(chat_id, None)
+    save_auctions(force=True)
+    await edit_card(q.message, "🛑 <b>Auction cancelled.</b>")
 
 
 def render_team(a: Auction, t: Team) -> str:
@@ -5319,7 +5357,7 @@ async def end_auction(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await rep(update.message, "🚫 Only the <b>host</b> can end the auction.")
     if a.status == "lobby":
         return await rep(update.message,
-                         f"🚫 The auction hasn't started. Use {cmd('cancel')} to discard it.")
+                         f"🚫 The auction hasn't started. Use {cmd('cancelauc')} to discard it.")
     if a.status == "finished":  # already over: just (re)send the PDFs
         return await deliver_reports(ctx, chat_id)
     for n in ("lot", "next"):
@@ -5656,7 +5694,7 @@ async def open_from_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                               show_alert=True)
     old = active_auction(chat.id)
     if old and old.status == "running":
-        return await q.answer("An auction is running here. Use /cancel first.", show_alert=True)
+        return await q.answer("An auction is running here. Use /cancelauc first.", show_alert=True)
     await q.answer()
     kb = Markup([[btn("🔨 become auctioneer", callback_data="aucb:become")]])
     card = ("🔨 <b>AUCTION MODE</b>\n"
@@ -5679,7 +5717,7 @@ async def on_become(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                               show_alert=True)
     old = active_auction(chat.id)
     if old and old.status == "running":
-        return await q.answer("An auction is running here. Use /cancel first.", show_alert=True)
+        return await q.answer("An auction is running here. Use /cancelauc first.", show_alert=True)
     if old and old.host != user.id and not is_owner(user.id):
         return await q.answer("Another auctioneer already set this group up.", show_alert=True)
     a = AUCTIONS[chat.id] = Auction(host=user.id, host_name=user.full_name, wiz_user=user.id)
@@ -5758,9 +5796,10 @@ def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, ga
     app.add_handler(CallbackQueryHandler(trade_cb, pattern=r"^trade:"))
     app.add_handler(CallbackQueryHandler(squads_cb, pattern=r"^sq:"))
     app.add_handler(CommandHandler("setpurse", make_setter("budget")))
+    app.add_handler(CallbackQueryHandler(on_cancel_auction, pattern=r"^aucx:"))
     for name, fn in [("help", help_cmd), ("openreg", openreg),
                      ("closereg", closereg), ("players", players_cmd), ("playerlist", players_cmd),
-                     ("startauction", startauction), ("cancel", cancel),
+                     ("startauction", startauction), (["cancelauc", "cancelauction"], cancel),
                      ("addaucplayer", addaucplayer), ("resold", resold), ("removeauc", removeauc), ("addauction", addauction), ("removeplayer", removeplayer),
                      (["pauseauction", "pauseauc"], pauseauction),
                      (["resumeauction", "resumeauc"], resumeauction),

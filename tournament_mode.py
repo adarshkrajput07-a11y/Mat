@@ -16,8 +16,11 @@ Team matches only.  Flow:
   Stages: group -> /endgroupstage -> (Super N: one group, or 2-4 groups with their own points tables)
           -> /startplayoffs -> Qualifier 1 / Eliminator / Qualifier 2 / Final
   /resetsuperstage (host) throws the Super stage away and goes back to the group stage, so /endgroupstage can be done again
-  When a match's time arrives the bot opens the Playing-XI picker for the captain and vice
-  captain of both teams, then hands the match to the normal Team engine in bot.py (toss -> play).
+  When a match's time arrives the bot first asks the captain / vice captain of BOTH teams to press their
+  team's button within 5 minutes (presence check; a team that doesn't show up loses by walkover), then the bot
+  does the toss (the winner chooses bat / bowl), then the Playing-XI picker opens for both teams, then the
+  match is handed to the Team engine in bot.py.  No team logos are sent when a match starts.
+  /dummytourmatch [@Captain1] [@Captain2] (host / sudo / owner) runs a throw-away test match that starts in 5 minutes.
 
   Live match: /declare (batting captain / host closes the innings), /forfeit (captain: forfeits that match;
   host: /forfeit [Team_Code] removes the team from the whole tournament, even mid-match).
@@ -261,6 +264,7 @@ def register(app):
     app.add_handler(CommandHandler("freewin", freewin_cmd))
     app.add_handler(CommandHandler("resetmatch", resetmatch_cmd))
     app.add_handler(CommandHandler("forfeit", forfeit_cmd))
+    app.add_handler(CommandHandler("dummytourmatch", dummytourmatch_cmd, filters=filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("declare", declare_cmd, filters=filters.ChatType.GROUPS & _TourGame()))
     app.add_handler(CallbackQueryHandler(_declare_cb, pattern=r"^dcl:(yes|no):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(_mf_cb, pattern=r"^mf:(yes|no):\d+:[AB]$"))
@@ -1517,7 +1521,7 @@ def screen_rules(t):
 
 
 def _mine(uid):
-    return [t for t in DB["items"].values() if _is_host(t, uid)]
+    return [t for t in DB["items"].values() if _is_host(t, uid) and not t.get("dummy")]
 
 
 def _list_screen(mine, act):
@@ -1769,6 +1773,12 @@ async def tour_cb(update, ctx):
         return
     if act in ("xi", "xo"):
         await _xi_cb(q, ctx, p)
+        return
+    if act == "pc":
+        await _presence_cb(q, ctx, p)
+        return
+    if act == "tc":
+        await _toss_cb(q, ctx, p)
         return
     if act == "l":
         mine = _mine(uid)
@@ -2501,6 +2511,18 @@ async def _tick(ctx):
             logging.getLogger("cricket").exception(
                 "Tournament tick failed (tournament=%s, match=%s)",
                 t.get("id"), m.get("no"))
+    for tid_, t_ in list(DB["items"].items()):  # throw-away /dummytourmatch tournaments disappear after the test
+        if not t_.get("dummy"):
+            continue
+        st_ = t_["matches"][0]["status"]
+        if st_ == "pending":  # cancelled / ended without a result
+            DB["items"].pop(tid_, None)
+            changed = True
+        elif st_ == "done":
+            t_.setdefault("dummy_done", now)
+            if now - t_["dummy_done"] > 180:
+                DB["items"].pop(tid_, None)
+                changed = True
     if changed:
         _save()
 
@@ -2540,7 +2562,7 @@ async def _tick_match(ctx, t, m, now) -> bool:
             print(f"[tournament] M{m['no']} of {t.get('id')} was stuck in lineup, rescheduling it")
             m["status"] = "scheduled"
             changed = True
-        elif pk is not None and not pk.get("starting") and age > 2 * m["cfg"]["pick_secs"] + 180:
+        elif pk is not None and not pk.get("starting") and age > 2 * m["cfg"]["pick_secs"] + 180 + 420:
             side = pk.get("turn") or "a"  # the pick timer was lost: the team that was picking forfeits
             print(f"[tournament] M{m['no']} of {t.get('id')} lineup timer lost, forfeiting {side}")
             await _forfeit(ctx, t, m, side)
@@ -2745,9 +2767,10 @@ async def _begin_lineup(ctx, t, m):
     await B.say(ctx, chat, head(f"🏆 {esc(t['name']).upper()}") + f"<b>MATCH {no} · {mtitle(m)}</b>\n"
                 f"🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n{B.LINE}\n"
                 f"🏏 {_ov_txt(r)} · 👥 {r['playing']} playing{late_note}\n"
-                + quote(f"📝 Playing XI — Captain / VC pick: {esc(a['name'])} first, then {esc(b['name'])}.\n"
-                        f"🧢 The captain must play.\n"
-                        f"⏳ {wait} each, or the other team wins by walkover."))
+                + quote(f"✅ 1) Captain / VC of both teams confirm presence (5 min)\n"
+                        f"🪙 2) Toss by the bot\n"
+                        f"📝 3) Playing XI — {esc(a['name'])} first, then {esc(b['name'])} ({wait} each).\n"
+                        f"🧢 The captain must play. A team that doesn't show up loses by walkover."))
     for side in ("a", "b"):
         tm = t["teams"][m[side]]
         # Every registered squad member is eligible for the Playing XI.
@@ -2760,7 +2783,178 @@ async def _begin_lineup(ctx, t, m):
             pk["done"][side] = True
         else:
             pk["sel"][side] = [_cap_idx(tm)]
+    await _begin_presence(ctx, t, m)
+
+
+# ------------------------------------------------------------------ presence check -> toss -> XI
+PRESENCE_SECS = 300   # captain / vice captain of each team must press their team's button within 5 minutes
+TOSS_SECS = 60        # the toss winner has 1 minute to choose bat / bowl (else the bot picks for them)
+
+
+def _pc_job(tid, no):
+    return f"tpc:{tid}:{no}"
+
+
+def _tc_job(tid, no):
+    return f"ttc:{tid}:{no}"
+
+
+def _presence_view(t, m, pk):
+    a, b = t["teams"][m["a"]], t["teams"][m["b"]]
+    here = pk["here"]
+    mark = lambda s: "✅ Present" if here[s] else "⏳ Waiting"
+    text = (head("✅ CONFIRM PRESENCE") + f"🏏 <b>MATCH {m['no']} · {mtitle(m)}</b>\n{B.LINE}\n"
+            f"🔴 <b>{esc(a['name'])}</b> — {mark('a')}\n🔵 <b>{esc(b['name'])}</b> — {mark('b')}\n{B.LINE}\n"
+            f"🧢 Both Captains / Vice-Captains, press the button below for your presence to confirm "
+            f"(within <b>{PRESENCE_SECS // 60} minutes</b>).\n⚠️ A team that doesn't show up loses by walkover.")
+    rows = []
+    if not here["a"]:
+        rows.append([btn(f"🔴 {a['name'][:24]} — I'm here", f"tour:pc:{t['id']}:{m['no']}:a")])
+    if not here["b"]:
+        rows.append([btn(f"🔵 {b['name'][:24]} — I'm here", f"tour:pc:{t['id']}:{m['no']}:b")])
+    return text, (kb(rows) if rows else None)
+
+
+async def _begin_presence(ctx, t, m):
+    pk = PICK.get((t["id"], m["no"]))
+    if not pk:
+        return
+    pk["stage"], pk["here"] = "presence", {"a": False, "b": False}
+    text, markup = _presence_view(t, m, pk)
+    sent = await B.say(ctx, m["venue"], text, markup)
+    pk["pmsg"] = sent
+    pk.setdefault("msgs", []).append(sent.message_id)
+    ctx.job_queue.run_once(_presence_timeout, PRESENCE_SECS, data=(t["id"], m["no"]), name=_pc_job(t["id"], m["no"]))
+
+
+async def _presence_cb(q, ctx, p):
+    tid, no, side = p[2], int(p[3]), p[4]
+    t = _tour(tid)
+    m = _match(t, no) if t else None
+    pk = PICK.get((int(tid), no))
+    if not t or not m or not pk or m["status"] != "lineup" or pk.get("stage") != "presence":
+        await q.answer("This confirmation is closed.", show_alert=True)
+        return
+    tm = t["teams"][m[side]]
+    if q.from_user.id not in (tm["cap"], tm["vc"]):  # only the captain / vice captain of THAT team
+        await q.answer("Only this team's captain or vice captain can confirm.", show_alert=True)
+        return
+    if pk["here"][side]:
+        await q.answer("Already confirmed ✅", show_alert=True)
+        return
+    pk["here"][side] = True
+    await q.answer("Presence confirmed ✅")
+    if all(pk["here"].values()):
+        for j in ctx.job_queue.get_jobs_by_name(_pc_job(int(tid), no)):
+            j.schedule_removal()
+        await B.edit_any(q.message, head("✅ BOTH TEAMS PRESENT") + f"🏏 <b>MATCH {no} · {mtitle(m)}</b>\n"
+                         f"🔴 <b>{esc(t['teams'][m['a']]['name'])}</b> ✅\n🔵 <b>{esc(t['teams'][m['b']]['name'])}</b> ✅")
+        pk["stage"] = "toss"
+        _spawn(_do_toss(ctx, t, m))
+    else:
+        await B.edit_any(q.message, *_presence_view(t, m, pk))
+
+
+async def _presence_timeout(ctx):
+    tid, no = ctx.job.data
+    t = _tour(tid)
+    m = _match(t, no) if t else None
+    pk = PICK.get((tid, no))
+    if not m or not pk or m["status"] != "lineup" or pk.get("stage") != "presence":
+        return
+    absent = [s for s in ("a", "b") if not pk["here"][s]]
+    if not absent:
+        return
+    if len(absent) == 2:  # nobody came: the match is not played, it goes back to the schedule
+        _clear_pick(ctx, t, m)
+        m["status"], m["ts"] = "pending", None
+        m.pop("rem", None)
+        _save()
+        await _tell(ctx, t, f"⚠️ <b>M{no}</b>: neither team confirmed presence in time, so the match was cancelled. "
+                    f"👑 {B.link(t['host_id'], t['host_name'])}: set a new date & time in /hpanel.", also=[m["venue"]])
+        return
+    loser, winner = m[absent[0]], m["b" if absent[0] == "a" else "a"]
+    ln, wn = _tname(t, loser), _tname(t, winner)
+    await _award(ctx, t, m, winner, f"{wn} won by walkover ({ln} didn't confirm presence)",
+                 f"⏱ <b>{esc(ln)}</b> didn't confirm presence in time.", [m["venue"], t["home"]])
+
+
+def _toss_view(t, m, pk):
+    w = pk["toss_winner"]
+    tm = t["teams"][m[w]]
+    text = (f"🪙 <b>Toss won by {'🔴' if w == 'a' else '🔵'} {esc(tm['name'])}!</b>\n"
+            f"🧢 Captain / VC: choose what to do first ({TOSS_SECS}s).")
+    return text, kb([[btn("🏏 Bat first", f"tour:tc:{t['id']}:{m['no']}:bat"),
+                      btn("🎯 Bowl first", f"tour:tc:{t['id']}:{m['no']}:bowl")]])
+
+
+async def _do_toss(ctx, t, m):
+    try:
+        pk = PICK.get((t["id"], m["no"]))
+        if not pk:
+            return
+        a, b = t["teams"][m["a"]], t["teams"][m["b"]]
+        flip = await B.say(ctx, m["venue"], f"🪙 <b>TOSS TIME</b>\n🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n"
+                           "The bot is flipping the coin…")
+        pk.setdefault("msgs", []).append(flip.message_id)
+        await asyncio.sleep(2)
+        pk["toss_winner"] = random.choice(("a", "b"))
+        pk["stage"] = "toss_choice"
+        text, markup = _toss_view(t, m, pk)
+        sent = await B.say(ctx, m["venue"], text, markup)
+        pk["msgs"].append(sent.message_id)
+        ctx.job_queue.run_once(_toss_timeout, TOSS_SECS, data=(t["id"], m["no"]), name=_tc_job(t["id"], m["no"]))
+    except Exception as e:
+        print("[tournament] toss failed:", repr(e))
+        await _tell(ctx, t, f"⚠️ <b>M{m['no']}</b>: the toss failed ({esc(str(e)[:80])}).")
+
+
+async def _finish_toss(ctx, t, m, pk, elect, auto=False):
+    w = pk["toss_winner"]
+    other = "b" if w == "a" else "a"
+    bat_first = w if elect == "bat" else other
+    m["toss"] = {"winner": w, "elect": elect, "bat_first": bat_first}
+    m["lineup_ts"] = time.time()  # the watchdog counts the XI picking from here
+    _save()
+    for j in ctx.job_queue.get_jobs_by_name(_tc_job(t["id"], m["no"])):
+        j.schedule_removal()
+    wn = t["teams"][m[w]]["name"]
+    pk["stage"] = "xi"
+    await B.say(ctx, m["venue"], f"🪙 <b>{esc(wn)}</b> won the toss and {'was put to' if auto else 'chose to'} "
+                f"<b>{'bat' if elect == 'bat' else 'bowl'}</b> first.\n"
+                f"🏏 <b>{esc(t['teams'][m[bat_first]]['name'])}</b> will bat first.\n📝 Now the Playing XI selection…")
     await _next_pick(ctx, t, m)
+
+
+async def _toss_cb(q, ctx, p):
+    tid, no, elect = p[2], int(p[3]), p[4]
+    t = _tour(tid)
+    m = _match(t, no) if t else None
+    pk = PICK.get((int(tid), no))
+    if not t or not m or not pk or m["status"] != "lineup" or pk.get("stage") != "toss_choice":
+        await q.answer("This toss is closed.", show_alert=True)
+        return
+    tm = t["teams"][m[pk["toss_winner"]]]
+    if q.from_user.id not in (tm["cap"], tm["vc"]):
+        await q.answer("Only the toss winner's captain or vice captain can choose.", show_alert=True)
+        return
+    pk["stage"] = "toss_done"  # claimed: a second tap (or the timeout) does nothing
+    await q.answer("Done ✅")
+    try:
+        await q.message.edit_reply_markup(reply_markup=None)
+    except TelegramError:
+        pass
+    await _finish_toss(ctx, t, m, pk, "bat" if elect == "bat" else "bowl")
+
+
+async def _toss_timeout(ctx):
+    tid, no = ctx.job.data
+    t = _tour(tid)
+    m = _match(t, no) if t else None
+    pk = PICK.get((tid, no))
+    if not m or not pk or m["status"] != "lineup" or pk.get("stage") != "toss_choice":
+        return
+    await _finish_toss(ctx, t, m, pk, random.choice(("bat", "bowl")), auto=True)
 
 
 async def _next_pick(ctx, t, m):
@@ -2898,7 +3092,7 @@ def _after_text(t, m):
 
 async def _award(ctx, t, m, winner, res_text, why, chats):
     """Gives a match to one team without it being played (walkover / free win) and announces it."""
-    PICK.pop((t["id"], m["no"]), None)
+    _clear_pick(ctx, t, m)
     for sd in ("a", "b"):
         for j in ctx.job_queue.get_jobs_by_name(_pick_job(t["id"], m["no"], sd)):
             j.schedule_removal()
@@ -2916,8 +3110,11 @@ async def _award(ctx, t, m, winner, res_text, why, chats):
 
 
 def _clear_pick(ctx, t, m):
-    """Cancel the Playing-XI picker of a match that is being decided without being played."""
+    """Cancel the presence check / toss / Playing-XI picker of a match that is being decided without being played."""
     PICK.pop((t["id"], m["no"]), None)
+    for name in (_pc_job(t["id"], m["no"]), _tc_job(t["id"], m["no"])):
+        for j in ctx.job_queue.get_jobs_by_name(name):
+            j.schedule_removal()
     for sd in ("a", "b"):
         for j in ctx.job_queue.get_jobs_by_name(_pick_job(t["id"], m["no"], sd)):
             j.schedule_removal()
@@ -3035,8 +3232,6 @@ async def _start_engine(ctx, t, m):
             p.dm_ok = ok
     failed = [p for _u, p in players if not p.dm_ok]
     a, b = t["teams"][m["a"]], t["teams"][m["b"]]
-    for icon, tm_ in (("🔴", t["teams"][m["a"]]), ("🔵", t["teams"][m["b"]])):
-        await _send_logo(ctx, chat, tm_, f"{icon} <b>{esc(tm_['name'])}</b> <code>{esc(tm_['code'])}</code>")
     await _banner(ctx, chat, "tour_start", f"🏟 <b>{fancy('MATCH ' + str(no))}</b> · {esc(t['teams'][m['a']]['name'])} 🆚 {esc(t['teams'][m['b']]['name'])}")
     text = (locked_text + f"🔴 Team A = <b>{esc(a['name'])}</b>  ·  🔵 Team B = <b>{esc(b['name'])}</b>\n"
             + ("🏏 TEST MATCH · 2 innings a side · no over limit" if g.test else f"🎯 {g.overs} over(s) a side"))
@@ -3056,6 +3251,12 @@ async def _start_engine(ctx, t, m):
     if chat != t["home"]:
         await B.say(ctx, t["home"], f"▶️ <b>M{no}</b> {esc(a['name'])} vs {esc(b['name'])} has started in "
                     f"<b>{esc(title or _vtitle(t, chat))}</b>.")
+    # The toss was already done before the XI picker (bot toss, winner chose bat / bowl).
+    # bot.py's begin_toss should read g.toss_preset and skip its own coin flip (see the note in the reply).
+    tz = m.get("toss")
+    if tz:
+        g.toss_preset = {"winner": tz["winner"].upper(), "elect": tz["elect"],
+                         "bat_first": tz["bat_first"].upper()}
     await B.begin_toss(ctx, g)
 
 
@@ -3174,17 +3375,17 @@ def _is_lead(tm, uid):
 
 def _here(update):
     chat = update.effective_chat.id
-    return sorted((t for t in DB["items"].values()
-                   if chat == t["home"] or any(v["id"] == chat for v in t["venues"])),
+    return sorted((t for t in DB["items"].values() if not t.get("dummy")
+                   and (chat == t["home"] or any(v["id"] == chat for v in t["venues"]))),
                   key=lambda t: -t["id"])
 
 
 def _candidates(update):
     uid, here = update.effective_user.id, _here(update)
     seen = {t["id"] for t in here}
-    mine = [t for t in DB["items"].values() if t["id"] not in seen and _can_edit(t, uid)]
+    mine = [t for t in DB["items"].values() if t["id"] not in seen and not t.get("dummy") and _can_edit(t, uid)]
     seen |= {t["id"] for t in mine}
-    return here + mine + [t for t in DB["items"].values() if t["id"] not in seen]
+    return here + mine + [t for t in DB["items"].values() if t["id"] not in seen and not t.get("dummy")]
 
 
 def _locate(update, args):
@@ -6201,6 +6402,66 @@ async def on_finish(ctx, g, winner, inn):
         await _progress_playoffs(ctx, t, m)
 
 
+# ------------------------------------------------------------------ /dummytourmatch
+async def dummytourmatch_cmd(update, ctx):
+    """/dummytourmatch [@Captain1] [@Captain2] - a throw-away tournament match to test the flow
+    (presence check -> toss -> XI -> play). It starts 5 minutes from now in THIS group and leaves no trace afterwards."""
+    msg, user, chat = update.message, update.effective_user, update.effective_chat
+    usage = ("🧪 <b>Dummy tournament match</b>\n<code>/dummytourmatch [@Captain1] [@Captain2]</code>\n"
+             "Starts in 5 minutes in this group. Each captain must press their team's button to confirm presence.")
+    if not (_is_sudo(user.id) or any(_is_host(tt, user.id) for tt in DB["items"].values())):
+        await msg.reply_text("Only a tournament host, a sudo user or the owner can start a dummy match.")
+        return
+    text, found, errs = msg.text or "", [], []
+    for e in msg.entities or []:
+        if e.type == "text_mention" and e.user:
+            found.append((e.offset, e.user.id, e.user.full_name))
+        elif e.type == "mention":
+            tok = msg.parse_entity(e).lstrip("@").lower()
+            hit = B.known_unames.get(tok)
+            if hit:
+                found.append((e.offset, hit[0], hit[1]))
+            else:
+                errs.append(f"@{tok} hasn't messaged the bot yet")
+    found.sort()
+    caps = []
+    for _o, uid, nm_ in found:
+        if uid not in [c[0] for c in caps]:
+            caps.append((uid, nm_))
+    if errs or len(caps) != 2:
+        await _reply(msg, ("❌ " + "\n❌ ".join(errs) + "\n\n" if errs else "") + usage)
+        return
+    if _venue_busy(None, chat.id):
+        await msg.reply_text("This group is busy with another game right now. Try again when it is free.")
+        return
+    if any(m_["venue"] == chat.id and m_["status"] in ("scheduled", "lineup", "live")
+           for tt in DB["items"].values() for m_ in tt["matches"]):
+        await msg.reply_text("A tournament match is already scheduled or running in this group.")
+        return
+    DB["seq"] += 1
+    tid = DB["seq"]
+    teams = {}
+    for i, ((uid, nm_), tname, code) in enumerate(zip(caps, ("Dummy Team A", "Dummy Team B"), ("DA", "DB")), 1):
+        players = [{"uid": uid, "name": nm_}] + [
+            {"uid": -(tid * 100 + i * 10 + k), "name": f"Dummy {code} Player {k}", "ghost": True} for k in range(1, 6)]
+        teams[str(i)] = {"id": str(i), "name": tname, "code": code, "cap": uid, "vc": uid,
+                         "players": players, "group": "A"}
+    ts = time.time() + 300
+    rules = dict(DEFAULT_RULES, overs=2, playing=3, pick_secs=300)
+    t = {"id": tid, "name": "Dummy Tour", "host_id": user.id, "host_name": user.full_name, "home": chat.id,
+         "rules": rules, "venues": [{"id": chat.id, "title": chat.title or "This group"}], "teams": teams,
+         "groups": {"A": ["1", "2"]}, "phase": "group", "n": 2, "ngroups": 1, "dummy": True,
+         "matches": [{"no": 1, "group": "A", "round": 1, "a": "1", "b": "2", "ts": ts, "venue": chat.id,
+                      "status": "scheduled", "res": None, "stage": "group"}]}
+    DB["items"][str(tid)] = t
+    _save()
+    await _reply(msg, head("🧪 DUMMY TOUR MATCH") +
+                 f"🔴 <b>{B.link(caps[0][0], caps[0][1])}</b> (Dummy Team A)\n🔵 <b>{B.link(caps[1][0], caps[1][1])}</b> (Dummy Team B)\n"
+                 f"{B.LINE}\n⏰ Starts in <b>5 minutes</b> · 🏏 2 overs · 3 players a side\n"
+                 "Flow: presence buttons → toss → XI selection.\n"
+                 "This group is reserved for the test until it ends.")
+
+
 # ------------------------------------------------------------------ /setteamlogo
 async def squadlogo_cmd(update, ctx):
     """/setteamlogo [Squad_Code] - logo of a TOURNAMENT team: reply to a photo/GIF, or send the picture with this as its caption."""
@@ -6269,4 +6530,6 @@ async def removesquadlogo_cmd(update, ctx):
 # jobs and the engine call these directly, so they are marked here (last lines of the module on purpose)
 tick = _tour_fmt(tick)
 _xi_timeout = _tour_fmt(_xi_timeout)
+_presence_timeout = _tour_fmt(_presence_timeout)
+_toss_timeout = _tour_fmt(_toss_timeout)
 on_finish = _tour_fmt(on_finish)
