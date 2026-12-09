@@ -13,7 +13,9 @@ Team matches only.  Flow:
   Teams: /addteam /addcap /addvc /addsquad /removesquad /rmsquad /syncsquad /setsquadsize /squadcap /squadvc /setteamlogo /removesquadlogo /changecap /tourteams /squad
   Stats: /tourrecords /orangecap /purplecap /mvprace
   Stat fixes (host): /addtourruns [runs] and /addtourwicket [wickets] (reply to / @mention the player; negative numbers take stats away)
-  Stages: group -> /endgroupstage -> (Super N) -> /startplayoffs -> Qualifier 1 / Eliminator / Qualifier 2 / Final
+  Stages: group -> /endgroupstage -> (Super N: one group, or 2-4 groups with their own points tables)
+          -> /startplayoffs -> Qualifier 1 / Eliminator / Qualifier 2 / Final
+  /resetsuperstage (host) throws the Super stage away and goes back to the group stage, so /endgroupstage can be done again
   When a match's time arrives the bot opens the Playing-XI picker for the captain and vice
   captain of both teams, then hands the match to the normal Team engine in bot.py (toss -> play).
 
@@ -235,7 +237,8 @@ def register(app):
                      ("purplecap", purplecap_cmd), ("mvprace", mvprace_cmd),
                      ("addtourruns", addtourruns_cmd), ("addtourwicket", addtourwicket_cmd),
                      ("addtourwickets", addtourwicket_cmd),
-                     ("endgroupstage", endgroupstage_cmd), ("startplayoffs", startplayoffs_cmd)):
+                     ("endgroupstage", endgroupstage_cmd), ("startplayoffs", startplayoffs_cmd),
+                     ("resetsuperstage", resetsuperstage_cmd)):
         app.add_handler(CommandHandler(name, fn))
     # match-time lock: runs before every other handler (group -1)
     app.add_handler(CommandHandler("squadsize", _squadsize_hook, filters=filters.ChatType.GROUPS), group=-2)
@@ -625,7 +628,7 @@ def ranked(t, tids, stage="group"):
 def table_text(t, stage="group", only=None):
     out = []
     if stage == "super":
-        groups = {"SUPER": t.get("super", {}).get("teams", [])}
+        groups = _super_groups(t)
     else:
         groups = t["groups"]
     for gname, tids in groups.items():
@@ -635,9 +638,59 @@ def table_text(t, stage="group", only=None):
         for r in ranked(t, tids, stage):
             lines.append(f"{t['teams'][r['tid']]['name'][:12]:<12}{r['p']:>2}{r['w']:>3}{r['l']:>3}"
                          f"{r['t']:>3}{r['pts']:>4}{r['nrr']:>+7.2f}")
-        title = f"SUPER {len(tids)}" if stage == "super" else f"GROUP {gname}"
+        title = _sg_title(t, gname, tids) if stage == "super" else f"GROUP {gname}"
         out.append(f"<b>{title}</b>\n<pre>{esc(chr(10).join(lines))}</pre>")
     return "\n".join(out)
+
+
+def _super_groups(t):
+    """{name: [team ids]} of the Super stage: 'S1', 'S2'... when it was split, one 'S' group otherwise."""
+    sp = t.get("super") or {}
+    return sp.get("groups") or ({"S": sp["teams"]} if sp.get("teams") else {})
+
+
+def _sg_title(t, gname, tids):
+    if len(_super_groups(t)) <= 1:
+        return f"SUPER {len(tids)}"
+    return f"SUPER {len(t['super']['teams'])} · GROUP {str(gname).lstrip('S') or gname}"
+
+
+def _split_super(ids, n):
+    """Snake draft of the seeded qualifiers into n Super groups (1st -> G1, 2nd -> G2, ... 2n-th -> G1 ...)."""
+    names = [f"S{i + 1}" for i in range(n)]
+    groups = {g: [] for g in names}
+    for idx, tid in enumerate(ids):
+        r, c = divmod(idx, n)
+        groups[names[c if r % 2 == 0 else n - 1 - c]].append(tid)
+    return groups
+
+
+def _super_adv(t):
+    """How many teams of EACH Super group are sure to reach the playoffs (4 for a single group)."""
+    n = len(_super_groups(t))
+    return 4 if n <= 1 else max(1, 4 // n)
+
+
+def _super_seeds(t):
+    """The 4 playoff teams: best places first (all group winners, then runners-up ...), ties by points / NRR."""
+    cand = []
+    for tids in _super_groups(t).values():
+        for pos, r in enumerate(ranked(t, tids, "super")):
+            cand.append((pos, -r["pts"], -r["nrr"], -r["w"], r["tid"]))
+    cand.sort()
+    return [c[4] for c in cand[:4]]
+
+
+def _super_done_text(t):
+    n, ng = len(t["super"]["teams"]), len(_super_groups(t))
+    host = B.link(t["host_id"], t["host_name"])
+    if ng <= 1:
+        rule = "(the top 4 go through)"
+    elif 4 % ng:
+        rule = "(every group winner + the best of the rest go through)"
+    else:
+        rule = f"(the top {4 // ng} of each group go through)"
+    return f"\n{B.LINE}\n⚡ <b>Super {n} complete!</b>\n👑 {host}: send <b>/startplayoffs</b> {rule}."
 
 
 def table_all(t):
@@ -655,7 +708,8 @@ def mtitle(m):
     if s == "playoff":
         return PO_LABEL.get(m.get("key"), "PLAYOFF")
     if s == "super":
-        return "SUPER STAGE"
+        g = str(m.get("group", "S"))
+        return "SUPER STAGE" if g == "S" else f"SUPER STAGE · GROUP {g.lstrip('S') or g}"
     return f"GROUP {m['group']}"
 
 
@@ -668,7 +722,9 @@ def mline(t, m):
     a, b = _tname(t, m["a"]), _tname(t, m["b"])
     when = fmt_ts(m["ts"], t["rules"]["tz"]) if m.get("ts") else "no time"
     where = _vtitle(t, m["venue"]) if m.get("venue") else "no venue"
-    tag = f" · <i>{mtitle(m).title()}</i>" if m.get("stage") == "playoff" else ""
+    tag = (f" · <i>{mtitle(m).title()}</i>" if m.get("stage") == "playoff"
+           else f" · <i>Super G{str(m['group']).lstrip('S')}</i>"
+           if m.get("stage") == "super" and str(m.get("group", "S")) != "S" else "")
     dot = (GROUP_DOT.get(str(m.get("group")), "🔹") + " ") if m.get("stage", "group") == "group" else ""
     s = f"{STATUS_ICON[m['status']]} {dot}<b>M{m['no']}</b>{tag} · <b>{esc(a)}</b> vs <b>{esc(b)}</b>"
     if m["status"] == "done" and m.get("res"):
@@ -1193,7 +1249,9 @@ def screen_panel(t):
     r = t["rules"]
     phase = t.get("phase", "group")
     stage = {"setup": f"Team setup ({len(t['teams'])}/{t.get('n', len(t['teams']))} teams)",
-             "group": "Group stage", "super": f"Super {len(t.get('super', {}).get('teams', []))}",
+             "group": "Group stage",
+             "super": (f"Super {len(t.get('super', {}).get('teams', []))}" +
+                       (f" · {len(_super_groups(t))} groups" if len(_super_groups(t)) > 1 else "")),
              "playoffs": "Playoffs", "done": "Completed"}[phase]
     text = (head(f"🏆 {esc(t['name']).upper()}") +
             f"📍 Stage: <b>{stage}</b>\n"
@@ -1584,6 +1642,28 @@ async def tour_cb(update, ctx):
                          "<b>not scheduled</b>.\nThe points table no longer counts the free win.\n"
                          "Set a new date, time & venue in /hpanel → Schedule.")
         return
+    if act == "rss":  # /resetsuperstage confirmation (host / sudo / owner)
+        t_ss = _tour(p[2]) if len(p) > 3 else None
+        if not t_ss:
+            await q.answer("Tournament not found", show_alert=True); return
+        if not _can_edit(t_ss, uid):
+            await q.answer("Only the host, a sudo user or the owner can do this.", show_alert=True); return
+        if p[3] == "x":
+            await q.answer("Cancelled")
+            await B.edit_any(q.message, "❌ Cancelled — the Super stage is unchanged.")
+            return
+        if t_ss.get("phase") != "super":
+            await q.answer("There is no Super stage to reset.", show_alert=True)
+            await B.edit_any(q.message, "❌ There is no Super stage to reset (it was already reset or the playoffs started).")
+            return
+        n = await _reset_super(ctx, t_ss)
+        await q.answer("Reset")
+        await B.edit_any(q.message, head("↩️ SUPER STAGE RESET") +
+                         f"🗑 <b>{n}</b> Super match(es) removed, the Super points tables are gone.\n"
+                         "🏁 You are back in the <b>group stage</b> (the group results are untouched).\n"
+                         f"👑 {B.link(t_ss['host_id'], t_ss['host_name'])}: send <b>/endgroupstage</b> to choose "
+                         "the qualifiers again.")
+        return
     if act == "cs":  # /clearallschedule confirmation (host / sudo / owner)
         t_cs = _tour(p[2]) if len(p) > 3 else None
         if not t_cs:
@@ -1932,15 +2012,35 @@ async def tour_cb(update, ctx):
             return
         await q.answer()
         n = int(p[3])
+        go = f"tour:esg:{i}:{n}" if len(_qualifiers(t, n)) > 4 else f"tour:eqy:{i}:{n}"
         await B.edit_any(q.message, head("🏁 END GROUP STAGE") + _qual_text(t, n),
-                         kb([[btn("✅ Confirm", f"tour:eqy:{i}:{n}"), btn("⬅️ Back", f"tour:egs:{i}")]]))
+                         kb([[btn("✅ Confirm", go), btn("⬅️ Back", f"tour:egs:{i}")]]))
+    elif act == "esg":  # Super stage: one group or several
+        if not _group_stage_over(t):
+            await q.answer("The group stage isn't over.", show_alert=True)
+            return
+        await q.answer()
+        n = int(p[3])
+        total = len(_qualifiers(t, n))
+        rows = [[btn(f"1 group · all {total} teams", f"tour:eqy:{i}:{n}:1")]]
+        for g in range(2, min(4, total // 2) + 1):
+            sizes = sorted((len(x) for x in _split_super(list(range(total)), g).values()), reverse=True)
+            rows.append([btn(f"{g} groups · " + " + ".join(str(x) for x in sizes) + " teams",
+                             f"tour:eqy:{i}:{n}:{g}")])
+        rows.append([btn("⬅️ Back", f"tour:eq:{i}:{n}")])
+        await B.edit_any(q.message, head(f"⚡ SUPER {total}") +
+                         f"<b>{total}</b> teams go through.\nPlay the Super stage as one group, or split it into groups?\n" +
+                         quote("Every group is a round robin with its own fresh points table. Teams are spread by their "
+                               "group-stage rank. The best teams of the Super stage go to the Playoffs."),
+                         kb(rows))
     elif act == "eqy":
         if not _group_stage_over(t):
             await q.answer("The group stage isn't over (or was already ended).", show_alert=True)
             return
         await q.answer("Done ✅")
-        await B.edit_any(q.message, head("🏁 GROUP STAGE ENDED") + _qual_text(t, int(p[3])))
-        await _do_qualify(ctx, t, int(p[3]))
+        ng = _valid_ng(len(_qualifiers(t, int(p[3]))), int(p[4]) if len(p) > 4 else 1)
+        await B.edit_any(q.message, head("🏁 GROUP STAGE ENDED") + _qual_text(t, int(p[3]), ng))
+        await _do_qualify(ctx, t, int(p[3]), ng)
     elif act == "x":
         if t.get("phase") != "done":
             await q.answer("Only an ended tournament can be deleted. End it first with /endtour.", show_alert=True)
@@ -2787,13 +2887,12 @@ def _after_text(t, m):
     if stage == "group":
         text += f"📊 <b>GROUP {m['group']}</b>\n" + table_text(t, "group", only=m["group"])
     elif stage == "super":
-        text += table_text(t, "super")
+        text += table_text(t, "super", only=str(m.get("group", "S")))
     if stage == "group" and _group_stage_over(t):
         text += (f"\n{B.LINE}\n🏆 <b>Group stage complete!</b>\n" + table_all(t) +
                  f"\n👑 {B.link(t['host_id'], t['host_name'])}: send <b>/endgroupstage</b> to choose who qualifies.")
     elif stage == "super" and all(x["status"] == "done" for x in t["matches"] if x.get("stage") == "super"):
-        text += (f"\n{B.LINE}\n⚡ <b>Super {len(t['super']['teams'])} complete!</b>\n" +
-                 f"👑 {B.link(t['host_id'], t['host_name'])}: send <b>/startplayoffs</b> (the top 4 go through).")
+        text += _super_done_text(t)
     return text
 
 
@@ -3982,7 +4081,7 @@ def _qual_count(t, size):
 def table_fancy(t, stage="group", only=None):
     """Points table with rank, team (code), P/W/L/Points, last-5 form and net run rate."""
     if stage == "super":
-        groups = {"SUPER": t.get("super", {}).get("teams", [])}
+        groups = _super_groups(t)
     else:
         groups = t["groups"]
     out = []
@@ -3990,8 +4089,8 @@ def table_fancy(t, stage="group", only=None):
         if only is not None and str(gname) != str(only):
             continue
         dot = GROUP_DOT.get(str(gname), "🔹") if stage != "super" else "⚡"
-        title = f"SUPER {len(tids)}" if stage == "super" else f"GROUP {esc(gname)}"
-        qn = 4 if stage == "super" else _qual_count(t, len(tids))
+        title = _sg_title(t, gname, tids) if stage == "super" else f"GROUP {esc(gname)}"
+        qn = _super_adv(t) if stage == "super" else _qual_count(t, len(tids))
         lines = [f"{dot} <b>{title}</b>"]
         for pos, r in enumerate(ranked(t, tids, stage), 1):
             tm = t["teams"][r["tid"]]
@@ -4007,7 +4106,7 @@ def table_fancy(t, stage="group", only=None):
 def _pt_pages(t):
     pages = [("group", g) for g in t["groups"]]
     if t.get("super"):
-        pages.append(("super", None))
+        pages += [("super", g) for g in _super_groups(t)]
     return pages
 
 
@@ -4016,16 +4115,17 @@ def _pt_screen(t, idx=0):
     pages = _pt_pages(t)
     idx = max(0, min(idx, len(pages) - 1))
     stage, g = pages[idx]
-    body = table_fancy(t, "super") if stage == "super" else table_fancy(t, "group", only=g)
+    body = table_fancy(t, "super", only=g) if stage == "super" else table_fancy(t, "group", only=g)
     text = (f"📊 <b>{fancy('POINTS TABLE')}</b> · {esc(t['name'])}\n{B.LINE}\n{body}\n\n" +
             quote("🏅 qualifying places · Form = last 5 results"))
     markup = None
     if len(pages) > 1:
-        row = []
+        row, many = [], len(_super_groups(t)) > 1
         for i, (st, gg) in enumerate(pages):
-            label = "⚡ Super" if st == "super" else f"{GROUP_DOT.get(str(gg), '🔹')} Group {gg}"
+            label = (f"⚡ Super {str(gg).lstrip('S')}" if many else "⚡ Super") if st == "super" \
+                else f"{GROUP_DOT.get(str(gg), '🔹')} Group {gg}"
             row.append(btn(f"【{label}】" if i == idx else label, f"tour:pt:{t['id']}:{i}"))
-        markup = kb([row])
+        markup = kb([row[i:i + 4] for i in range(0, len(row), 4)])
     return text, markup
 
 
@@ -5282,9 +5382,10 @@ def _qualifiers(t, q):
     return [r["tid"] for _, r in qual]
 
 
-def _qual_text(t, q):
+def _qual_text(t, q, ng=1):
     ids = _qualifiers(t, q)
-    nxt = "the <b>Playoffs</b>" if len(ids) == 4 else f"<b>Super {len(ids)}</b>"
+    nxt = ("the <b>Playoffs</b>" if len(ids) == 4 else f"<b>Super {len(ids)}</b>" +
+           (f" in <b>{ng} groups</b>" if ng > 1 else ""))
     return (f"Top <b>{q}</b> from each group → <b>{len(ids)}</b> teams → {nxt}\n\n" +
             "\n".join(f"{i}. {esc(_tname(t, x))} <code>{esc(t['teams'][x]['code'])}</code>"
                       for i, x in enumerate(ids, 1)))
@@ -5323,23 +5424,40 @@ def _add_match(t, key, a, b):
     return m
 
 
-async def _do_qualify(ctx, t, q):
+def _valid_ng(total, ng):
+    return ng if 2 <= ng <= min(4, total // 2) else 1
+
+
+async def _do_qualify(ctx, t, q, ng=1):
     ids = _qualifiers(t, q)
     t["qual_per_group"] = q
     if len(ids) == 4:
         await _start_playoffs(ctx, t, ids)
         return
+    ng = _valid_ng(len(ids), ng)
+    sgroups = _split_super(ids, ng) if ng > 1 else {"S": ids}
     t["phase"], t["super"] = "super", {"teams": ids, "q": q}
-    t["matches"] += build_matches({"S": ids}, start_no=len(t["matches"]), stage="super")
+    if ng > 1:
+        t["super"]["groups"] = sgroups
+    t["matches"] += build_matches(sgroups, start_no=len(t["matches"]), stage="super")
     _save()
     n_new = len(t["matches"]) - sum(1 for m in t["matches"] if m.get("stage", "group") == "group")
     await _banner(ctx, t["home"], "tour_super", f"⚡ <b>{fancy('SUPER ' + str(len(ids)))}</b> · {esc(t['name'])}")
-    await B.say_long(ctx, t["home"], head(f"⚡ SUPER {len(ids)}") +
-                     "\n".join(f"{i}. {esc(_tname(t, x))} <code>{esc(t['teams'][x]['code'])}</code>"
-                               for i, x in enumerate(ids, 1)) +
-                     f"\n{B.LINE}\n📅 <b>{n_new}</b> matches (everyone plays everyone once, fresh points table)\n"
+
+    def lines(tids):
+        return "\n".join(f"{i}. {esc(_tname(t, x))} <code>{esc(t['teams'][x]['code'])}</code>"
+                         for i, x in enumerate(tids, 1))
+    if ng > 1:
+        body = "\n\n".join(f"⚡ <b>SUPER GROUP {g.lstrip('S')}</b>\n{lines(tids)}" for g, tids in sgroups.items())
+        what = f"everyone plays everyone in their group, each group has its own fresh points table"
+    else:
+        body = lines(ids)
+        what = "everyone plays everyone once, fresh points table"
+    await B.say_long(ctx, t["home"], head(f"⚡ SUPER {len(ids)}" + (f" · {ng} GROUPS" if ng > 1 else "")) + body +
+                     f"\n{B.LINE}\n📅 <b>{n_new}</b> matches ({what})\n"
                      f"👑 {B.link(t['host_id'], t['host_name'])}: schedule them in /hpanel. "
-                     "When the Super stage ends, send <b>/startplayoffs</b>.")
+                     "When the Super stage ends, send <b>/startplayoffs</b>.\n"
+                     "↩️ Wrong choice? <b>/resetsuperstage</b> goes back to the group stage.")
 
 
 async def _start_playoffs(ctx, t, seeds):
@@ -5370,13 +5488,60 @@ async def startplayoffs_cmd(update, ctx):
                                  f"({', '.join('M' + str(m['no']) for m in left[:12])}"
                                  f"{'…' if len(left) > 12 else ''}).")
             return
-        seeds = [r["tid"] for r in ranked(t, t["super"]["teams"], "super")[:4]]
+        seeds = _super_seeds(t)
         await _start_playoffs(ctx, t, seeds)
         return
     await msg.reply_text({"group": "The group stage isn't ended yet. Use /endgroupstage first.",
                           "setup": "The teams aren't complete yet.",
                           "playoffs": "The playoffs have already started.",
                           "done": "This tournament is already complete."}.get(phase, "Nothing to start."))
+
+
+async def _reset_super(ctx, t):
+    """Throws the whole Super stage away (matches, results, bets) and goes back to the group stage."""
+    sm = [m for m in t["matches"] if m.get("stage") == "super"]
+    for m in sm:
+        if m["status"] in ("lineup", "live"):
+            await _cancel_running(ctx, t, m)  # stops it, nothing is counted
+        else:
+            _clear_pick(ctx, t, m)
+        _refund_bets(t, m)  # open stakes of unplayed Super matches go back to the bettors
+    t["matches"] = [m for m in t["matches"] if m.get("stage") != "super"]
+    t.pop("super", None)
+    t.pop("qual_per_group", None)
+    t["phase"] = "group"
+    _save()
+    return len(sm)
+
+
+async def resetsuperstage_cmd(update, ctx):
+    """/resetsuperstage - host / sudo: scrap the Super stage and go back to the group stage."""
+    msg = update.message
+    t, err = _staff_tour(update)
+    if err:
+        await msg.reply_text(err)
+        return
+    phase = t.get("phase")
+    if phase != "super":
+        await msg.reply_text({"group": "You are still in the group stage — there is no Super stage to reset.",
+                              "setup": "The teams aren't complete yet.",
+                              "playoffs": "The playoffs have already started, so the Super stage can't be reset any more."}
+                             .get(phase, "There is no Super stage to reset."))
+        return
+    sm = [m for m in t["matches"] if m.get("stage") == "super"]
+    done = sum(1 for m in sm if m["status"] == "done")
+    live = sum(1 for m in sm if m["status"] in ("lineup", "live"))
+    ng = len(_super_groups(t))
+    await _reply_kb(msg, head("↩️ RESET SUPER STAGE") +
+                    f"⚡ Super {len(t['super']['teams'])}" + (f" · {ng} groups" if ng > 1 else "") + "\n" +
+                    f"📅 Matches: <b>{len(sm)}</b> · played <b>{done}</b>" + (f" · running <b>{live}</b>" if live else "") + "\n\n" +
+                    "This <b>deletes every Super match with its result and points table</b> and takes you back to the "
+                    "<b>group stage</b>. The group results stay. Then send <b>/endgroupstage</b> again to pick the "
+                    "qualifiers (and the number of Super groups) once more.\n" +
+                    ("🛑 Matches that are running are stopped and not counted.\n" if live else "") +
+                    "⚠️ This can't be undone.",
+                    kb([[btn("↩️ Yes, reset it", f"tour:rss:{t['id']}:y")],
+                        [btn("❌ No", f"tour:rss:{t['id']}:x")]]))
 
 
 def _po_match(t, key):
@@ -5731,11 +5896,11 @@ def _save_lines(t):
     L.append(("t", ""))
     L.append(("s", "POINTS TABLE"))
     for stage in ("group", "super"):
-        groups = ({"SUPER": t.get("super", {}).get("teams", [])} if stage == "super" else t.get("groups", {}))
+        groups = (_super_groups(t) if stage == "super" else t.get("groups", {}))
         for gname, tids in groups.items():
             if not tids:
                 continue
-            L.append(("t", f"{'Super' if stage == 'super' else 'Group'} {gname}"))
+            L.append(("t", _sg_title(t, gname, tids).title() if stage == "super" else f"Group {gname}"))
             L.append(("m", f"{'Team':<16}{'P':>3}{'W':>3}{'L':>3}{'T':>3}{'Pts':>5}{'NRR':>8}"))
             for r in ranked(t, tids, stage):
                 L.append(("m", f"{t['teams'][r['tid']]['name'][:16]:<16}{r['p']:>3}{r['w']:>3}{r['l']:>3}{r['t']:>3}"
@@ -6020,16 +6185,14 @@ async def on_finish(ctx, g, winner, inn):
     if stage == "group":
         text += f"📊 <b>GROUP {m['group']}</b>\n" + table_text(t, "group", only=m["group"])
     elif stage == "super":
-        text += table_text(t, "super")
+        text += table_text(t, "super", only=str(m.get("group", "S")))
     else:
         text += f"🏅 Player of the Match: {esc(potm.name)}"
     if stage == "group" and _group_stage_over(t):
         text += (f"\n{B.LINE}\n🏆 <b>Group stage complete!</b>\n" + table_all(t) +
                  f"\n👑 {B.link(t['host_id'], t['host_name'])}: send <b>/endgroupstage</b> to choose who qualifies.")
     elif stage == "super" and all(x["status"] == "done" for x in t["matches"] if x.get("stage") == "super"):
-        text += (f"\n{B.LINE}\n⚡ <b>Super {len(t['super']['teams'])} complete!</b>\n" +
-                 f"👑 {B.link(t['host_id'], t['host_name'])}: send <b>/startplayoffs</b> "
-                 "(the top 4 go through).")
+        text += _super_done_text(t)
     await _banner(ctx, t["home"], "tour_result", f"🏁 <b>{fancy('MATCH ' + str(no) + ' RESULT')}</b>")
     await _send_summary_pic(ctx, t, m, res, card)  # the scorecard summary picture
     await B.say_long(ctx, t["home"], text)
