@@ -4594,7 +4594,7 @@ def squads_team(tid: str, i: int, extra=None):
             + ("\n".join(rows) or "   <i>no players</i>"))
     kb = Markup([[Btn("⬅ " + sc("tour squads"), callback_data=f"sq:T:{tid}" + (f":{extra}" if extra else "")),
                   *_close_row(extra)]])
-    return text, kb, t.get("logo") or ""
+    return text, kb, ""  # the auction shows no team logos
 
 
 async def send_squad(bot, chat_id: int, tid: str, i: int):

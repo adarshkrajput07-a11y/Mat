@@ -236,7 +236,7 @@ def register(app):
     for name, fn in (("addteam", addteam_cmd), ("addcap", addcap_cmd), ("addvc", addvc_cmd),
                      ("squadcap", squadcap_cmd), ("squadvc", squadvc_cmd), ("addsquad", addsquad_cmd), ("rmsquad", removesquad_cmd),
                      ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd), ("tourteams", tourteams_cmd),
-                     ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
+                     ("mysquad", mysquad_cmd), ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
                      ("purplecap", purplecap_cmd), ("mvprace", mvprace_cmd),
                      ("addtourruns", addtourruns_cmd), ("addtourwicket", addtourwicket_cmd),
                      ("addtourwickets", addtourwicket_cmd),
@@ -5231,6 +5231,30 @@ async def squad_cmd(update, ctx):
     if err:
         await _reply(msg, "I couldn't find that team. Use its exact name or code (see /toursquad).")
         return
+    await _send_squad(ctx, chat, t, tm)
+
+
+def _my_team(update):
+    """-> (tournament, the sender's team) from this venue (any tournament in a DM), or (None, None)."""
+    uid = update.effective_user.id
+    for t in (_here(update) if _in_group(update) else _candidates(update)):
+        _auto_sync(t)
+        tm = _team_of_uid(t, uid) or next((x for x in t["teams"].values() if _is_lead(x, uid)), None)
+        if tm:
+            return t, tm
+    return None, None
+
+
+async def mysquad_cmd(update, ctx):
+    """/mysquad - the squad of the sender's own team."""
+    t, tm = _my_team(update)
+    if not tm:
+        await update.message.reply_text("You are not in any team of this tournament.")
+        return
+    await _send_squad(ctx, update.effective_chat.id, t, tm)
+
+
+async def _send_squad(ctx, chat, t, tm):
     _auto_sync(t)
     await _live_names(ctx, tm)
     text = _squad_text(t, tm)
@@ -6514,9 +6538,13 @@ async def squadlogo_cmd(update, ctx):
     msg, user = update.message, update.effective_user
     words = (msg.text or msg.caption or "").split()[1:]
     usage = ("🖼 Sets the logo of a <b>tournament squad</b>.\n"
-             "Reply to the logo with <code>/setteamlogo [Squad_Code]</code>\n"
+             "Reply to the logo with <code>/squadlogo</code> (your team) or <code>/squadlogo [Squad_Code]</code>\n"
              "or send the picture with that as its caption.")
-    t, tm, _, err = _locate(update, words)
+    if words:
+        t, tm, _, err = _locate(update, words)
+    else:  # no code: the sender's own team
+        t, tm = _my_team(update)
+        err = None if tm else "You are not in any team of this tournament."
     if err:
         await _reply(msg, err + "\n\n" + usage)
         return
