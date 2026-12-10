@@ -3345,6 +3345,14 @@ def repeat_blocked(g, uid: int, val: int) -> bool:
 
 async def call_bowl(ctx, g: Game):
     await sweep(ctx, g.chat_id)
+    if not g.duel and g.spell_balls >= g.spell:
+        # Safety net: the spell is over but the bowler was never changed (e.g. _resolve failed half-way
+        # on a Telegram error and resolve() jumped straight here). Rotate now so one bowler can't keep going.
+        pick_bowler(g)
+        try:
+            await say(ctx, g.chat_id, f"🔔 <b>OVER COMPLETE</b>\n⚾ Next bowler: {nm(g.players[g.bowler_id])}")
+        except Exception:
+            pass
     g.state, g.bowl_value = "await_bowl", None
     bowler = g.players[g.bowler_id]
     dm_url = f"https://t.me/{ctx.bot.username}"  # no start param: just opens the DM

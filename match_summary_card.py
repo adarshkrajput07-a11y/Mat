@@ -390,52 +390,55 @@ def _summary_png_template(tour_name, match_no, teams, result, motm, label="TOUR 
     d = ImageDraw.Draw(img)
     CYAN = (38, 214, 255)
 
-    # "TOUR NAME : xxx" and "MATCH NO : #n" under the logo
-    f1 = _narrow(46)
-    lab = f"{label} : "
-    tn, f2 = _fit2(d, str(tour_name).upper(), _narrow, 46, 520, 22)
-    tot = d.textlength(lab, font=f1) + d.textlength(tn, font=f2)
-    x = 836 - tot / 2
-    _slanted(img, (x, 232), lab, f1, CYAN, "lm", 0.0, (0, 20, 60))
-    _slanted(img, (x + d.textlength(lab, font=f1), 232), tn, f2, WHITE, "lm", 0.0, (0, 20, 60))
+    # one line under the logo:  TOUR NAME : xxx  •  MATCH NO : #n     (dark text with a light edge, readable on the sky)
+    NAVY, MID = (8, 24, 88), (20, 78, 205)
     line2 = f"MATCH NO : #{match_no}" if match_no is not None else (sub or "")
+    parts = [(f"{label} : ", MID), (_clean(str(tour_name).upper(), _narrow(30)), NAVY)]
     if line2:
-        l2, f3 = _fit2(d, line2.upper(), _narrow, 38, 520, 20)
-        _slanted(img, (824, 268), l2, f3, WHITE, "mm", 0.0, (0, 20, 60))
+        parts += [("   \u2022   ", MID), (_clean(line2.upper(), _narrow(30)), NAVY)]
+    size = 36
+    while size > 20 and sum(d.textlength(t, font=_narrow(size)) for t, _ in parts) > 800:
+        size -= 2
+    tf = _narrow(size)
+    x = 836 - sum(d.textlength(t, font=tf) for t, _ in parts) / 2
+    for t, col in parts:
+        d.text((x, 259), t, font=tf, fill=col, anchor="lm", stroke_width=3, stroke_fill=(235, 246, 255))
+        x += d.textlength(t, font=tf)
 
-    # per block geometry: team name x/y/maxw, pill centre, row y, name x, runs-right, balls-left
+    # per block geometry (measured on the new 1672x941 template):
+    # team name x/y/maxw, overs-value centre, row y, name x, runs right edge, balls left, bowler name x, bowler value right edge
     geo = (
-        dict(nx=232, ny=311, nw=410, px=1442, rows=(372, 417, 462), lx=195, rr=722, bl=737, rx=878, rv=1517),
-        dict(nx=185, ny=555, nw=530, px=1432, rows=(616, 660, 705), lx=157, rr=735, bl=752, rx=878, rv=1520),
+        dict(nx=215, ny=312, nw=430, px=1460, py=315, rows=(380, 426, 469), lx=190, rr=715, bl=730, rx=875, rv=1535),
+        dict(nx=165, ny=563, nw=520, px=1460, py=566, rows=(625, 671, 715), lx=150, rr=715, bl=730, rx=875, rv=1535),
     )
     for tm, gm in zip(teams[:2], geo):
         nm, nf = _fit2(d, tm["name"].upper(), _narrow, 60, gm["nw"], 26)
         _slanted(img, (gm["nx"], gm["ny"]), nm, nf, WHITE, "lm", 0.0, (0, 10, 50),
                  grad=((255, 255, 255), (150, 190, 255)))
         ov = f"{tm['score']}-{tm['wkts']} ({_overs(tm['balls'])})"
-        ot, of = _fit2(d, ov, lambda s: _sans(s, 700), 42, 205, 22)
-        d.text((gm["px"], gm["ny"]), ot, font=of, fill=WHITE, anchor="mm")
+        ot, of = _fit2(d, ov, lambda s: _sans(s, 800), 42, 205, 22)
+        d.text((gm["px"], gm["py"]), ot, font=of, fill=WHITE, anchor="mm", stroke_width=1, stroke_fill=WHITE)
         bat, bowl = _top_bat(tm.get("bat", [])), _top_bowl(tm.get("bowl", []))
-        vf = _sans(35, 700)
+        vf = _sans(34, 800)
         for i in range(3):
             y = gm["rows"][i]
             if i < len(bat):
                 n, r, b = bat[i]
-                nt, nf2 = _fit2(d, n, lambda s: _sans(s, 700), 35, gm["rr"] - 75 - gm["lx"], 18)
-                d.text((gm["lx"], y), nt, font=nf2, fill=WHITE, anchor="lm")
-                d.text((gm["rr"], y), str(r), font=vf, fill=CYAN, anchor="rm")
-                d.text((gm["bl"], y), f"({b})", font=vf, fill=WHITE, anchor="lm")
+                nt, nf2 = _fit2(d, n, lambda s: _sans(s, 800), 34, gm["rr"] - 70 - gm["lx"], 18)
+                d.text((gm["lx"], y), nt, font=nf2, fill=WHITE, anchor="lm", stroke_width=1, stroke_fill=WHITE)
+                d.text((gm["rr"], y), str(r), font=vf, fill=CYAN, anchor="rm", stroke_width=1, stroke_fill=CYAN)
+                d.text((gm["bl"], y), f"({b})", font=vf, fill=WHITE, anchor="lm", stroke_width=1, stroke_fill=WHITE)
             if i < len(bowl):
                 n, w_, r = bowl[i]
                 val = f"{w_} - {r}"
-                nt, nf2 = _fit2(d, n, lambda s: _sans(s, 700), 35, gm["rv"] - gm["rx"] - d.textlength(val, font=vf) - 40, 18)
-                d.text((gm["rx"], y), nt, font=nf2, fill=WHITE, anchor="lm")
-                d.text((gm["rv"], y), val, font=vf, fill=WHITE, anchor="rm")
+                nt, nf2 = _fit2(d, n, lambda s: _sans(s, 800), 34, gm["rv"] - gm["rx"] - d.textlength(val, font=vf) - 30, 18)
+                d.text((gm["rx"], y), nt, font=nf2, fill=WHITE, anchor="lm", stroke_width=1, stroke_fill=WHITE)
+                d.text((gm["rv"], y), val, font=vf, fill=WHITE, anchor="rm", stroke_width=1, stroke_fill=WHITE)
 
-    rt, rf = _fit2(d, result, lambda s: _sans(s, 700), 40, 640, 22)
-    _slanted(img, (835, 779), rt, rf, WHITE, "mm", 0.2, (0, 0, 40))
-    mt, mf = _fit2(d, motm or "-", lambda s: _sans(s, 700), 50, 430, 24)
-    _slanted(img, (712, 873), mt, mf, WHITE, "lm", 0.2, (0, 0, 40))
+    rt, rf = _fit2(d, result, lambda s: _sans(s, 800), 40, 600, 22)
+    _slanted(img, (845, 786), rt, rf, WHITE, "mm", 0.2, (0, 0, 40))
+    mt, mf = _fit2(d, motm or "-", lambda s: _sans(s, 800), 50, 450, 24)
+    _slanted(img, (715, 871), mt, mf, WHITE, "lm", 0.2, (0, 0, 40))
 
     out = io.BytesIO()
     img.convert("RGB").save(out, format="PNG", optimize=True)

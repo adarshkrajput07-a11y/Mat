@@ -3274,7 +3274,7 @@ MEDALS = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
 
 
 def _code_for(t, name):
-    """Soul Strikers -> SS, Shadow Strikers -> SS1, a one-word name uses its first 3 letters."""
+    """Soul Strikers -> SS, Shadow Strikers -> SS2, a third one -> SS3 ...; a one-word name uses its first 3 letters."""
     words = re.findall(r"\w+", name)
     if len(words) > 1:
         base = "".join(w[0] for w in words)[:4].upper()
@@ -3283,7 +3283,7 @@ def _code_for(t, name):
     else:
         base = "T"
     used = {(x.get("code") or "").lower() for x in t["teams"].values()}
-    code, n = base, 0
+    code, n = base, 1  # first team keeps the plain code (PR); the next ones get PR2, PR3, ...
     while code.lower() in used:
         n += 1
         code = f"{base}{n}"
