@@ -278,6 +278,14 @@ def register(app):
     # inside a live tournament match /changecap is handled here; every other chat falls through to bot.py
     app.add_handler(CommandHandler("changecap", changecap_live,
                                    filters=filters.ChatType.GROUPS & _TourGame()))
+    # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
+    free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
+            _squadsize_hook, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live}
+    for _hs in app.handlers.values():
+        for _h in _hs:
+            if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
+                    and _h.callback is not on_text and _h.callback not in free):
+                _h.callback = _venue_only(_h.callback)
     for _hs in app.handlers.values():  # everything these handlers send is bold
         for _h in _hs:
             if id(_h) not in _before and hasattr(_h, "callback"):
@@ -2682,6 +2690,8 @@ def _tour_by_code(key, update):
     if len(hit) > 1:
         here = [tt for tt in hit if tt in _here(update)]
         hit = here if len(here) == 1 else hit
+    if _in_group(update):
+        hit = [tt for tt in hit if tt in _here(update)]
     if not hit:
         return None, f"I couldn't find a tournament called {key.upper()}. Use its initials, e.g. MCL."
     if len(hit) > 1:
@@ -3379,15 +3389,32 @@ def _is_lead(tm, uid):
     return uid in (tm.get("cap"), tm.get("vc"))
 
 
+def _in_group(update):
+    return update.effective_chat.type in ("group", "supergroup")
+
+
+def _venue_only(fn):
+    async def run(update, ctx):
+        if _in_group(update) and not _here(update):
+            if update.effective_message:
+                await update.effective_message.reply_text("🏟 This command works only in a tournament's venue group.")
+            return
+        return await fn(update, ctx)
+    return run
+
+
 def _here(update):
+    """Tournaments that use this chat as a venue: running ones first, newest first."""
     chat = update.effective_chat.id
     return sorted((t for t in DB["items"].values() if not t.get("dummy")
-                   and (chat == t["home"] or any(v["id"] == chat for v in t["venues"]))),
-                  key=lambda t: -t["id"])
+                   and any(v["id"] == chat for v in t["venues"])),
+                  key=lambda t: (t.get("phase") == "done", -t["id"]))
 
 
 def _candidates(update):
     uid, here = update.effective_user.id, _here(update)
+    if _in_group(update):
+        return here  # never reach into another venue's tournament
     seen = {t["id"] for t in here}
     mine = [t for t in DB["items"].values() if t["id"] not in seen and not t.get("dummy") and _can_edit(t, uid)]
     seen |= {t["id"] for t in mine}
@@ -3410,8 +3437,8 @@ def _locate(update, args):
 
 def _read_tour(update):
     here = _here(update)
-    if here:
-        return here[0]
+    if here or _in_group(update):
+        return here[0] if here else None
     allt = list(DB["items"].values())
     if len(allt) == 1:
         return allt[0]
