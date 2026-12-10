@@ -1142,8 +1142,9 @@ async def _parse_team(ctx, msg, used):
             hit = B.known_unames.get(tok.lower())
             if hit:
                 found.append((hit[0], hit[1]))
-            else:
-                errs.append(f"@{tok} hasn't messaged the bot yet")
+            else:  # never seen by the bot: still accepted, linked to the real account once the bot sees them
+                gp = _ghost("@" + tok)
+                found.append((gp["uid"], gp["name"]))
         for tok in re.findall(r"(?<![\w@])(\d{6,})(?!\w)", line):
             uid = int(tok)
             try:
@@ -1151,6 +1152,11 @@ async def _parse_team(ctx, msg, used):
             except TelegramError:
                 nm_ = f"Player {uid}"
             found.append((uid, nm_))
+        if not found:  # a plain name with no @ / id / tapped mention: add it as a placeholder player
+            plain = re.sub(r"^[\s\-\d.)•*]+", "", line).strip()[:30]
+            gp = _ghost(plain) if plain else None
+            if gp:
+                found.append((gp["uid"], gp["name"]))
         for uid, nm_ in found:
             if uid in seen:
                 errs.append(f"{nm_} is listed twice")
@@ -1158,7 +1164,7 @@ async def _parse_team(ctx, msg, used):
                 errs.append(f"{nm_} is already in {used[uid]}")
             else:
                 seen.add(uid)
-                players.append({"uid": uid, "name": nm_})
+                players.append({"uid": uid, "name": nm_, **({"ghost": True} if uid < 0 else {})})
     if not errs and len(players) < B.MIN_TEAM:
         errs.append(f"A team needs at least {B.MIN_TEAM} players.")
     if errs:
@@ -3455,8 +3461,10 @@ def _pool_find(pool, key):
     return next((p for p in pool if str(p["name"]).strip().lstrip("@").lower() == key), None)
 
 
-async def _players_from(ctx, msg, rest, pool=None):
-    """Who the command points at: reply > tapped mentions > @username / numeric id > exact name."""
+async def _players_from(ctx, msg, rest, pool=None, ghost=False):
+    """Who the command points at: reply > tapped mentions > @username / numeric id > exact name.
+    ghost=True: a @username / name the bot has never seen is still accepted (as a placeholder player that is
+    linked to the real account automatically once the bot sees them) instead of being refused."""
     found, errs, seen, names = [], [], set(), []
 
     def add(uid, name):
@@ -3478,6 +3486,9 @@ async def _players_from(ctx, msg, rest, pool=None):
                 add(pl["uid"], pl["name"])
             elif hit:
                 add(hit[0], hit[1])
+            elif ghost and _ghost(tok):
+                gp = _ghost(tok)
+                add(gp["uid"], gp["name"])
             else:
                 errs.append(f"{esc(tok)} hasn't messaged the bot yet. Reply to their message instead.")
         elif tok.isdigit() and len(tok) >= 6:
@@ -3505,9 +3516,17 @@ async def _players_from(ctx, msg, rest, pool=None):
             add(*hits[0])
         elif hits:
             errs.append(f"More than one player is called {esc(' '.join(names))}. Use @username or reply.")
+        elif ghost and _ghost(" ".join(names)):
+            gp = _ghost(" ".join(names))
+            add(gp["uid"], gp["name"])
         else:
             errs.append(f"I don't know a player called {esc(' '.join(names))}. Use @username or reply.")
     return found, errs
+
+
+def _lk(uid, name):
+    """Tappable name for a real player; plain bold name for a placeholder (negative id) player."""
+    return B.link(uid, name) if uid > 0 else f"<b>{esc(name)}</b>"
 
 
 async def _reply(msg, text):
@@ -3575,7 +3594,7 @@ async def _role_cmd(update, ctx, role, mode):
                              + (" or this team's captain" if mode == "change" else "")
                              + f" can change the {cmd}.")
         return
-    players, errs = await _players_from(ctx, msg, rest, tm["players"])
+    players, errs = await _players_from(ctx, msg, rest, tm["players"], ghost=True)
     if not players:
         await _reply(msg, "\n".join(errs + [usage]))
         return
@@ -3613,7 +3632,7 @@ async def _role_cmd(update, ctx, role, mode):
     _save()
     live = " For the match in progress use /changecap." if busy else ""
     await _reply(msg, f"{'🎖' if role == 'cap' else '🎗'} <b>{cmd.upper()}</b> · {esc(tm['name'])} "
-                      f"<code>{esc(tm['code'])}</code>\n{B.link(uid, name)}{added}{swapped}{live}")
+                      f"<code>{esc(tm['code'])}</code>\n{_lk(uid, name)}{added}{swapped}{live}")
 
 
 async def addcap_cmd(update, ctx):
@@ -3745,14 +3764,14 @@ async def addsquad_cmd(update, ctx):
     if _team_busy(t, tm["id"]):
         await msg.reply_text("This team is in a match right now. Squad changes wait until it ends.")
         return
-    players, errs = await _players_from(ctx, msg, rest)
+    players, errs = await _players_from(ctx, msg, rest, ghost=True)
     if not players and not errs:
         await _reply(msg, usage)
         return
     out = [f"❌ {e}" for e in errs]
     for uid, name in players:
         e = _squad_add(t, tm, uid, name)
-        out.append(f"❌ {e}" if e else f"✅ {B.link(uid, name)} added")
+        out.append(f"❌ {e}" if e else f"✅ {_lk(uid, name)} added" + (" (hasn't started the bot yet - that is fine)" if uid < 0 else ""))
     _save()
     await _reply(msg, "\n".join(out) + f"\n\n👥 {esc(tm['name'])} <code>{esc(tm['code'])}</code> · "
                                        f"{len(tm['players'])} players")
