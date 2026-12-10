@@ -246,7 +246,7 @@ def register(app):
                      ("resetsuperstage", resetsuperstage_cmd)):
         app.add_handler(CommandHandler(name, fn))
     # match-time lock: runs before every other handler (group -1)
-    app.add_handler(CommandHandler("squadsize", _squadsize_hook, filters=filters.ChatType.GROUPS), group=-2)
+    app.add_handler(CommandHandler("squadsize", _squadsize_hook, filters=filters.ChatType.GROUPS), group=-100)
     app.add_handler(CommandHandler(["start", "1v1", "aimode"], _lock_cmd, filters=filters.ChatType.GROUPS), group=-1)
     app.add_handler(CommandHandler(["join", "joingame"], _lock_join_cmd, filters=filters.ChatType.GROUPS), group=-1)
     app.add_handler(CallbackQueryHandler(_lock_cb, pattern=r"^(mode:(solo|team)|auction:start|tour:new|t:again|again:.*)$"), group=-1)
@@ -282,7 +282,7 @@ def register(app):
                                    filters=filters.ChatType.GROUPS & _TourGame()))
     # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
-            _squadsize_hook, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd}
+            _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -419,6 +419,10 @@ def _tcode_show(t):
     if sum(1 for x in DB["items"].values() if not x.get("dummy") and _tcode(x) == code) > 1:
         return f"{code} · #{t['id']}"
     return code
+
+
+def _all_tours():
+    return [t for t in DB["items"].values() if not t.get("dummy")]
 
 
 def _match_tours(key, cands):
@@ -4971,9 +4975,12 @@ async def _squadsize_hook(update, ctx):
     key = " ".join(ctx.args[:-1]).strip()
     cands = _candidates(update)
     if key:
-        if _match_tours(key, cands):
-            await setsquadsize_cmd(update, ctx)
-            raise ApplicationHandlerStop
+        if _match_tours(key, _all_tours()):  # any tournament, whichever group this is sent in
+            try:
+                await setsquadsize_cmd(update, ctx)
+            except Exception:
+                logging.exception("[tournament] /squadsize failed")
+            raise ApplicationHandlerStop  # always keep the auction module from answering a tournament name
         return
     if len(cands) == 1:  # no name given: quietly copy the number to the only tournament of this group
         t, n = cands[0], int(ctx.args[-1])
@@ -4994,7 +5001,7 @@ async def setsquadsize_cmd(update, ctx):
     n, key = int(args[-1]), " ".join(args[:-1]).strip()
     cands = _candidates(update)
     if key:
-        hit = _match_tours(key, cands)
+        hit = _match_tours(key, cands) or _match_tours(key, _all_tours())
     else:
         here = _here(update)
         hit = here[:1] if here else (cands if len(cands) == 1 else [])
