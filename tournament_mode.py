@@ -5291,10 +5291,10 @@ async def _send_squad(ctx, chat, t, tm):
 
 
 def _teams_screen(t, back=False):
-    """One button per team of a tournament, all on one line; tapping it shows that squad in this same message."""
+    """One full-width button per team of a tournament, with its full name; tapping it shows that squad in this same message."""
     tag = "b" if back else "n"
-    buttons = [btn(f"👥 {tm['name'][:12]}", f"tsq:s:{t['id']}:{key}:{tag}") for key, tm in t["teams"].items()]
-    rows = [buttons[i:i + 8] for i in range(0, len(buttons), 8)]  # Telegram allows 8 buttons in a row
+    buttons = [btn(f"👥 {tm['name']}", f"tsq:s:{t['id']}:{key}:{tag}") for key, tm in t["teams"].items()]
+    rows = [[b] for b in buttons]  # one team per row, so long names stay readable
     if back:
         rows.append([btn("◀️ All tours", "tsq:list")])
     rows.append([btn("✖ Close", "tour:close")])
