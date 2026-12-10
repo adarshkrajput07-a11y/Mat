@@ -10,7 +10,7 @@ Team matches only.  Flow:
   /schedule scheduled matches, /fixtures matches still waiting for a slot (both paged)
   /hpanel   host panel: venues, date/time/venue per match, fixtures, points table, auto-schedule
   /edittour tournament rules: overs, playing XI size, mode, pick time, timezone, points, Test mode (2 innings a side)
-  Teams: /addteam /addcap /addvc /addsquad /removesquad /rmsquad /syncsquad /setsquadsize /squadcap /squadvc /setteamlogo /removesquadlogo /changecap /tourteams /squad
+  Teams: /addteam /addcap /addvc /addsquad /removesquad /rmsquad /syncsquad /setsquadsize /squadcap /squadvc /setteamlogo /removesquadlogo /changecap /squad
   Stats: /tourrecords /orangecap /purplecap /mvprace
   Stat fixes (host): /addtourruns [runs] and /addtourwicket [wickets] (reply to / @mention the player; negative numbers take stats away)
   Stages: group -> /endgroupstage -> (Super N: one group, or 2-4 groups with their own points tables)
@@ -230,12 +230,14 @@ def register(app):
     app.add_handler(CallbackQueryHandler(tour_cb, pattern=r"^tour:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & _Pending(), on_text))
     app.add_handler(CommandHandler("hpanel", hpanel_cmd))
+    app.add_handler(CommandHandler("tours", tours_cmd))
+    app.add_handler(CallbackQueryHandler(_tsq_cb, pattern=r"^tsq:"))
     app.add_handler(CommandHandler("tourhost", tourhost_cmd))
     app.add_handler(CommandHandler("edittour", edittour_cmd))
     app.add_handler(CommandHandler("gid", gid_cmd))
     for name, fn in (("addteam", addteam_cmd), ("addcap", addcap_cmd), ("addvc", addvc_cmd),
                      ("squadcap", squadcap_cmd), ("squadvc", squadvc_cmd), ("addsquad", addsquad_cmd), ("rmsquad", removesquad_cmd),
-                     ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd), ("tourteams", tourteams_cmd),
+                     ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd),
                      ("mysquad", mysquad_cmd), ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
                      ("purplecap", purplecap_cmd), ("mvprace", mvprace_cmd),
                      ("addtourruns", addtourruns_cmd), ("addtourwicket", addtourwicket_cmd),
@@ -280,7 +282,7 @@ def register(app):
                                    filters=filters.ChatType.GROUPS & _TourGame()))
     # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
-            _squadsize_hook, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live}
+            _squadsize_hook, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -3424,7 +3426,7 @@ def _candidates(update):
 def _locate(update, args):
     """-> (tournament, team, remaining args, error)."""
     if not args:
-        return None, None, [], "Tell me which team: use its name or code (see /tourteams)."
+        return None, None, [], "Tell me which team: use its name or code."
     cands = _candidates(update)
     if not cands:
         return None, None, [], "There is no tournament yet."
@@ -3432,7 +3434,7 @@ def _locate(update, args):
         tm, rest = _split_team(t, args)
         if tm:
             return t, tm, rest, None
-    return None, None, [], "I couldn't find that team. Use its exact name or code (see /tourteams)."
+    return None, None, [], "I couldn't find that team. Use its exact name or code."
 
 
 def _read_tour(update):
@@ -3729,7 +3731,7 @@ async def changecap_live(update, ctx):
     await B.say(ctx, chat.id, f"🎖 <b>CAPTAIN CHANGED</b> · {esc(tm['name'])}\n{was}{B.nm(g.players[uid])}")
 
 
-# ------------------------------------------------------------------ /addsquad /removesquad /tourteams
+# ------------------------------------------------------------------ /addsquad /removesquad
 def _link_ghosts(tm):
     """Links saved players that had a fake (negative) id to their real Telegram id, once the bot has
     seen them. Never reorders the squad, so it is safe while a Playing-XI pick is open."""
@@ -3856,32 +3858,6 @@ async def removesquad_cmd(update, ctx):
     _save()
     await _reply(msg, "\n".join(out) + f"\n\n👥 {esc(tm['name'])} <code>{esc(tm['code'])}</code> · "
                                        f"{len(tm['players'])} players")
-
-
-async def tourteams_cmd(update, ctx):
-    t = _read_tour(update)
-    if not t:
-        await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
-        return
-    _auto_sync(t)
-    if ctx.args:
-        tm, _ = _split_team(t, list(ctx.args))
-        if not tm:
-            await update.message.reply_text("No such team.")
-            return
-        rows = [tm]
-        await _send_logo(ctx, update.effective_chat.id, tm, f"<b>{esc(tm['name'])}</b> <code>{esc(tm['code'])}</code>")
-    else:
-        rows = list(t["teams"].values())
-    lines = []
-    for tm in rows:
-        cap, vc = _pname(tm, tm.get("cap")), _pname(tm, tm.get("vc"))
-        lines.append(f"<code>{esc(tm['code'])}</code> · <b>{esc(tm['name'])}</b> · {len(tm['players'])} players"
-                     + (f" · Group {tm['group']}" if tm.get("group") else ""))
-        lines.append(f"    © {esc(cap or '—')} · VC {esc(vc or '—')}")
-        if len(rows) == 1:
-            lines += [f"    {n}. {esc(p['name'])}" for n, p in enumerate(tm["players"], 1)]
-    await B.say_long(ctx, update.effective_chat.id, head(f"👥 {esc(t['name']).upper()} · TEAMS") + "\n".join(lines))
 
 
 # ------------------------------------------------------------------ match-time lock, reminders, /schedule
@@ -4898,7 +4874,7 @@ def _delteam_block(t, tm):
 async def delteam_cmd(update, ctx):
     """/delteam [Team Name or Code] - deletes a team and its unplayed fixtures (host / sudo only)."""
     msg = update.message
-    usage = "Usage: <code>/delteam [Team Name or Code]</code>\nSee the codes with /tourteams."
+    usage = "Usage: <code>/delteam [Team Name or Code]</code>"
     t, tm, rest, err = _locate(update, ctx.args)
     if err:
         await _reply(msg, err + "\n\n" + usage)
@@ -5220,12 +5196,8 @@ async def squad_cmd(update, ctx):
         if not t["teams"]:
             await msg.reply_text("No teams have been added to this tournament yet.")
             return
-        _auto_sync(t)
-        teams = list(t["teams"].values())
-        await _live_uids(ctx, [p["uid"] for tm_ in teams for p in tm_["players"]])
-        blocks = [_team_block(t, tm_, n) for n, tm_ in enumerate(teams, 1)]
-        await B.say_long(ctx, chat, head("👥 TOURNAMENT SQUADS") + f"🏆 <b>{esc(t['name'])}</b>\n"
-                         "🧢 Captain  ·  🏅 Vice-captain\n\n" + "\n\n".join(blocks))
+        text, markup = _teams_screen(t)
+        await msg.reply_text(text, parse_mode=B.HTML, reply_markup=markup)
         return
     t, tm, _, err = _locate(update, list(ctx.args))
     if err:
@@ -5282,6 +5254,51 @@ async def _send_squad(ctx, chat, t, tm):
         print("[tournament] bad logo value:", str(val)[:30])
     if not sent:
         await ctx.bot.send_message(chat, text, parse_mode=B.HTML, reply_markup=close)
+
+
+def _teams_screen(t, back=False):
+    """One button per team of a tournament; tapping it opens that squad."""
+    buttons = [btn(f"👥 {tm['name'][:28]}", f"tsq:s:{t['id']}:{key}") for key, tm in t["teams"].items()]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    if back:
+        rows.append([btn("◀️ All tours", "tsq:list")])
+    rows.append([btn("✖ Close", "tour:close")])
+    note = "Pick a team 👇" if buttons else "No teams have been added yet."
+    return head("👥 TOURNAMENT SQUADS") + f"🏆 <b>{esc(t['name'])}</b>\n{note}", kb(rows)
+
+
+def _tours_screen():
+    tours = sorted((t for t in DB["items"].values() if not t.get("dummy")), key=lambda t: -t["id"])
+    if not tours:
+        return "There is no tournament yet.", None
+    rows = [[btn(f"🏆 {t['name'][:30]}", f"tsq:t:{t['id']}")] for t in tours[:50]]
+    rows.append([btn("✖ Close", "tour:close")])
+    return head("🏆 ALL TOURNAMENTS") + "Pick one to see its squads 👇", kb(rows)
+
+
+async def tours_cmd(update, ctx):
+    """/tours - every tournament, in any chat; buttons lead to its squads."""
+    text, markup = _tours_screen()
+    await update.message.reply_text(text, parse_mode=B.HTML, reply_markup=markup)
+
+
+async def _tsq_cb(update, ctx):
+    q = update.callback_query
+    p = q.data.split(":")
+    if p[1] == "list":
+        await q.answer()
+        await B.edit_any(q.message, *_tours_screen())
+        return
+    t = _tour(int(p[2]))
+    tm = t["teams"].get(p[3]) if t and p[1] == "s" else None
+    if not t or (p[1] == "s" and not tm):
+        await q.answer("That is no longer available.", show_alert=True)
+        return
+    await q.answer()
+    if p[1] == "t":
+        await B.edit_any(q.message, *_teams_screen(t, back=True))
+    else:  # a new message, so the team list stays for opening the next one
+        await _send_squad(ctx, q.message.chat_id, t, tm)
 
 
 async def toursquad_cmd(update, ctx):
