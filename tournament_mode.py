@@ -230,7 +230,7 @@ def register(app):
     app.add_handler(CallbackQueryHandler(tour_cb, pattern=r"^tour:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & _Pending(), on_text))
     app.add_handler(CommandHandler("hpanel", hpanel_cmd))
-    app.add_handler(CommandHandler("tours", tours_cmd))
+    app.add_handler(CommandHandler(["tours", "tour"], tours_cmd))
     app.add_handler(CallbackQueryHandler(_tsq_cb, pattern=r"^tsq:"))
     app.add_handler(CommandHandler("tourhost", tourhost_cmd))
     app.add_handler(CommandHandler("edittour", edittour_cmd))
@@ -400,6 +400,31 @@ async def _send_logo(ctx, chat, tm, caption):
 
 def esc(s):
     return html.escape(str(s))
+
+
+def _tnorm(text):
+    """Lower-case words only, so emoji, punctuation and extra spaces never break a name match."""
+    return " ".join(re.findall(r"\w+", str(text).lower()))
+
+
+def _tcode(t):
+    """The short code of a tournament: its initials (Diamond Playzone S1 -> DPS)."""
+    ini = "".join(w[0] for w in re.findall(r"\w+", t["name"])).upper()
+    return ini or str(t["id"])
+
+
+def _tcode_show(t):
+    """The code for display; adds the number when another tournament has the same initials."""
+    code = _tcode(t)
+    if sum(1 for x in DB["items"].values() if not x.get("dummy") and _tcode(x) == code) > 1:
+        return f"{code} · #{t['id']}"
+    return code
+
+
+def _match_tours(key, cands):
+    """Tournaments whose full name, code (initials) or number equals `key`."""
+    k = _tnorm(key)
+    return [t for t in cands if k and k in (_tnorm(t["name"]), _tcode(t).lower(), str(t["id"]))]
 
 
 def _tour(tid):
@@ -2687,8 +2712,8 @@ def find_match(mid):
 def _tour_by_code(key, update):
     """Tournament from its initials (MCL), its full name or its number. -> (tournament, error)."""
     initials = lambda name: "".join(w[0] for w in re.findall(r"\w+", name)).lower()
-    key = key.strip().lower()
-    hit = [tt for tt in DB["items"].values() if key in (tt["name"].lower(), initials(tt["name"]), str(tt["id"]))]
+    key = _tnorm(key)
+    hit = [tt for tt in DB["items"].values() if key in (_tnorm(tt["name"]), initials(tt["name"]), str(tt["id"]))]
     if len(hit) > 1:
         here = [tt for tt in hit if tt in _here(update)]
         hit = here if len(here) == 1 else hit
@@ -4937,18 +4962,21 @@ async def _delteam_cb(q, ctx, p):
 
 
 async def _squadsize_hook(update, ctx):
-    """/squadsize is answered by the auction module. This only copies the number into the matching
-    tournament's squad limit (Rules -> Squad limit). It never replies and never blocks the real command."""
+    """/squadsize [Tournament Name or Code] [number]. The auction module also owns this command and
+    only knows auctions, so when the name or code belongs to a tournament it is handled here and the
+    auction module is stopped (no more "NO SAVED TOURNAMENT" reply). Anything else is left to it."""
     msg, user = update.effective_message, update.effective_user
     if not msg or not user or not ctx.args or not ctx.args[-1].isdigit():
         return
-    n, key = int(ctx.args[-1]), " ".join(ctx.args[:-1]).strip().lower()
-    cands = _here(update)
-    initials = lambda name: "".join(w[0] for w in re.findall(r"\w+", name)).lower()
-    hit = [t for t in cands if key and key in (t["name"].lower(), initials(t["name"]))]
-    if not hit and not key and len(cands) == 1:
-        hit = cands
-    for t in hit:
+    key = " ".join(ctx.args[:-1]).strip()
+    cands = _candidates(update)
+    if key:
+        if _match_tours(key, cands):
+            await setsquadsize_cmd(update, ctx)
+            raise ApplicationHandlerStop
+        return
+    if len(cands) == 1:  # no name given: quietly copy the number to the only tournament of this group
+        t, n = cands[0], int(ctx.args[-1])
         if _can_edit(t, user.id) and max(2, t["rules"]["playing"]) <= n <= 50:
             t["rules"]["squad_max"] = n
             _save()
@@ -4957,22 +4985,21 @@ async def _squadsize_hook(update, ctx):
 async def setsquadsize_cmd(update, ctx):
     """/setsquadsize [Tournament Name or Initials] [number] - the most players one team may have."""
     msg, user = update.message, update.effective_user
-    usage = ("Usage: <code>/setsquadsize [Tournament] [number]</code>, e.g. <code>/setsquadsize MCL 14</code>\n"
+    usage = ("Usage: <code>/setsquadsize [Tournament Name or Code] [number]</code>, e.g. <code>/setsquadsize MCL 14</code>\nSee the codes with /tours.\n"
              "Captain and vice-captain count in the squad. Inside the tournament's group the name can be left out.")
     args = list(ctx.args)
     if not args or not args[-1].isdigit():
         await _reply(msg, usage)
         return
-    n, key = int(args[-1]), " ".join(args[:-1]).strip().lower()
+    n, key = int(args[-1]), " ".join(args[:-1]).strip()
     cands = _candidates(update)
-    initials = lambda name: "".join(w[0] for w in re.findall(r"\w+", name)).lower()
     if key:
-        hit = [t for t in cands if key in (t["name"].lower(), initials(t["name"]))]
+        hit = _match_tours(key, cands)
     else:
         here = _here(update)
         hit = here[:1] if here else (cands if len(cands) == 1 else [])
     if not hit:
-        await _reply(msg, "I couldn't find that tournament. Use its name or initials, e.g. <code>MCL</code>.\n\n" + usage)
+        await _reply(msg, "I couldn't find that tournament. Use its name or code (see /tours).\n\n" + usage)
         return
     t = hit[0]
     if not _can_edit(t, user.id):
@@ -5257,23 +5284,26 @@ async def _send_squad(ctx, chat, t, tm):
 
 
 def _teams_screen(t, back=False):
-    """One button per team of a tournament; tapping it opens that squad."""
-    buttons = [btn(f"👥 {tm['name'][:28]}", f"tsq:s:{t['id']}:{key}") for key, tm in t["teams"].items()]
-    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    """One button per team of a tournament, all on one line; tapping it shows that squad in this same message."""
+    tag = "b" if back else "n"
+    buttons = [btn(f"👥 {tm['name'][:12]}", f"tsq:s:{t['id']}:{key}:{tag}") for key, tm in t["teams"].items()]
+    rows = [buttons[i:i + 8] for i in range(0, len(buttons), 8)]  # Telegram allows 8 buttons in a row
     if back:
         rows.append([btn("◀️ All tours", "tsq:list")])
     rows.append([btn("✖ Close", "tour:close")])
     note = "Pick a team 👇" if buttons else "No teams have been added yet."
-    return head("👥 TOURNAMENT SQUADS") + f"🏆 <b>{esc(t['name'])}</b>\n{note}", kb(rows)
+    return (head("👥 TOURNAMENT SQUADS") + f"🏆 <b>{esc(t['name'])}</b>\n"
+            f"🔑 Code: <code>{esc(_tcode_show(t))}</code>\n{note}"), kb(rows)
 
 
 def _tours_screen():
     tours = sorted((t for t in DB["items"].values() if not t.get("dummy")), key=lambda t: -t["id"])
     if not tours:
         return "There is no tournament yet.", None
-    rows = [[btn(f"🏆 {t['name'][:30]}", f"tsq:t:{t['id']}")] for t in tours[:50]]
+    rows = [[btn(f"🏆 {_tcode(t)} · {t['name'][:26]}", f"tsq:t:{t['id']}")] for t in tours[:50]]
     rows.append([btn("✖ Close", "tour:close")])
-    return head("🏆 ALL TOURNAMENTS") + "Pick one to see its squads 👇", kb(rows)
+    lines = [f"🏆 <b>{esc(t['name'])}</b>\n      🔑 Code: <code>{esc(_tcode_show(t))}</code>" for t in tours[:50]]
+    return (head("🏆 ALL TOURNAMENTS") + "\n".join(lines) + "\n\nPick one to see its squads 👇"), kb(rows)
 
 
 async def tours_cmd(update, ctx):
@@ -5297,8 +5327,14 @@ async def _tsq_cb(update, ctx):
     await q.answer()
     if p[1] == "t":
         await B.edit_any(q.message, *_teams_screen(t, back=True))
-    else:  # a new message, so the team list stays for opening the next one
-        await _send_squad(ctx, q.message.chat_id, t, tm)
+    elif p[1] == "b":  # back from a squad to the team buttons
+        await B.edit_any(q.message, *_teams_screen(t, back=(len(p) > 3 and p[3] == "b")))
+    else:  # the same message turns into the squad, with a Back button
+        _auto_sync(t)
+        await _live_names(ctx, tm)
+        via = p[4] if len(p) > 4 else "n"
+        back = kb([[btn("◀️ Back", f"tsq:b:{t['id']}:{via}")]])
+        await B.edit_any(q.message, _squad_text(t, tm), back)
 
 
 async def toursquad_cmd(update, ctx):
