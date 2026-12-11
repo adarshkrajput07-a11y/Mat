@@ -316,7 +316,10 @@ def _wanted_tags():
     for t in sorted(DB["items"].values(), key=lambda x: x["id"]):
         if t.get("dummy") or t.get("phase") == "done":
             continue
+        busy = any(m["status"] in ("lineup", "live") for m in t["matches"])
         for tm in t["teams"].values():
+            if not busy:
+                _link_ghosts(tm)  # @usernames the bot has seen since registration get their real id
             for p in tm["players"]:
                 uid = p.get("uid")
                 if isinstance(uid, int) and uid > 0:  # negative = player the bot has never seen
@@ -4670,17 +4673,24 @@ def _wipe_tour(t):
 
 
 async def deltour_cmd(update, ctx):
-    """/deltour <code> - the host or a sudo user deletes an ENDED tournament (see /restoredeltour)."""
+    """/deltour <code or #number> - the host or a sudo user deletes an ENDED tournament (see /restoredeltour)."""
     msg, user = update.message, update.effective_user
-    code = ctx.args[0].lstrip("#") if len(ctx.args) == 1 else ""
-    if not code.isdecimal():
-        await _reply(msg, "Usage: <code>/deltour [tour number]</code>, e.g. <code>/deltour 3</code>. "
-                          "See the numbers in /tours.")
+    key = " ".join(ctx.args).strip()
+    num = re.search(r"#\s*(\d+)", key)  # "#12" or "DPS · #12" always means that number
+    if num:
+        t = _tour(int(num.group(1)))
+        found = [t] if t else []
+    else:
+        found = _match_tours(key, _all_tours()) if key else []
+    if len(found) != 1:
+        if found:
+            text = "More than one tournament has that code. Use the number: " + \
+                   ", ".join(f"<code>/deltour #{x['id']}</code> ({esc(x['name'])})" for x in found)
+        else:
+            text = "Usage: <code>/deltour [code]</code> or <code>/deltour #12</code>, as shown in /tours."
+        await _reply(msg, text)
         return
-    t = _tour(int(code))
-    if not t:
-        await _reply(msg, f"There's no tournament with the number <b>{esc(code)}</b>.")
-        return
+    t = found[0]
     if not _can_edit(t, user.id):
         await msg.reply_text("Only the tournament host or a sudo user can delete the tournament.")
         return
