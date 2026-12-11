@@ -285,7 +285,7 @@ def register(app):
     # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
             _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd,
-            deltour_cmd, restoredeltour_cmd}
+            deltour_cmd, restoredeltour_cmd, endtour_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -4578,11 +4578,24 @@ async def pointstable_cmd(update, ctx):
 
 # ------------------------------------------------------------------ /endtour
 async def endtour_cmd(update, ctx):
-    """/endtour - the host or a sudo user ends the tournament (unplayed matches are cancelled)."""
+    """/endtour [code or #number] - the host or a sudo user ends the tournament (unplayed matches are cancelled)."""
     msg, user = update.message, update.effective_user
-    t = _read_tour(update)
+    key = " ".join(ctx.args or []).strip()
+    if key:
+        num = re.search(r"#\s*(\d+)", key)
+        if num:
+            found = [x for x in _all_tours() if x["id"] == int(num.group(1))]
+        else:
+            found = _match_tours(key, _all_tours())
+        if len(found) != 1:
+            await _reply(msg, "More than one tournament has that code, use its <code>#number</code>." if found
+                         else "No tournament matches that. Check the code in /tours.")
+            return
+        t = found[0]
+    else:
+        t = _read_tour(update)
     if not t:
-        await msg.reply_text("I couldn't tell which tournament. Use this in the tournament group.")
+        await msg.reply_text("I couldn't tell which tournament. Use /endtour #number (see /tours).")
         return
     if not _can_edit(t, user.id):
         await msg.reply_text("Only the tournament host or a sudo user can end the tournament.")
