@@ -263,6 +263,7 @@ def register(app):
     app.add_handler(CommandHandler(["pointstable", "points"], pointstable_cmd))
     app.add_handler(CommandHandler("endtour", endtour_cmd))
     app.add_handler(CommandHandler("deltour", deltour_cmd))
+    app.add_handler(CommandHandler(["checktag", "checktags"], checktag_cmd, block=False))
     app.add_handler(CommandHandler("restoredeltour", restoredeltour_cmd))
     app.add_handler(CallbackQueryHandler(_restoredel_cb, pattern=r"^rdt:\d+$"))
     app.add_handler(CommandHandler("freewin", freewin_cmd))
@@ -285,7 +286,7 @@ def register(app):
     # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
             _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd,
-            deltour_cmd, restoredeltour_cmd, endtour_cmd}
+            deltour_cmd, restoredeltour_cmd, endtour_cmd, checktag_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -357,6 +358,56 @@ async def _tag_job(ctx):
         else:
             have.pop(key, None)
         _save()
+
+
+async def checktag_cmd(update, ctx):
+    """/checktag - in a venue group: tags every squad member now and says who could not be tagged, and why."""
+    msg, uid, chat = update.message, update.effective_user.id, update.effective_chat.id
+    here = [t for t in _all_tours() if any(v["id"] == chat for v in t["venues"])]
+    live = [t for t in here if t.get("phase") != "done"]
+    if not live:
+        await msg.reply_text("The tournament of this group has ended, so it gets no tags." if here else
+                             "This group is not a venue of any tournament. Add it as a venue in /hpanel.")
+        return
+    if not any(_can_edit(t, uid) for t in live):
+        await msg.reply_text("Only the tournament host or a sudo user can do this.")
+        return
+    try:
+        me = await ctx.bot.get_chat_member(chat, ctx.bot.id)
+        admins = {a.user.id for a in await ctx.bot.get_chat_administrators(chat)}
+    except TelegramError as e:
+        await msg.reply_text(f"Couldn't check this group: {e}")
+        return
+    if me.status != "administrator" or not me.to_dict().get("can_manage_tags"):
+        await msg.reply_text("Make me an admin here with the Manage Tags permission, then send /checktag again.")
+        return
+    await msg.reply_text("🔎 Checking tags...")
+    want, have = _wanted_tags(), DB.setdefault("tags", {})
+    names = {p["uid"]: p["name"] for t in live for tm in t["teams"].values() for p in tm["players"]}
+    done, bad = 0, [f"{n}: bot hasn't seen this account yet" for u, n in names.items() if u < 0]
+    for u, name in names.items():
+        tag = want.get(f"{chat}:{u}")
+        if u < 0 or not tag:
+            continue
+        if u in admins:
+            bad.append(f"{name}: is a group admin/owner")
+            continue
+        try:
+            await ctx.bot.do_api_request("setChatMemberTag",
+                                         api_kwargs={"chat_id": chat, "user_id": u, "tag": tag})
+            have[f"{chat}:{u}"] = tag
+            done += 1
+        except TelegramError as e:
+            bad.append(f"{name}: {e}")
+            if "flood" in str(e).lower():
+                bad.append("Stopped by Telegram's flood limit. Try /checktag again later.")
+                break
+        await asyncio.sleep(0.5)
+    _save()
+    text = f"🏷 Tagged: {done}\n⚠️ Not tagged: {len(bad)}"
+    if bad:
+        text += "\n\n" + "\n".join(bad[-40:])
+    await msg.reply_text(text[:4000])
 
 
 _SAVE = {"last": 0.0, "dirty": False}
