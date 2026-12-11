@@ -1229,6 +1229,12 @@ async def _parse_team(ctx, msg, used):
     if len(lines) < 3 or not lines[0].strip():
         return None, ["Send the team name on line 1 and at least 2 players below it."]
     name = lines[0].strip()[:30]
+    card = re.search(r"SQUAD\s*[-–—:]\s*(.+?)\s*(?:\(([A-Za-z0-9]{1,6})\))?\s*$", lines[0], re.I)  # squad card
+    code, grp, cap, vc = "", "", None, None
+    if card:
+        name, code = card.group(1)[:30], (card.group(2) or "").upper()
+        g_ = re.search(r"Group\s*:\s*([A-Za-z])\b", text)
+        grp = g_.group(1).upper() if g_ else ""
     by_line, u16 = {}, text.encode("utf-16-le")
     for e in msg.entities or []:
         if e.type == "text_mention" and e.user:
@@ -1236,6 +1242,10 @@ async def _parse_team(ctx, msg, used):
             by_line.setdefault(text.count("\n", 0, pos), []).append((e.user.id, e.user.full_name))
     players, errs, seen = [], [], set()
     for i, line in enumerate(lines[1:], 1):
+        if card and not re.match(r"\s*\d{1,2}\s*[.)]", line):
+            continue  # in a squad card only the numbered lines are players
+        is_cap, is_vc = "🧢" in line, "🏅" in line
+        line = line.replace("🧢", "").replace("🏅", "")
         found = list(by_line.get(i, []))
         for tok in re.findall(r"@(\w{3,})", line):
             hit = B.known_unames.get(tok.lower())
@@ -1256,6 +1266,10 @@ async def _parse_team(ctx, msg, used):
             gp = _ghost(plain) if plain else None
             if gp:
                 found.append((gp["uid"], gp["name"]))
+        if found and is_cap:
+            cap = found[0][0]
+        if found and is_vc:
+            vc = found[0][0]
         for uid, nm_ in found:
             if uid in seen:
                 errs.append(f"{nm_} is listed twice")
@@ -1268,7 +1282,10 @@ async def _parse_team(ctx, msg, used):
         errs.append(f"A team needs at least {B.MIN_TEAM} players.")
     if errs:
         return None, errs
-    return {"name": name, "cap": players[0]["uid"], "vc": players[1]["uid"], "players": players}, []
+    cap = cap or next(p["uid"] for p in players if p["uid"] != vc)
+    if not vc or vc == cap:
+        vc = next(p["uid"] for p in players if p["uid"] != cap)
+    return {"name": name, "cap": cap, "vc": vc, "players": players, "code": code, "grp": grp}, []
 
 
 async def _w_team(update, ctx, st, text):
@@ -1305,7 +1322,7 @@ async def _create(ctx, w, ngroups):
          "home": w["home"], "rules": dict(DEFAULT_RULES), "venues": w["venues"], "teams": {},
          "groups": {}, "matches": [], "phase": "setup", "n": w["n"], "ngroups": ngroups}
     for i, tm in enumerate(w["teams"], 1):
-        t["teams"][str(i)] = {"id": str(i), "name": tm["name"], "code": _code_for(t, tm["name"]),
+        t["teams"][str(i)] = {"id": str(i), "name": tm["name"], "code": _card_code(t, tm), "grp": tm.get("grp", ""),
                               "cap": tm["cap"], "vc": tm["vc"], "players": tm["players"], "group": ""}
     DB["items"][str(tid)] = t
     if len(t["teams"]) >= t["n"]:
@@ -1323,10 +1340,20 @@ async def _create(ctx, w, ngroups):
                      f"({ngroups} group(s)). {B.link(t['host_id'], t['host_name'])}: /hpanel to add venues.")
 
 
+def _card_code(t, tm):
+    """The code written on a squad card, unless another team already has it."""
+    code = tm.get("code") or ""
+    used = {(x.get("code") or "").lower() for x in t["teams"].values()}
+    return code if code and code.lower() not in used else _code_for(t, tm["name"])
+
+
 def _build_fixtures(t):
     ids = list(t["teams"])
     g = max(1, min(t.get("ngroups", 1), len(ids) // 2))
     t["groups"] = split_groups(ids, g)
+    given = {chr(65 + k): [x for x in ids if t["teams"][x].get("grp") == chr(65 + k)] for k in range(g)}
+    if sum(map(len, given.values())) == len(ids) and all(len(v) >= 2 for v in given.values()):
+        t["groups"] = given  # every squad card named a valid group
     for gname, members in t["groups"].items():
         for x in members:
             t["teams"][x]["group"] = gname
@@ -1376,7 +1403,7 @@ async def _i_tadd(update, ctx, st, text):
         return
     INPUT.pop(key, None)
     new = str(max((int(x) for x in t["teams"]), default=0) + 1)
-    t["teams"][new] = {**team, "id": new, "code": _code_for(t, team["name"]), "group": ""}
+    t["teams"][new] = {**team, "id": new, "code": _card_code(t, team), "group": ""}
     note = ""
     if t["phase"] == "setup":
         t["n"] = max(t["n"], len(t["teams"]))
@@ -1384,7 +1411,8 @@ async def _i_tadd(update, ctx, st, text):
             _build_fixtures(t)
             note = f"All teams are in: {len(t['matches'])} fixtures built."
     else:  # fixtures exist: join the smallest group and add only the new team's matches
-        g = min(sorted(t["groups"]), key=lambda x: len(t["groups"][x]))
+        g = team.get("grp") if team.get("grp") in t["groups"] else \
+            min(sorted(t["groups"]), key=lambda x: len(t["groups"][x]))
         rnd = max((m.get("round", 1) for m in t["matches"] if m.get("group") == g), default=0)
         no = max((m["no"] for m in t["matches"]), default=0)
         for k, other in enumerate(t["groups"][g], 1):
