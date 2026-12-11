@@ -333,7 +333,8 @@ async def _tag_job(ctx):
     """Makes the group tags match the squads. At most 15 changes per run, to stay clear of flood limits."""
     want, have, now = _wanted_tags(), DB.setdefault("tags", {}), time.time()
     calls = 0
-    for key in list(set(want) | set(have)):
+    keys = sorted(set(want) | set(have), key=lambda k: _TAG_WAIT.get(tuple(map(int, k.split(":"))), 0))
+    for key in keys:
         tag = want.get(key, "")  # "" removes a tag the bot set earlier
         if have.get(key, "") == tag:
             continue
@@ -351,7 +352,7 @@ async def _tag_job(ctx):
             if "right" in str(e).lower() or "flood" in str(e).lower():
                 _TAG_WAIT[chat] = now + 600  # no permission / flood: leave this group alone for a while
             else:
-                _TAG_WAIT[(chat, uid)] = now + 600  # not in the group yet, is an admin, ...
+                _TAG_WAIT[(chat, uid)] = now + 3600  # not in the group yet, is an admin, ...
             continue
         if tag:
             have[key] = tag
@@ -381,11 +382,21 @@ async def checktag_cmd(update, ctx):
     if me.status != "administrator" or not me.to_dict().get("can_manage_tags"):
         await msg.reply_text("Make me an admin here with the Manage Tags permission, then send /checktag again.")
         return
-    await msg.reply_text("🔎 Checking tags...")
+    status = await msg.reply_text("🔎 Checking tags...")
     want, have = _wanted_tags(), DB.setdefault("tags", {})
     names = {p["uid"]: p["name"] for t in live for tm in t["teams"].values() for p in tm["players"]}
     done, bad = 0, [f"{n}: bot hasn't seen this account yet" for u, n in names.items() if u < 0]
-    for u, name in names.items():
+    # a bot can't list a group's members, so ask about the squad players 15 at a time and tag only those here
+    real, here_now = [u for u in names if u > 0], []
+    for i in range(0, len(real), 15):
+        part = real[i:i + 15]
+        res = await asyncio.gather(*(ctx.bot.get_chat_member(chat, u) for u in part), return_exceptions=True)
+        here_now += [u for u, r in zip(part, res)
+                     if not isinstance(r, BaseException) and r.status not in ("left", "kicked")]
+        await asyncio.sleep(0.5)
+    away = len(real) - len(here_now)
+    for u in here_now:
+        name = names[u]
         tag = want.get(f"{chat}:{u}")
         if u < 0 or not tag:
             continue
@@ -397,14 +408,14 @@ async def checktag_cmd(update, ctx):
                                          api_kwargs={"chat_id": chat, "user_id": u, "tag": tag})
             have[f"{chat}:{u}"] = tag
             done += 1
-        except TelegramError as e:
+        except Exception as e:  # always report, never stop silently
             bad.append(f"{name}: {e}")
             if "flood" in str(e).lower():
                 bad.append("Stopped by Telegram's flood limit. Try /checktag again later.")
                 break
         await asyncio.sleep(0.5)
     _save()
-    text = f"🏷 Tagged: {done}\n⚠️ Not tagged: {len(bad)}"
+    text = f"🏷 Tagged: {done}\n⚠️ Not tagged: {len(bad)}\n🚪 Squad players not found in this group: {away}"
     if bad:
         text += "\n\n" + "\n".join(bad[-40:])
     await msg.reply_text(text[:4000])
