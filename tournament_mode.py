@@ -55,7 +55,7 @@ DATA_KEY = "cricket_tournaments"
 DB = {"seq": 0, "items": {}}  # persisted
 INPUT = {}                    # (chat_id, user_id) -> pending typed answer
 PICK = {}                     # (tour_id, match_no) -> playing-XI selection state
-TEXT_KINDS = {"pbet", "name", "n", "venues", "team", "groups", "vadd", "date", "rule", "auto1", "auto2"}
+TEXT_KINDS = {"tadd", "pbet", "name", "n", "venues", "team", "groups", "vadd", "date", "rule", "auto1", "auto2"}
 INPUT_TTL = 600               # a half-finished question is forgotten after 10 minutes
 DEFAULT_RULES = {"overs": 5, "playing": 11, "spam_free": True, "pick_secs": 480,
                  "tz": "Asia/Kolkata", "win_pts": 2, "tie_pts": 1, "impact": False, "rebat": False,
@@ -263,6 +263,8 @@ def register(app):
     app.add_handler(CommandHandler(["pointstable", "points"], pointstable_cmd))
     app.add_handler(CommandHandler("endtour", endtour_cmd))
     app.add_handler(CommandHandler("deltour", deltour_cmd))
+    app.add_handler(CommandHandler("restoredeltour", restoredeltour_cmd))
+    app.add_handler(CallbackQueryHandler(_restoredel_cb, pattern=r"^rdt:\d+$"))
     app.add_handler(CommandHandler("freewin", freewin_cmd))
     app.add_handler(CommandHandler("resetmatch", resetmatch_cmd))
     app.add_handler(CommandHandler("forfeit", forfeit_cmd))
@@ -282,7 +284,8 @@ def register(app):
                                    filters=filters.ChatType.GROUPS & _TourGame()))
     # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
-            _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd}
+            _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd,
+            deltour_cmd, restoredeltour_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -293,7 +296,64 @@ def register(app):
             if id(_h) not in _before and hasattr(_h, "callback"):
                 _h.callback = _tour_fmt(_h.callback)
     app.job_queue.run_repeating(_flush_job, interval=2, first=2)
+    app.job_queue.run_repeating(_tag_job, interval=30, first=15)
     app.job_queue.run_repeating(tick, interval=5, first=5, job_kwargs={"misfire_grace_time": 30, "coalesce": True})
+
+
+# ------------------------------------------------------------------ member tags in venue groups
+_TAG_WAIT = {}  # (chat, uid) or chat -> time before which we do not try again
+
+
+def _tag_text(tm, uid):
+    role = "Cap" if uid == tm.get("cap") else ("VC" if uid == tm.get("vc") else "Player")
+    code = re.sub(r"[^A-Za-z0-9]", "", str(tm.get("code") or "")) or "T"
+    return f"{code[:15 - len(role)]} {role}"  # Telegram allows 16 characters, no emoji
+
+
+def _wanted_tags():
+    """{"chat:uid": tag} for every squad member in every venue of a running tournament (newest one wins)."""
+    out = {}
+    for t in sorted(DB["items"].values(), key=lambda x: x["id"]):
+        if t.get("dummy") or t.get("phase") == "done":
+            continue
+        for tm in t["teams"].values():
+            for p in tm["players"]:
+                uid = p.get("uid")
+                if isinstance(uid, int) and uid > 0:  # negative = player the bot has never seen
+                    for v in t["venues"]:
+                        out[f"{v['id']}:{uid}"] = _tag_text(tm, uid)
+    return out
+
+
+async def _tag_job(ctx):
+    """Makes the group tags match the squads. At most 15 changes per run, to stay clear of flood limits."""
+    want, have, now = _wanted_tags(), DB.setdefault("tags", {}), time.time()
+    calls = 0
+    for key in list(set(want) | set(have)):
+        tag = want.get(key, "")  # "" removes a tag the bot set earlier
+        if have.get(key, "") == tag:
+            continue
+        chat, uid = map(int, key.split(":"))
+        if now < max(_TAG_WAIT.get(chat, 0), _TAG_WAIT.get((chat, uid), 0)):
+            continue
+        if calls >= 15:
+            break
+        calls += 1
+        try:
+            await ctx.bot.do_api_request("setChatMemberTag",
+                                         api_kwargs={"chat_id": chat, "user_id": uid, "tag": tag})
+        except TelegramError as e:
+            print("[tournament] tag failed:", chat, uid, e)
+            if "right" in str(e).lower() or "flood" in str(e).lower():
+                _TAG_WAIT[chat] = now + 600  # no permission / flood: leave this group alone for a while
+            else:
+                _TAG_WAIT[(chat, uid)] = now + 600  # not in the group yet, is an admin, ...
+            continue
+        if tag:
+            have[key] = tag
+        else:
+            have.pop(key, None)
+        _save()
 
 
 _SAVE = {"last": 0.0, "dirty": False}
@@ -1089,7 +1149,7 @@ async def on_text(update, ctx):
         await msg.reply_text("❌ Cancelled.")
         return
     fn = {"name": _w_name, "n": _w_n, "venues": _w_venues, "team": _w_team, "groups": _w_groups,
-          "pbet": _i_pbet, "vadd": _i_vadd, "date": _i_date, "sdate": _i_sdate, "stime": _i_stime, "rule": _i_rule, "auto1": _i_auto1, "auto2": _i_auto2}[st["kind"]]
+          "pbet": _i_pbet, "tadd": _i_tadd, "vadd": _i_vadd, "date": _i_date, "sdate": _i_sdate, "stime": _i_stime, "rule": _i_rule, "auto1": _i_auto1, "auto2": _i_auto2}[st["kind"]]
     await fn(update, ctx, st, text)
 
 
@@ -1291,6 +1351,53 @@ async def _announce(ctx, t):
                      "date, time & venue for each match. Rules can be changed with <b>/edittour</b>.")
 
 
+async def _i_tadd(update, ctx, st, text):
+    msg = update.message
+    key = (msg.chat_id, msg.from_user.id)
+    t = _tour(st["tid"])
+    if not t or t.get("phase") not in ("setup", "group") or not _is_host(t, msg.from_user.id):
+        INPUT.pop(key, None)
+        await msg.reply_text("Teams can't be added to this tournament now.")
+        return
+    if len(t["teams"]) >= 32:
+        INPUT.pop(key, None)
+        await msg.reply_text("A tournament can have at most 32 teams.")
+        return
+    if "\n" in text:
+        used = {pl["uid"]: x["name"] for x in t["teams"].values() for pl in x["players"]}
+        team, errs = await _parse_team(ctx, msg, used)
+        if errs:
+            await msg.reply_text("❌ " + "\n❌ ".join(errs) + "\n\nFix it and send the team again.")
+            return
+    else:
+        team = {"name": text[:30], "cap": None, "vc": None, "players": []}
+    if not team["name"] or any(x["name"].lower() == team["name"].lower() for x in t["teams"].values()):
+        await msg.reply_text("Send a team name that isn't already used.")
+        return
+    INPUT.pop(key, None)
+    new = str(max((int(x) for x in t["teams"]), default=0) + 1)
+    t["teams"][new] = {**team, "id": new, "code": _code_for(t, team["name"]), "group": ""}
+    note = ""
+    if t["phase"] == "setup":
+        t["n"] = max(t["n"], len(t["teams"]))
+        if len(t["teams"]) >= t["n"]:
+            _build_fixtures(t)
+            note = f"All teams are in: {len(t['matches'])} fixtures built."
+    else:  # fixtures exist: join the smallest group and add only the new team's matches
+        g = min(sorted(t["groups"]), key=lambda x: len(t["groups"][x]))
+        rnd = max((m.get("round", 1) for m in t["matches"] if m.get("group") == g), default=0)
+        no = max((m["no"] for m in t["matches"]), default=0)
+        for k, other in enumerate(t["groups"][g], 1):
+            t["matches"].append({"no": no + k, "group": g, "round": rnd + k, "a": new, "b": other,
+                                 "ts": None, "venue": None, "status": "pending", "res": None, "stage": "group"})
+        note = f"Joined Group {g} with {len(t['groups'][g])} new match(es). Set their times in /hpanel."
+        t["groups"][g].append(new)
+        t["teams"][new]["group"] = g
+        t["n"] = len(t["teams"])
+    _save()
+    await _reply(msg, f"✅ <b>{esc(team['name'])}</b> added · code <code>{esc(t['teams'][new]['code'])}</code>\n{note}")
+
+
 # ------------------------------------------------------------------ host panel screens
 def screen_panel(t):
     done = sum(m["status"] == "done" for m in t["matches"])
@@ -1317,6 +1424,8 @@ def screen_panel(t):
         [btn("⬅️ My Tournaments", "tour:l")]]
     if phase == "done":  # only an ended tournament can be deleted
         rows[-1].insert(0, btn("🗑️ Delete", f"tour:x:{i}"))
+    if phase in ("setup", "group"):
+        rows.insert(0, [btn("➕ Add Team", f"tour:ta:{i}")])
     if phase == "setup":
         rows.insert(0, [btn("✅ Finish Teams & Build Fixtures", f"tour:fin:{i}")])
     return text, kb(rows)
@@ -1847,6 +1956,14 @@ async def tour_cb(update, ctx):
     elif act == "v":
         await q.answer()
         await edit(screen_venues(t))
+    elif act == "ta":
+        if t.get("phase") not in ("setup", "group"):
+            await q.answer("Teams can be added only before the group stage ends.", show_alert=True)
+            return
+        await q.answer()
+        await _ask(ctx, chat_id, head("➕ ADD TEAM") + "Send the <b>team name</b> on line 1.\n"
+                   "You can put the players below it, one per line (first = captain, second = vice-captain).",
+                   uid, {"kind": "tadd", "tid": i})
     elif act == "va":
         await q.answer()
         await _ask(ctx, chat_id, head("🏟 ADD VENUE") + "Send the venue group id(s), comma separated.\n"
@@ -2102,7 +2219,7 @@ async def tour_cb(update, ctx):
             return
         await q.answer()
         await B.edit_any(q.message, head("🗑 DELETE") + _del_warning(t),
-                         kb([[btn("✅ Yes, delete forever", f"tour:xy:{i}"), btn("❌ No", f"tour:p:{i}")]]))
+                         kb([[btn("✅ Yes, delete", f"tour:xy:{i}"), btn("❌ No", f"tour:p:{i}")]]))
     elif act == "xy":
         if t.get("phase") != "done":
             await q.answer("Only an ended tournament can be deleted.", show_alert=True)
@@ -4481,6 +4598,7 @@ async def _endtour_cb(q, ctx, p):
             m.pop("rem", None)
             _refund_bets(t, m)
             cancelled += 1
+    t["phase_before"] = t.get("phase", "group")
     t["phase"], t["ended_early"] = "done", True
     _save()
     await _drop(q.message)
@@ -4499,17 +4617,18 @@ async def _endtour_cb(q, ctx, p):
 # ------------------------------------------------------------------ /deltour
 def _del_warning(t):
     played = sum(1 for m in t["matches"] if m["status"] == "done")
-    return (f"⚠️ <b>Delete {esc(t['name'])} forever?</b>\n{B.LINE}\n"
+    return (f"⚠️ <b>Delete {esc(t['name'])}?</b>\n{B.LINE}\n"
             f"👥 <b>{len(t['teams'])}</b> team(s) with their squads and logos\n"
             f"📅 <b>{len(t['matches'])}</b> fixture(s) · <b>{played}</b> result(s)\n"
             "📊 Points table, records, caps and scorecards\n\n"
-            "Everything above is removed for good. This can't be undone.")
+            "The host or a sudo user can bring it back with /restoredeltour.")
 
 
 def _wipe_tour(t):
     """Remove a tournament and everything that belongs to it: its teams, squads, logos,
     fixtures, results, points table and records, plus the temporary data kept for it."""
     tid = t["id"]
+    DB.setdefault("trash", {})[str(tid)] = t  # kept for /restoredeltour
     DB["items"].pop(str(tid), None)  # the teams, fixtures and results live inside the tournament
     for k in [k for k in PICK if k[0] == tid]:
         PICK.pop(k, None)
@@ -4523,11 +4642,16 @@ def _wipe_tour(t):
 
 
 async def deltour_cmd(update, ctx):
-    """/deltour - the host or a sudo user deletes an ENDED tournament together with all its teams."""
+    """/deltour <code> - the host or a sudo user deletes an ENDED tournament (see /restoredeltour)."""
     msg, user = update.message, update.effective_user
-    t = _read_tour(update)
+    code = ctx.args[0].lstrip("#") if len(ctx.args) == 1 else ""
+    if not code.isdecimal():
+        await _reply(msg, "Usage: <code>/deltour [tour number]</code>, e.g. <code>/deltour 3</code>. "
+                          "See the numbers in /tours.")
+        return
+    t = _tour(int(code))
     if not t:
-        await msg.reply_text("I couldn't tell which tournament. Use this in the tournament group.")
+        await _reply(msg, f"There's no tournament with the number <b>{esc(code)}</b>.")
         return
     if not _can_edit(t, user.id):
         await msg.reply_text("Only the tournament host or a sudo user can delete the tournament.")
@@ -4537,7 +4661,7 @@ async def deltour_cmd(update, ctx):
                           "Only an ended tournament can be deleted, which keeps its records safe while it runs. "
                           "End it first with /endtour.")
         return
-    await _reply_kb(msg, _del_warning(t), kb([[btn("✅ Yes, delete forever", f"tour:dx:{t['id']}"),
+    await _reply_kb(msg, _del_warning(t), kb([[btn("✅ Yes, delete", f"tour:dx:{t['id']}"),
                                                              btn("❌ No", f"tour:dxn:{t['id']}")]]))
 
 
@@ -4560,6 +4684,48 @@ async def _deltour_cb(q, ctx, p):
     _wipe_tour(t)
     await q.answer("Deleted.")
     await B.edit_any(q.message, f"🗑 <b>{esc(name)}</b> and its {n} team(s) were deleted.")
+
+
+# ------------------------------------------------------------------ /restoredeltour
+async def restoredeltour_cmd(update, ctx):
+    """/restoredeltour - buttons for the deleted tournaments of this group (in DM: the ones you can edit)."""
+    msg, uid, chat = update.message, update.effective_user.id, update.effective_chat.id
+    found = [t for t in DB.get("trash", {}).values() if _can_edit(t, uid)
+             and (not _in_group(update) or t.get("home") == chat or any(v["id"] == chat for v in t["venues"]))]
+    if not found:
+        await msg.reply_text("No deleted tournament that you can restore was found here.")
+        return
+    rows = [[btn(f"♻️ #{t['id']} {t['name']}", f"rdt:{t['id']}")]
+            for t in sorted(found, key=lambda x: -x["id"])[:50]]
+    await _reply_kb(msg, f"🗑 <b>{len(found)}</b> deleted tournament(s). Choose one to restore:", kb(rows))
+
+
+async def _restoredel_cb(update, ctx):
+    q = update.callback_query
+    key = q.data.split(":")[1]
+    t = DB.get("trash", {}).get(key)
+    if not t:
+        await q.answer("Already restored.", show_alert=True)
+        return
+    if not _can_edit(t, q.from_user.id):
+        await q.answer("Only the tournament host or a sudo user can do this.", show_alert=True)
+        return
+    DB["trash"].pop(key)
+    if str(t["id"]) in DB["items"]:  # the number was taken meanwhile
+        DB["seq"] += 1
+        t["id"] = DB["seq"]
+    reopened = bool(t.get("ended_early") and t.get("phase_before"))
+    if reopened:  # it was stopped with /endtour: carry on from where it was
+        t["phase"], t["ended_early"] = t.pop("phase_before"), False
+    for m in t["matches"]:  # a match that was being played when it was deleted goes back to the schedule
+        if m["status"] in ("lineup", "live"):
+            m["status"] = "scheduled" if (m.get("ts") and m.get("venue")) else "pending"
+    DB["items"][str(t["id"])] = t
+    _save()
+    await q.answer("Restored.")
+    state = ("It is running again. Set match times in /hpanel." if reopened
+             else "It is restored as an ended tournament.")
+    await B.edit_any(q.message, f"♻️ <b>{esc(t['name'])}</b> (#{t['id']}) is back. {state}")
 
 
 # ------------------------------------------------------------------ /freewin  /forfeit
