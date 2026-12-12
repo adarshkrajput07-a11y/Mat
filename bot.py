@@ -2532,6 +2532,69 @@ async def jn_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+# ---------- tournament: placeholder player starts the bot mid-match ----------
+async def relink_live_ghosts(ctx, user):
+    """A placeholder (negative-id) player of a live tournament match talks to the bot / presses Start:
+    swap the fake id for the real Telegram id everywhere in the match, so he can bat / bowl on his turn
+    without the host re-adding him."""
+    if not user or user.is_bot or not user.username:
+        return
+    key = user.username.lower()
+    new = user.id
+    for g in list(tgames.values()):
+        try:
+            if not getattr(g, "tour", None):
+                continue
+            hit = [(o, p) for o, p in g.players.items()
+                   if isinstance(o, int) and o < 0 and str(p.name).strip().lstrip("@").lower() == key]
+            if not hit or new in g.players:
+                continue
+            old, p = hit[0]
+            del g.players[old]
+            p.uid = new
+            p.name = user.full_name or p.name
+            p.dm_ok = new in known_users
+            g.players[new] = p
+            rm = lambda u: new if u == old else u
+            for side in g.teams:
+                g.teams[side] = [rm(u) for u in g.teams[side]]
+            for d in (g.captains, g.vcs):
+                for k in list(d):
+                    d[k] = rm(d[k])
+            for attr in ("out", "all_out", "rebat_used"):
+                st = getattr(g, attr, None)
+                if isinstance(st, set) and old in st:
+                    st.discard(old); st.add(new)
+            for attr in ("striker", "non_striker", "bowler", "last_bowler"):
+                if getattr(g, attr, None) == old:
+                    setattr(g, attr, new)
+            g.bowl_hist = [(rm(u), v) for u, v in g.bowl_hist]
+            if old in g.bets:
+                g.bets[new] = g.bets.pop(old)
+            ps = g.__dict__.get("pship")
+            if ps and isinstance(ps.get("by"), dict) and old in ps["by"]:
+                ps["by"][new] = ps["by"].pop(old)
+            pend = getattr(g, "impact_pending", None)
+            if isinstance(pend, dict):
+                if pend.get("uid") == old:
+                    pend["uid"] = new
+                if isinstance(pend.get("bench"), list):
+                    pend["bench"] = [rm(u) for u in pend["bench"]]
+            ug_add(new, g.chat_id)
+            try:
+                persist_live_team_matches(force=True)
+            except Exception:
+                pass
+            txt = f"✅ {html.escape(str(p.name))} is linked and can play now"
+            if p.dm_ok:
+                txt += " - DM connected!"
+            else:
+                txt += ". Please open the bot in DM and press /start so you can get your turn prompts."
+            await ctx.bot.send_message(g.chat_id, txt, parse_mode="HTML")
+        except Exception:
+            logging.getLogger("cricket").exception("relink_live_ghosts")
+
+
 # ---------- broadcast ----------
 async def track(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Remember every DM user and group the bot sees, for /broadcast."""
@@ -2556,6 +2619,8 @@ async def track(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         STORE.add_chat(chat.id, chat.title or "")
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and chat.title:
         CHAT_TITLES[chat.id] = chat.title
+    if u and not u.is_bot and u.username:
+        await relink_live_ghosts(ctx, u)
 
 
 # =====================================================================
