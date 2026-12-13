@@ -62,7 +62,7 @@ PICK_WARN_AT = [30, 15, 5]  # same warning points while a captain is picking
 AUCTION_BACKUP_FILES = ("auction_media_config.json", "auction_sudo.json",
                         "auction_tournament.json", "auction_squads.json", "auction_state.json", "playzone.json",
                         "cricket_tournaments.json", "cricket_clubs.json", "live_tournament_team_matches.json",
-                        "cash.json", "banned.json")
+                        "cash.json", "banned.json", "sudoaccess.json")
 TIMEOUT_PENALTY = 6  # runs deducted from a team when its batter/bowler times out
 # Tournament matches: the captain gets 150 s to send a new batter / bowler (warnings at 90, 60, 30 and 15 s left)
 TOUR_PICK_TIMEOUT = 150
@@ -808,12 +808,90 @@ def save_media_file():
     STORE.save_json("media", MEDIA)
 
 
-def owner_ok(update, strict: bool = False) -> bool:
+def owner_ok(update, strict: bool = False, perm: str = None) -> bool:
     """Owners, plus sudo users (given access with /sudo) unless strict (backup / restore)."""
     uid = update.effective_user.id
     if uid in OWNER_IDS:
         return True
-    return bool(not strict and auction_mode and auction_mode.is_sudo(uid))
+    return not strict and has_perm(uid, perm)
+
+
+# ---------- /sudoaccess: per-person rights ----------
+PERMS = {"ban": "🔨 Ban / Unban", "files": "🖼 Media files", "cash": "💰 Add cash",
+         "broadcast": "📣 Broadcast", "links": "🔗 Playzone / Channel links",
+         "matches": "🏏 Match control", "penalty": "⚖️ Penalty"}
+SUDOACCESS = {int(k): list(v) for k, v in STORE.load_json("sudoaccess", {}).items()}
+
+
+def has_perm(uid: int, perm: str) -> bool:
+    """Owners: everything. A person set up with /sudoaccess: only the ticked rights.
+    A sudo user never set up there keeps full sudo access, as before."""
+    if uid in OWNER_IDS:
+        return True
+    if uid in SUDOACCESS:
+        return perm in SUDOACCESS[uid]
+    return bool(auction_mode and auction_mode.is_sudo(uid))
+
+
+def _save_access():
+    STORE.save_json("sudoaccess", {str(k): v for k, v in SUDOACCESS.items()})
+    backup_soon()
+
+
+def _access_view(uid: int):
+    have = [p for p in PERMS if has_perm(uid, p)]
+    rows = [[InlineKeyboardButton(("✅ " if p in have else "❌ ") + label, callback_data=f"sx:{uid}:{p}")]
+            for p, label in PERMS.items()]
+    rows.append([InlineKeyboardButton("✔️ All", callback_data=f"sx:{uid}:_all"),
+                 InlineKeyboardButton("✖️ None", callback_data=f"sx:{uid}:_none")])
+    text = (f"🛡 <b>SUDO ACCESS</b>\n{LINE}\n👤 {link(uid, known_name(uid))}\n🆔 <code>{uid}</code>\n\n"
+            "Tap a right to turn it on or off.")
+    return text, Markup(rows)
+
+
+def known_name(uid: int) -> str:
+    for hit in known_unames.values():
+        if hit[0] == uid:
+            return hit[1]
+    return str(uid)
+
+
+async def sudoaccess_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/sudoaccess (reply) | @username | <id>  - owner only."""
+    if update.effective_user.id not in OWNER_IDS:
+        return
+    hit = await _ban_target(update, ctx)
+    if not hit or hit[0] <= 0:
+        await update.message.reply_text("Usage: reply to a user with /sudoaccess, or /sudoaccess @username / <user id>")
+        return
+    if hit[0] in OWNER_IDS:
+        await update.message.reply_text("👑 Owners already have every right.")
+        return
+    text, kb = _access_view(hit[0])
+    await update.message.reply_text(text, reply_markup=kb, parse_mode=HTML)
+
+
+async def sudoaccess_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id not in OWNER_IDS:
+        await q.answer("Owners only.", show_alert=True)
+        return
+    _, raw, perm = q.data.split(":")
+    uid = int(raw)
+    have = [p for p in PERMS if has_perm(uid, p)]
+    if perm == "_all":
+        have = list(PERMS)
+    elif perm == "_none":
+        have = []
+    elif perm in have:
+        have.remove(perm)
+    else:
+        have.append(perm)
+    SUDOACCESS[uid] = have
+    _save_access()
+    await q.answer("Saved")
+    text, kb = _access_view(uid)
+    await edit_any(q.message, text, reply_markup=kb, parse_mode=HTML)
 
 
 # ---------- Play Zone (its own setting: not linked with auction or registration groups) ----------
@@ -852,7 +930,7 @@ def _make_link(ref: str, c=None) -> str:
 
 async def _set_zone_link(update, ctx, key: str, label: str, cmdname: str, in_group_ok: bool):
     """Shared by /setplayzone and /setchannel. Saves {key: link} in playzone.json."""
-    if not owner_ok(update):
+    if not owner_ok(update, perm="links"):
         return
     msg, chat = update.message, update.effective_chat
     args = ctx.args
@@ -903,7 +981,7 @@ async def setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def addfile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/addfile 6  - reply to a photo/video/GIF, or send it with this caption."""
     msg = update.message
-    if not owner_ok(update):
+    if not owner_ok(update, perm="files"):
         return
     parts = (msg.text or msg.caption or "").split(maxsplit=1)
     key = norm_key(parts[1]) if len(parts) > 1 else None
@@ -929,7 +1007,7 @@ async def addfile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def delfile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not owner_ok(update):
+    if not owner_ok(update, perm="files"):
         return
     args = list(ctx.args)
     num = int(args.pop()) if len(args) > 1 and args[-1].isdigit() else None
@@ -1160,7 +1238,7 @@ async def restore_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def files_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not owner_ok(update):
+    if not owner_ok(update, perm="files"):
         return
     lines = [f"{'✅' if MEDIA.get(k) else '▫️'} {k.replace('auc_', 'auc')}"
              + (f" ({len(MEDIA[k])} files)" if len(MEDIA.get(k, [])) > 1 else "")
@@ -1242,7 +1320,7 @@ async def cashranking_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def addcash_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/addcash [Cash]  (owner / sudo) - reply to someone, or /addcash @user 500, or just /addcash 500 for yourself."""
-    if not owner_ok(update):
+    if not owner_ok(update, perm="cash"):
         return
     msg = update.message
     amount, uname = None, None
@@ -2700,7 +2778,8 @@ def _save_bans():
 
 
 def _is_staff(uid: int) -> bool:
-    return uid in OWNER_IDS or bool(auction_mode and auction_mode.is_sudo(uid))
+    return (uid in OWNER_IDS or bool(SUDOACCESS.get(uid))
+            or bool(auction_mode and auction_mode.is_sudo(uid)))
 
 
 async def ban_gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2799,7 +2878,7 @@ async def check_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def ban_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/ban (reply) | /ban @username | /ban <id>  [reason]  - owner / sudo only."""
     msg = update.message
-    if not owner_ok(update):
+    if not owner_ok(update, perm="ban"):
         return
     hit = await _ban_target(update, ctx)
     if not hit:
@@ -2813,16 +2892,19 @@ async def ban_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in BANNED:
         await msg.reply_text(f"{html.escape(str(name))} is already banned.")
         return
-    BANNED[uid] = {"name": str(name), "reason": " ".join(rest)[:200]}
+    by = update.effective_user
+    BANNED[uid] = {"name": str(name), "reason": " ".join(rest)[:200], "by": by.id,
+                   "by_name": by.full_name, "at": int(time.time())}
     _save_bans()
     await msg.reply_text(f"🔨 <b>BANNED</b>\n{link(uid, str(name))} (<code>{uid}</code>) can no longer use the bot."
-                         + (f"\n📝 Reason: {html.escape(' '.join(rest)[:200])}" if rest else ""),
+                         + f"\n📝 Reason: {html.escape(' '.join(rest)[:200] or 'Not given')}"
+                         + f"\n👮 Banned by: {link(by.id, by.full_name)}",
                          parse_mode=HTML)
 
 
 async def unban_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    if not owner_ok(update):
+    if not owner_ok(update, perm="ban"):
         return
     hit = await _ban_target(update, ctx)
     if not hit:
@@ -2832,20 +2914,33 @@ async def unban_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid not in BANNED:
         await msg.reply_text("That user isn't banned.")
         return
+    me, info = update.effective_user.id, BANNED[uid]
+    if me not in OWNER_IDS and info.get("by") != me:
+        who = html.escape(info.get("by_name") or "the owner")
+        await msg.reply_text(f"🚫 Only {who} (who banned this user) or the owner can unban.", parse_mode=HTML)
+        return
     BANNED.pop(uid)
     _save_bans()
     await msg.reply_text(f"✅ <b>UNBANNED</b>\n{link(uid, str(name))} can use the bot again.", parse_mode=HTML)
 
 
 async def banlist_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not owner_ok(update):
+    if not owner_ok(update, perm="ban"):
         return
     if not BANNED:
         await update.message.reply_text("No one is banned.")
         return
-    rows = [f"{i}. {link(uid, v['name'])} (<code>{uid}</code>)" + (f" - {html.escape(v['reason'])}" if v.get("reason") else "")
-            for i, (uid, v) in enumerate(BANNED.items(), 1)]
-    await say_long(ctx, update.effective_chat.id, f"🔨 <b>BANNED USERS ({len(BANNED)})</b>\n{LINE}\n" + "\n".join(rows))
+    rows = []
+    for i, (uid, v) in enumerate(BANNED.items(), 1):
+        by = link(v["by"], v.get("by_name") or str(v["by"])) if v.get("by") else "Unknown (old ban)"
+        when = time.strftime("%d %b %Y", time.localtime(v["at"])) if v.get("at") else "—"
+        rows.append(f"<b>{i}. {link(uid, v['name'])}</b>\n"
+                    f"├ 🆔 <code>{uid}</code>\n"
+                    f"├ 📝 Reason: {html.escape(v.get('reason') or 'Not given')}\n"
+                    f"├ 👮 Banned by: {by}\n"
+                    f"└ 📅 Date: {when}")
+    await say_long(ctx, update.effective_chat.id,
+                   f"🔨 <b>BANNED USERS ({len(BANNED)})</b>\n{LINE}\n" + "\n\n".join(rows))
 
 
 BC_USAGE = ("📣 <b>Broadcast</b>\n\n"
@@ -2858,7 +2953,7 @@ BC_USAGE = ("📣 <b>Broadcast</b>\n\n"
 
 async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    if not owner_ok(update):
+    if not owner_ok(update, perm="broadcast"):
         return
     if update.effective_chat.type != ChatType.PRIVATE:
         await msg.reply_text("Please use /broadcast in my DM.")
@@ -2893,8 +2988,8 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if q.from_user.id not in OWNER_IDS:
-        await q.answer("Owners only.", show_alert=True)
+    if not has_perm(q.from_user.id, "broadcast"):
+        await q.answer("You don't have broadcast access.", show_alert=True)
         return
     job = pending_bc.pop(q.from_user.id, None)
     await q.answer()
@@ -3291,7 +3386,7 @@ def _current_match(chat_id: int):
 
 def _may_end(update: Update, m) -> bool:
     """Only the match host, the bot owner or a sudo user."""
-    return update.effective_user.id == m.host_id or owner_ok(update) or tour_host_ok(m, update.effective_user.id)
+    return update.effective_user.id == m.host_id or owner_ok(update, perm="matches") or tour_host_ok(m, update.effective_user.id)
 
 
 async def endgame(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3303,7 +3398,7 @@ async def endgame(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not a:
             await update.message.reply_text("ℹ️ No match is running in this group.")
             return
-        if not (update.effective_user.id == a.host or owner_ok(update)):
+        if not (update.effective_user.id == a.host or owner_ok(update, perm="matches")):
             await update.message.reply_text("🚫 Only the auctioneer, the bot owner or a sudo user can clear this auction.")
             return
         cid = update.effective_chat.id
@@ -5550,7 +5645,7 @@ async def add_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not g or g.state in ("host", "mode"):
         await msg.reply_text("There's no team match to add players to.")
         return
-    if not (_is_staff(user.id) or await is_admin(ctx, g, user.id)):
+    if not (has_perm(user.id, "matches") or await is_admin(ctx, g, user.id)):
         await msg.reply_text("Only the host, an admin or a sudo user can add players.")
         return
     usage = ("Usage: <code>/add A @username</code> or <code>/add B @username</code>\n"
@@ -5629,7 +5724,7 @@ async def _team_edit_guard(update, ctx, what: str):
     if g.tour and what != "remove players from":
         await msg.reply_text("🔒 Players cannot be shifted between teams in a tournament match.")
         return None
-    if not (_is_staff(user.id) or await is_admin(ctx, g, user.id)):
+    if not (has_perm(user.id, "matches") or await is_admin(ctx, g, user.id)):
         await msg.reply_text("Only the host, an admin or a sudo user can do this.")
         return None
     return g
@@ -5722,7 +5817,7 @@ async def penalty_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     Tournament matches: /penalty [Team_Code] [-Runs | Runs].
     A negative number deducts runs (penalty), a positive number adds runs."""
     chat, user, msg = update.effective_chat, update.effective_user, update.message
-    if not _is_staff(user.id):
+    if not has_perm(user.id, "penalty"):
         await msg.reply_text("🚫 Only a sudo user or the bot owner can give a penalty.")
         return
     g = tgames.get(chat.id)
@@ -8313,6 +8408,8 @@ def main():
     app.add_handler(CommandHandler("ban", ban_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
     app.add_handler(CommandHandler("banlist", banlist_cmd))
+    app.add_handler(CommandHandler("sudoaccess", sudoaccess_cmd))
+    app.add_handler(CallbackQueryHandler(sudoaccess_cb, pattern=r"^sx:"))
     app.add_handler(CommandHandler("check", check_cmd))
     app.add_handler(CommandHandler("arenatest", arenatest_cmd))
     if auction_mode:  # registered first so its DM registration conversation wins while active
