@@ -4855,11 +4855,16 @@ def _staff_tour(update):
 
 
 def _reset_blocker(t, m):
-    """-> a reason the match can't be reset, or '' when it can (only free wins / walkovers, group stage)."""
+    """-> a reason the match can't be reset, or '' when it can (only free wins / walkovers of the running group or Super stage)."""
     r = m.get("res") or {}
     if m["status"] != "done" or not r.get("walkover"):
         return "Only a match that ended by free win / walkover can be reset."
-    if m.get("stage", "group") != "group" or t.get("phase") != "group":
+    stage, phase = m.get("stage", "group"), t.get("phase")
+    if stage == "playoff":
+        return "Playoff results can't be reset."
+    if phase == "playoffs":
+        return "Too late: the playoffs have already started."
+    if stage != phase:  # a group match after /endgroupstage: the qualifiers are already fixed
         return "Too late: the group stage has already ended."
     if t["teams"][m["a"]].get("out") or t["teams"][m["b"]].get("out"):
         return "A team in this match forfeited the tournament, so its walkover can't be undone."
