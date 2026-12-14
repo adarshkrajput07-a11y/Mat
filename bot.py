@@ -1034,6 +1034,33 @@ async def delfile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"{key} has {len(files)} file(s). Pick 1-{len(files)}.")
 
 
+async def showfile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/showfile <key> [number] - sends the file(s) saved for that key (e.g. /showfile 1 = the 1-run media)."""
+    if not owner_ok(update, perm="files"):
+        return
+    msg = update.message
+    args = list(ctx.args)
+    num = int(args.pop()) if len(args) > 1 and args[-1].isdigit() else None
+    key = norm_key(" ".join(args)) if args else None
+    files = MEDIA.get(key) if key else None
+    if not files:
+        await msg.reply_text("Usage: /showfile <key> [number]\n"
+                             "e.g. /showfile 1  or  /showfile 6 2\n"
+                             "No file is saved for that key (see /files).")
+        return
+    if num is not None and not 1 <= num <= len(files):
+        await msg.reply_text(f"{key} has {len(files)} file(s). Pick 1-{len(files)}.")
+        return
+    picks = [(num, files[num - 1])] if num else list(enumerate(files, 1))
+    senders = {"photo": msg.reply_photo, "video": msg.reply_video, "animation": msg.reply_animation}
+    for i, m in picks:
+        kind, fid = m.split(":", 1)
+        try:
+            await senders[kind](fid, caption=f"📁 <b>{key}</b> · file #{i} of {len(files)}", parse_mode=HTML)
+        except Exception as e:
+            await msg.reply_text(f"❌ Couldn't send file #{i} of {key}: {e}")
+
+
 _BK = {"job": None, "due": 0.0, "jq": None, "warned": False}
 
 
@@ -8936,6 +8963,7 @@ def main():
     app.add_handler(CallbackQueryHandler(tfollow_cb, pattern=r"^tfo:(y|n)$"))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("delfile", delfile))
+    app.add_handler(CommandHandler("showfile", showfile))
     app.add_handler(CommandHandler("files", files_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CommandHandler("restore", restore_cmd))
