@@ -3211,7 +3211,7 @@ async def _welcome_user(ctx, chat, u):
             _WELCOMED.pop(k, None)
     group = html.escape(chat.title or "the group")
     who = f"@{html.escape(u.username)}" if u.username else link(u.id, u.full_name)
-    kb = Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}")]])  # no start param: "register" opens the auction registration
+    kb = Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}?start=welcome")]])  # any param except "register" (auction registration) = normal /start
     text = (f"👋 {who}, Welcome to <b>{group}</b>.\n\n"
             "<blockquote>🎁 Welcome Bonus : <b>2500 Cash</b> 💸\n"
             "🏏 Play Solo, Team &amp; Tournament matches</blockquote>\n"
