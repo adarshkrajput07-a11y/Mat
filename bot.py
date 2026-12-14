@@ -33,7 +33,7 @@ from telegram import Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
-                          ContextTypes, MessageHandler, TypeHandler, filters)
+                          ChatMemberHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
 _PROCESS_STARTED_AT = time.time()
 
@@ -3196,24 +3196,54 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     menu_kb(update.effective_user.id))
 
 
+_WELCOMED: dict = {}  # (chat_id, user_id) -> time, so the join notice and the chat_member update don't both greet
+
+
+async def _welcome_user(ctx, chat, u):
+    if u.is_bot:
+        return
+    now = time.time()
+    if now - _WELCOMED.get((chat.id, u.id), 0) < 30:
+        return
+    _WELCOMED[(chat.id, u.id)] = now
+    if len(_WELCOMED) > 2000:
+        for k in [k for k, t in _WELCOMED.items() if now - t > 60]:
+            _WELCOMED.pop(k, None)
+    group = html.escape(chat.title or "the group")
+    who = f"@{html.escape(u.username)}" if u.username else link(u.id, u.full_name)
+    kb = Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]])
+    text = (f"👋 {who}, Welcome to <b>{group}</b>.\n\n"
+            "<blockquote>🎁 Welcome Bonus : <b>2500 Cash</b> 💸\n"
+            "🏏 Play Solo, Team &amp; Tournament matches</blockquote>\n"
+            "👇 <b>Click the button below to start me in DM</b>")
+    try:
+        await say_media(ctx, chat.id, "welcome_member", text, kb)
+        logging.getLogger("cricket").info("welcome sent to %s in %s", u.id, chat.id)
+    except Exception:
+        logging.getLogger("cricket").exception("welcome message failed in chat %s", chat.id)
+
+
 async def welcome_new_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Someone joins a group the bot is in: greet them and attach a 'Start Bot in DM' button."""
+    """Telegram's 'X joined' service message -> greet each new member (max 5 per message)."""
     msg, chat = update.effective_message, update.effective_chat
     if not msg or not msg.new_chat_members or chat.type == ChatType.PRIVATE:
         return
-    humans = [u for u in msg.new_chat_members if not u.is_bot]
-    group = html.escape(chat.title or "the group")
-    kb = Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]])
-    for u in humans[:5]:  # cap so a mass-add can't flood the group
-        who = f"@{html.escape(u.username)}" if u.username else link(u.id, u.full_name)
-        try:
-            await say_media(ctx, chat.id, "welcome_member",
-                      f"👋 {who}, Welcome to <b>{group}</b>.\n\n"
-                      "<blockquote>🎁 Welcome Bonus : <b>2500 Cash</b> 💸\n"
-                      "🏏 Play Solo, Team &amp; Tournament matches</blockquote>\n"
-                      "👇 <b>Click the button below to start me in DM</b>", kb)
-        except TelegramError:
-            logging.getLogger("cricket").exception("welcome message failed")
+    logging.getLogger("cricket").info("join notice in %s: %s", chat.id, [u.id for u in msg.new_chat_members])
+    for u in [u for u in msg.new_chat_members if not u.is_bot][:5]:
+        await _welcome_user(ctx, chat, u)
+
+
+async def welcome_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Fallback for groups where Telegram sends no join notice (needs the bot to be an admin)."""
+    cm = update.chat_member
+    if not cm or update.effective_chat.type == ChatType.PRIVATE:
+        return
+    was_in = cm.old_chat_member.status in ("member", "administrator", "creator") or (
+        cm.old_chat_member.status == "restricted" and getattr(cm.old_chat_member, "is_member", False))
+    now_in = cm.new_chat_member.status in ("member", "administrator", "creator") or (
+        cm.new_chat_member.status == "restricted" and getattr(cm.new_chat_member, "is_member", False))
+    if now_in and not was_in:
+        await _welcome_user(ctx, update.effective_chat, cm.new_chat_member.user)
 
 
 async def menu_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -8469,6 +8499,7 @@ def main():
         logging.getLogger("cricket").warning("Mini app not loaded: %s", e)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS & grp, welcome_new_member), group=5)
+    app.add_handler(ChatMemberHandler(welcome_member_update, ChatMemberHandler.CHAT_MEMBER), group=5)
     app.add_handler(CommandHandler("emojiid", emojiid_cmd))
     app.add_handler(CommandHandler("seticon", seticon_cmd))
     app.add_handler(CommandHandler("setplayzone", setplayzone))
@@ -8546,7 +8577,7 @@ def main():
     app.add_handler(CommandHandler("restore", restore_cmd))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Regex(r"^[1-6]$"), dm_delivery))
     app.add_handler(MessageHandler(grp & ShotFilter(), group_shot))
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)  # ALL_TYPES also delivers chat_member (rejoin welcome fallback)
 
 
 if __name__ == "__main__":
