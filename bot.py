@@ -4263,7 +4263,7 @@ def persist_live_team_matches(force=False):
             # Engine-specific rule extensions are added by tournament_mode dynamically.
             for key in ("bowl_rules", "impact_rules", "bet_winner", "all_out",
                         "impact_count", "impact_pending", "impact_used",
-                        "rebat_teams", "rebat_used", "wkt_bonus", "paused"):
+                        "rebat_teams", "rebat_used", "wkt_bonus", "paused", "toss_preset"):
                 if key in g.__dict__:
                     payload[key] = _live_json_value(g.__dict__[key])
             payload["chat_id"] = int(chat_id)
@@ -4328,7 +4328,7 @@ def _restore_live_team_matches():
                 values["resolving"] = False
                 g = TeamGame(**values)
                 for key in ("bowl_rules", "impact_rules", "bet_winner", "impact_count",
-                            "impact_pending", "wkt_bonus", "paused"):
+                            "impact_pending", "wkt_bonus", "paused", "toss_preset"):
                     if key in raw:
                         setattr(g, key, raw[key])
                 for key in ("all_out", "impact_used", "rebat_teams", "rebat_used"):
@@ -6521,6 +6521,14 @@ async def bowling_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------- toss ----------
 async def begin_toss(ctx, g: TeamGame):
     cancel_jobs(ctx, f"tover:{g.chat_id}")
+    preset = g.__dict__.get("toss_preset")
+    if g.tour and preset:  # tournament toss was already done before team selection
+        g.toss_winner, g.bat = preset["winner"], preset["bat_first"]
+        g.state = "busy"
+        g.__dict__["busy_since"] = time.time()
+        g.__dict__["busy_phase"] = "toss"
+        await begin_match(ctx, g)
+        return
     g.state, g.toss_caller = "toss_call", random.choice("AB")
     persist_live_team_matches()
     cap = g.players[g.captains[g.toss_caller]]

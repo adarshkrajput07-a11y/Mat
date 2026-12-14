@@ -3467,6 +3467,10 @@ async def _start_engine(ctx, t, m):
         vc = tm.get("vc")
         if vc and vc in uids and vc != g.captains[side]:
             g.vcs[side] = vc  # the vice-captain may also pick batter/bowler and use /impact, /rebat
+    tz = m.get("toss")  # toss done before the XI picker: begin_toss uses it and skips a second toss
+    if tz:
+        g.toss_preset = {"winner": tz["winner"].upper(), "elect": tz["elect"],
+                         "bat_first": tz["bat_first"].upper()}
     B.tgames[chat] = g
     m["status"] = "live"
     _save()
@@ -3508,12 +3512,6 @@ async def _start_engine(ctx, t, m):
     if chat != t["home"]:
         await B.say(ctx, t["home"], f"▶️ <b>M{no}</b> {esc(a['name'])} vs {esc(b['name'])} has started in "
                     f"<b>{esc(title or _vtitle(t, chat))}</b>.")
-    # The toss was already done before the XI picker (bot toss, winner chose bat / bowl).
-    # bot.py's begin_toss should read g.toss_preset and skip its own coin flip (see the note in the reply).
-    tz = m.get("toss")
-    if tz:
-        g.toss_preset = {"winner": tz["winner"].upper(), "elect": tz["elect"],
-                         "bat_first": tz["bat_first"].upper()}
     await B.begin_toss(ctx, g)
 
 
