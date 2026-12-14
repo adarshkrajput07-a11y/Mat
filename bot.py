@@ -131,6 +131,8 @@ ALIASES.update({
     "ownerbat": "owner_bat", "ownerbatting": "owner_bat", "ownerbatter": "owner_bat",
     "partnership": "partnership", "pship": "partnership", "partnershipmedia": "partnership",
     "usercard": "user_card",
+    # poster sent with the new-member greeting: /addfile welcome_member
+    "welcomemember": "welcome_member", "newmember": "welcome_member", "memberwelcome": "welcome_member",
     # Auction mode media (/addfile aucsold ...): welcome banner, registration, sets, intro video,
     # new-set banner, SOLD / UNSOLD GIFs, final GIF, default player picture
     "aucwelcome": "auc_welcome", "aucregister": "auc_register", "aucsets": "auc_sets",
@@ -154,7 +156,7 @@ ALIASES.update({
     "bothbatter": "both_batter", "bothbatters": "both_batter", "bothready": "both_batter",
 })
 MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
-KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, "
+KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, welcome_member, "
             "lobby, arena, bowling, facetheball, newbatter, scorecard, potm, usercard, "
             "1v1, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
             "aucbid, aucsold, aucunsold, auctrophy, aucplayer, tourwelcome, tourtable, tourlineup, "
@@ -3192,6 +3194,26 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     await say_media(ctx, update.effective_chat.id, "group_welcome", WELCOME,
                     menu_kb(update.effective_user.id))
+
+
+async def welcome_new_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Someone joins a group the bot is in: greet them and attach a 'Start Bot in DM' button."""
+    msg, chat = update.effective_message, update.effective_chat
+    if not msg or not msg.new_chat_members or chat.type == ChatType.PRIVATE:
+        return
+    humans = [u for u in msg.new_chat_members if not u.is_bot]
+    group = html.escape(chat.title or "the group")
+    kb = Markup([[Btn("💬 Start Bot in DM", url=f"https://t.me/{ctx.bot.username}?start=register")]])
+    for u in humans[:5]:  # cap so a mass-add can't flood the group
+        who = f"@{html.escape(u.username)}" if u.username else link(u.id, u.full_name)
+        try:
+            await say_media(ctx, chat.id, "welcome_member",
+                      f"👋 {who}, Welcome to <b>{group}</b>.\n\n"
+                      "<blockquote>🎁 Welcome Bonus : <b>2500 Cash</b> 💸\n"
+                      "🏏 Play Solo, Team &amp; Tournament matches</blockquote>\n"
+                      "👇 <b>Click the button below to start me in DM</b>", kb)
+        except TelegramError:
+            logging.getLogger("cricket").exception("welcome message failed")
 
 
 async def menu_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -8446,6 +8468,7 @@ def main():
     except Exception as e:  # pragma: no cover - the bot works fine without it
         logging.getLogger("cricket").warning("Mini app not loaded: %s", e)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS & grp, welcome_new_member), group=5)
     app.add_handler(CommandHandler("emojiid", emojiid_cmd))
     app.add_handler(CommandHandler("seticon", seticon_cmd))
     app.add_handler(CommandHandler("setplayzone", setplayzone))
