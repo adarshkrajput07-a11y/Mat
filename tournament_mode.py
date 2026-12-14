@@ -3164,7 +3164,7 @@ async def _do_toss(ctx, t, m):
             return
         pk["stage"] = "toss_call"
         text, markup = _call_view(t, m)
-        sent = await B.say(ctx, m["venue"], text, markup)
+        sent = await B.say_media(ctx, m["venue"], "toss_call", text, markup)  # /addfile toss; plain text if none
         pk.setdefault("msgs", []).append(sent.message_id)
         ctx.job_queue.run_once(_toss_call_timeout, TOSS_SECS, data=(t["id"], m["no"]), name=_tc_job(t["id"], m["no"]))
     except Exception as e:

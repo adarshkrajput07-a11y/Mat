@@ -160,6 +160,8 @@ ALIASES.update({
     "striker": "striker_locked", "strikerlocked": "striker_locked",
     "nonstriker": "non_striker_locked", "nonstrikerlocked": "non_striker_locked",
     "bothbatter": "both_batter", "bothbatters": "both_batter", "bothready": "both_batter",
+    # toss-call picture (the Heads / Tails message in team and tournament matches): /addfile toss
+    "toss": "toss_call", "tosscall": "toss_call", "tosstime": "toss_call",
 })
 MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
 KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, welcome_member, "
@@ -168,7 +170,7 @@ KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, gro
             "aucbid, aucsold, aucunsold, auctrophy, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
-            "both_batter, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
+            "both_batter, toss, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
 MEDIA = STORE.load_json("media", {})  # {"run_4": ["video:<file_id>", "photo:<file_id>"], ...}
 # older saves hold one string per key; every key now holds a list of files
 MEDIA = {k: ([v] if isinstance(v, str) else list(v)) for k, v in MEDIA.items() if v}
@@ -6532,7 +6534,7 @@ async def begin_toss(ctx, g: TeamGame):
     g.state, g.toss_caller = "toss_call", random.choice("AB")
     persist_live_team_matches()
     cap = g.players[g.captains[g.toss_caller]]
-    await say_tmp(ctx, g.chat_id,
+    await say_media_tmp(ctx, g.chat_id, "toss_call",  # picture / video added with /addfile toss (plain text if none)
               f"<b>『 🪙 TOSS TIME 』</b>\n{LINE}\n{nm(cap)} ({tname(g.toss_caller)} captain) "
               f"calls the toss.\n<i>“The coin is in the air…”</i>\nHeads or Tails? 👇\n⏳ Auto-called in {CAPTAIN_SECONDS}s.",
               Markup([[Btn("🪙 Heads", callback_data="t:toss:H"),
