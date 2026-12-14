@@ -2027,6 +2027,9 @@ async def tour_cb(update, ctx):
     if act == "tc":
         await _toss_cb(q, ctx, p)
         return
+    if act == "tk":
+        await _toss_call_cb(q, ctx, p)
+        return
     if act == "l":
         mine = _mine(uid)
         await q.answer()
@@ -3025,7 +3028,7 @@ async def _begin_lineup(ctx, t, m):
                 f"🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n{B.LINE}\n"
                 f"🏏 {_ov_txt(r)} · 👥 {r['playing']} playing{late_note}\n"
                 + quote(f"✅ 1) Captain / VC of both teams confirm presence (5 min)\n"
-                        f"🪙 2) Toss by the bot\n"
+                        f"🪙 2) Toss between the captains (Team A calls, the winner chooses bat / bowl)\n"
                         f"📝 3) Playing XI — {esc(a['name'])} first, then {esc(b['name'])} ({wait} each).\n"
                         f"🧢 The captain must play. A team that doesn't show up loses by walkover."))
     for side in ("a", "b"):
@@ -3145,25 +3148,85 @@ def _toss_view(t, m, pk):
                       btn("🎯 Bowl first", f"tour:tc:{t['id']}:{m['no']}:bowl")]])
 
 
+def _call_view(t, m):
+    a, b = t["teams"][m["a"]], t["teams"][m["b"]]
+    text = (f"🪙 <b>TOSS TIME</b>\n🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n{B.LINE}\n"
+            f"🧢 <b>{esc(a['name'])}</b> Captain / VC: call the toss ({TOSS_SECS}s).")
+    return text, kb([[btn("🪙 Heads", f"tour:tk:{t['id']}:{m['no']}:h"),
+                      btn("🪙 Tails", f"tour:tk:{t['id']}:{m['no']}:t")]])
+
+
 async def _do_toss(ctx, t, m):
+    """Step 1: Team A's captain / vice captain calls heads or tails (no coin is flipped yet)."""
     try:
         pk = PICK.get((t["id"], m["no"]))
         if not pk:
             return
-        a, b = t["teams"][m["a"]], t["teams"][m["b"]]
-        flip = await B.say(ctx, m["venue"], f"🪙 <b>TOSS TIME</b>\n🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n"
-                           "The bot is flipping the coin…")
+        pk["stage"] = "toss_call"
+        text, markup = _call_view(t, m)
+        sent = await B.say(ctx, m["venue"], text, markup)
+        pk.setdefault("msgs", []).append(sent.message_id)
+        ctx.job_queue.run_once(_toss_call_timeout, TOSS_SECS, data=(t["id"], m["no"]), name=_tc_job(t["id"], m["no"]))
+    except Exception as e:
+        print("[tournament] toss failed:", repr(e))
+        await _tell(ctx, t, f"⚠️ <b>M{m['no']}</b>: the toss failed ({esc(str(e)[:80])}).")
+
+
+async def _flip_coin(ctx, t, m, pk, call, auto=False):
+    """Step 2: the coin is flipped against the captain's call; whoever is right wins the toss and chooses."""
+    try:
+        a = t["teams"][m["a"]]
+        word = "HEADS" if call == "h" else "TAILS"
+        flip = await B.say(ctx, m["venue"], f"🪙 <b>{esc(a['name'])}</b> "
+                           f"{'did not call in time, the bot called' if auto else 'called'} <b>{word}</b>.\n"
+                           "The coin is in the air…")
         pk.setdefault("msgs", []).append(flip.message_id)
         await asyncio.sleep(2)
-        pk["toss_winner"] = random.choice(("a", "b"))
+        coin = random.choice(("h", "t"))
+        pk["toss_winner"] = "a" if coin == call else "b"
         pk["stage"] = "toss_choice"
+        wt = "HEADS" if coin == "h" else "TAILS"
         text, markup = _toss_view(t, m, pk)
-        sent = await B.say(ctx, m["venue"], text, markup)
+        sent = await B.say(ctx, m["venue"], f"🪙 It's <b>{wt}</b>!\n" + text, markup)
         pk["msgs"].append(sent.message_id)
         ctx.job_queue.run_once(_toss_timeout, TOSS_SECS, data=(t["id"], m["no"]), name=_tc_job(t["id"], m["no"]))
     except Exception as e:
         print("[tournament] toss failed:", repr(e))
         await _tell(ctx, t, f"⚠️ <b>M{m['no']}</b>: the toss failed ({esc(str(e)[:80])}).")
+
+
+async def _toss_call_cb(q, ctx, p):
+    tid, no, call = p[2], int(p[3]), p[4]
+    t = _tour(tid)
+    m = _match(t, no) if t else None
+    pk = PICK.get((int(tid), no))
+    if not t or not m or not pk or m["status"] != "lineup" or pk.get("stage") != "toss_call":
+        await q.answer("This toss call is closed.", show_alert=True)
+        return
+    tm = t["teams"][m["a"]]
+    if q.from_user.id not in (tm["cap"], tm["vc"]):
+        await q.answer(f"Only {tm['name']}'s captain or vice captain can call the toss.", show_alert=True)
+        return
+    pk["stage"] = "toss_flip"  # claimed: a second tap (or the timeout) does nothing
+    for j in ctx.job_queue.get_jobs_by_name(_tc_job(int(tid), no)):
+        j.schedule_removal()
+    await q.answer("Called ✅")
+    try:
+        await q.message.edit_reply_markup(reply_markup=None)
+    except TelegramError:
+        pass
+    await _flip_coin(ctx, t, m, pk, "h" if call == "h" else "t")
+
+
+async def _toss_call_timeout(ctx):
+    tid, no = ctx.job.data
+    t = _tour(tid)
+    m = _match(t, no) if t else None
+    pk = PICK.get((tid, no))
+    if not m or not pk or m["status"] != "lineup" or pk.get("stage") != "toss_call":
+        return
+    pk["stage"] = "toss_flip"
+    await _flip_coin(ctx, t, m, pk, random.choice(("h", "t")), auto=True)
 
 
 async def _finish_toss(ctx, t, m, pk, elect, auto=False):
@@ -6948,4 +7011,5 @@ tick = _tour_fmt(tick)
 _xi_timeout = _tour_fmt(_xi_timeout)
 _presence_timeout = _tour_fmt(_presence_timeout)
 _toss_timeout = _tour_fmt(_toss_timeout)
+_toss_call_timeout = _tour_fmt(_toss_call_timeout)
 on_finish = _tour_fmt(on_finish)
