@@ -2172,91 +2172,128 @@ def _poster_text(img, center, text, size, fill=(255, 255, 255), maxw=None, itali
     img.alpha_composite(lay, (int(center[0] - w / 2), int(center[1] - mid)))
 
 
+# Kit colours per country: (shirt, lettering / trim). None keeps the template's blue and orange.
+_KITS = {
+    "india": None,
+    "pakistan": ((0, 112, 60), (255, 255, 255)),
+    "australia": ((246, 190, 0), (0, 92, 52)),
+    "england": ((26, 40, 110), (225, 30, 50)),
+    "south africa": ((0, 122, 77), (255, 200, 40)),
+    "new zealand": ((32, 32, 36), (255, 255, 255)),
+    "sri lanka": ((12, 50, 140), (255, 196, 0)),
+    "bangladesh": ((0, 106, 78), (244, 42, 65)),
+    "afghanistan": ((0, 74, 200), (230, 40, 40)),
+    "west indies": ((122, 20, 46), (255, 196, 0)),
+    "nepal": ((200, 16, 46), (255, 255, 255)),
+    "ireland": ((0, 154, 68), (255, 255, 255)),
+    "zimbabwe": ((206, 17, 38), (255, 210, 0)),
+    "netherlands": ((240, 100, 0), (255, 255, 255)),
+    "scotland": ((48, 32, 108), (255, 255, 255)),
+    "united arab emirates": ((170, 20, 34), (255, 255, 255)),
+    "united states": ((14, 30, 78), (215, 40, 60)),
+    "canada": ((200, 16, 30), (255, 255, 255)),
+    "south korea": ((225, 232, 245), (205, 30, 55)),
+}
+
+
+def _kit_of(country):
+    if not country:
+        return None
+    key = country.strip().lower()
+    key = {"usa": "united states", "uae": "united arab emirates", "korea": "south korea"}.get(key, key)
+    if key in _KITS:
+        return _KITS[key]
+    hue = sum(map(ord, key)) * 37 % 360  # any other country gets its own steady colour
+    import colorsys
+    return tuple(int(c * 255) for c in colorsys.hsv_to_rgb(hue / 360, 0.8, 0.65)), (255, 255, 255)
+
+
+def _tint(img, colour, ref_s, ref_v):
+    """img recoloured to `colour`, keeping the folds and shadows of the cloth."""
+    from PIL import Image
+    th, ts, tv = Image.new("RGB", (1, 1), colour).convert("HSV").getpixel((0, 0))
+    _, s, v = img.convert("RGB").convert("HSV").split()
+    return Image.merge("HSV", (Image.new("L", img.size, th),
+                               s.point(lambda x: min(255, x * ts // ref_s)),
+                               v.point(lambda x: min(255, x * tv // ref_v)))).convert("RGBA")
+
+
 def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role: str,
               streak: int, jersey, avatar: bytes = None, country: str = None) -> bytes:
-    """1672x941 poster card (assets/usercard_template.png) filled with the player's data.
-    Falls back to the old plain card if the template file is missing."""
+    """1672x941 "Player Stats" poster (assets/usercard_template.png + usercard_jersey.png).
+    Falls back to the old plain card if the template files are missing."""
     import io
-    from PIL import Image, ImageDraw, ImageFilter, ImageOps
-    tpl = next((p for p in _CARD_TEMPLATE_PATHS if os.path.exists(p)), None)
-    if tpl is None:
+    from PIL import Image, ImageDraw, ImageOps
+    base = os.path.dirname(os.path.abspath(__file__))
+    tpl, msk = (next((p for p in (os.path.join(base, "assets", f), os.path.join(base, f)) if os.path.exists(p)), None)
+                for f in ("usercard_template.png", "usercard_jersey.png"))
+    if tpl is None or msk is None:
         return _card_png_classic(r, uid, name, lvl, cur, tier, role, streak, jersey, avatar, country)
     img = Image.open(tpl).convert("RGBA")
-    W, H = img.size
-    WHITE, GOLD = (255, 255, 255), (255, 222, 120)
+    WHITE, ORANGE = (255, 255, 255), (255, 138, 30)
 
-    # ---- header: UID, name (any characters), tier/role/level, win streak
-    _patch(img, (132, 38, 343, 64))
-    _poster_text(img, (237, 50), f"UID: {uid}", 27, WHITE, maxw=200, stroke=None)
-    _patch(img, (100, 98, 395, 160))
-    _poster_text(img, (247, 128), _card_upper(name or "PLAYER"), 46, WHITE, maxw=300, stroke=(3, (6, 28, 90)), minsize=20)
-    _patch(img, (112, 166, 392, 196))
-    _poster_text(img, (250, 181), f"{tier} · {role} · LVL {lvl}".upper(), 25, WHITE, maxw=270, stroke=(2, (6, 28, 90)))
-    _patch(img, (150, 216, 345, 249), feather=4)  # the banner stays; only its text changes
-    _poster_text(img, (247, 232), f"{streak} WIN STREAK" if streak >= 2 else "NO ACTIVE STREAK", 28, GOLD,
-                 maxw=185, stroke=(2, (40, 22, 0)))
+    # ---- the jersey: colour and name follow the country, number follows /jersey
+    kit = _kit_of(country)
+    letters = ORANGE
+    if kit:
+        shirt, letters = kit
+        cloth, trim, _ = Image.open(msk).convert("RGB").split()
+        img = Image.composite(_tint(img, shirt, 235, 205), img, cloth)
+        img = Image.composite(_tint(img, letters, 225, 245), img, trim)
+    dark = (8, 16, 40) if sum(letters) > 250 else WHITE
+    _poster_text(img, (311, 368), (country or "INDIA").upper(), 36, letters, maxw=118, italic=False,
+                 stroke=(1, dark), minsize=12)
+    if jersey is not None:
+        _poster_text(img, (310, 441), str(jersey), 128, letters, maxw=130, italic=False, stroke=(2, dark))
 
-    # ---- jersey number
-    _patch(img, (1026, 62, 1196, 182))
-    _poster_text(img, (1108, 122), f"#{jersey}" if jersey is not None else "#--", 112, WHITE, maxw=150,
-                 stroke=(5, (10, 50, 170)), minsize=40)
+    def put(x, y, text, size, align="r", maxw=110, fill=WHITE):
+        text = str(text)
+        while size > 12 and _mixed_width(text, size, True) > maxw:
+            size -= 1
+        w = _mixed_width(text, size, True)
+        cx = x - w / 2 if align == "r" else x + w / 2 if align == "l" else x
+        _poster_text(img, (cx, y), text, size, fill, italic=False, stroke=None)
+        return w
 
-    # ---- stat tiles (labels are already in the template)
-    avg_conc = r["conceded"] / r["wkts"] if r["wkts"] else 0
-    sr = r["runs"] / r["balls"] * 100 if r["balls"] else 0
-    eco = r["conceded"] / (r["bowl_balls"] / 6) if r["bowl_balls"] else 0
-    wr = r["wins"] / r["matches"] * 100 if r["matches"] else 0
-    bsr = r["bowl_balls"] / r["wkts"] if r["wkts"] else 0
-    rows = (381, 478, 575, 672)
-    cols = (  # (patch x0, patch x1, centre x, max text width, values top->bottom)
-        (185, 385, 258, 150, [f"{r['runs']:,}", f"{sr:.1f}", f"{r['hs']}", f"{r['fours']}/{r['sixes']}"]),
-        (575, 785, 650, 190, [f"{r['wkts']}", f"{r['hattricks']}", f"{r['bowl_balls']}", f"{avg_conc:.1f}"]),
-        (950, 1150, 1022, 185, [f"{eco:.2f}", f"{wr:.1f}%", f"{r['conceded']:,}", f"{bsr:.1f}"]),
-    )
-    for x0, x1, cx, mw, vals in cols:
-        for cy, val in zip(rows, vals):
-            _patch(img, (x0, cy - 25, x1, cy + 21))
-            _poster_text(img, (cx, cy), val, 46, WHITE, maxw=mw, stroke=None, minsize=22)
-
-    # ---- form lights (last 5 results, oldest first)
-    form = (r.get("form") or "")[-5:]
-    d = ImageDraw.Draw(img)
-    for i, cx in enumerate((285, 340, 396, 452, 508)):
-        c = form[i] if i < len(form) else ""
-        base = (60, 235, 100) if c == "W" else (240, 60, 60) if c == "L" else (28, 40, 62)
-        d.ellipse([cx - 22, 753, cx + 22, 797], fill=tuple(int(v * 0.55) for v in base))
-        d.ellipse([cx - 19, 756, cx + 19, 794], fill=base)
-        if c:
-            d.ellipse([cx - 11, 759, cx + 5, 771], fill=tuple(min(255, v + 110) for v in base))  # glossy highlight
-
-    # ---- footer line
-    _patch(img, (126, 826, 1000, 864))
-    foot = f"XP: {cur}/1000  •  {r['matches']} MATCHES  •  {r['wins']} WINS  •  CASH: {cash_total(uid, r):,}"
-    fs = 25
-    while fs > 14 and _mixed_width(foot, fs, True) > 860:
-        fs -= 1
-    wfoot = _mixed_width(foot, fs, True)
-    _poster_text(img, (135 + wfoot / 2 + fs, 845), foot, fs, WHITE, italic=True, stroke=None)
-
-    # ---- round profile picture + caption plate
-    cx, cy, R = 1422, 492, 178
+    # ---- header: picture, name, XP, tier and role
+    NAVY = (10, 36, 100)
+    R = 70
     pic = None
     if avatar:
         try:
             pic = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGB"), (2 * R, 2 * R), Image.LANCZOS)
         except Exception:
             pic = None
-    if pic is None:  # no picture: first letter on a blue disc
-        pic = Image.new("RGB", (2 * R, 2 * R), (18, 52, 130))
-        _draw_mixed(pic, (R, R), ((name or "?").strip() or "?")[:1].upper(), 190, True, (120, 180, 255), anchor="m")
-    mask = Image.new("L", (2 * R * 3, 2 * R * 3), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, 2 * R * 3 - 1, 2 * R * 3 - 1], fill=255)
-    mask = mask.resize((2 * R, 2 * R), Image.LANCZOS)
-    img.paste(pic, (cx - R, cy - R), mask)
-    _patch(img, (1335, 682, 1520, 757))
-    _poster_text(img, (1427, 701), (f"#{jersey} - " if jersey is not None else "") + tier.upper(), 34, WHITE,
-                 maxw=170, stroke=(2, (6, 28, 90)), minsize=18)
-    _poster_text(img, (1427, 738), f"LEVEL {lvl}", 25, WHITE, maxw=150, stroke=(2, (6, 28, 90)))
+    if pic is None:  # no profile picture: the back of their own jersey
+        pic = img.crop((201, 297, 421, 517)).convert("RGB").resize((2 * R, 2 * R), Image.LANCZOS)
+    mask = Image.new("L", (6 * R, 6 * R), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, 6 * R - 1, 6 * R - 1], fill=255)
+    img.paste(pic, (1205 - R, 277 - R), mask.resize((2 * R, 2 * R), Image.LANCZOS))
+    d = ImageDraw.Draw(img)
+    w = put(1295, 257, name or "Player", 34, "l", maxw=205)
+    tx = 1295 + w + 20
+    d.ellipse([tx - 12, 245, tx + 12, 269], fill=(30, 150, 255))
+    d.line([(tx - 6, 257), (tx - 1, 262), (tx + 6, 252)], fill=WHITE, width=4)
+    d.rounded_rectangle([1540, 242, 1640, 272], 10, fill=(30, 130, 240))
+    put(1590, 257, tier.upper(), 21, "c", maxw=90)
+    put(1298, 318, f"{r['xp']:,} EXP", 25, "l", maxw=150)
+    put(1616, 318, f"{role.upper()} · LVL {lvl}", 18, "r", maxw=180, fill=NAVY)
+    d.rounded_rectangle([1298, 337, 1610, 347], 5, fill=(150, 185, 235))
+    d.rounded_rectangle([1298, 337, 1298 + max(10, 312 * cur // 1000), 347], 5, fill=(20, 110, 235))
+
+    # ---- numbers (the other captions are part of the template)
+    avg = r["runs"] / r["innings"] if r["innings"] else 0
+    sr = r["runs"] / r["balls"] * 100 if r["balls"] else 0
+    eco = r["conceded"] / (r["bowl_balls"] / 6) if r["bowl_balls"] else 0
+    for x, val, label in ((1222, r["runs"], "RUNS"), (1393, r["wkts"], "WICKETS"), (1555, r["matches"], "MATCHES")):
+        put(x, 440, f"{val:,}", 25, "c")
+        put(x, 461, label, 13, "c", fill=(175, 210, 255))
+    for x, y, val in (
+            (1386, 503, r["hs"]), (1386, 544, f"{sr:.1f}"), (1386, 585, f"{r['hundreds']} / {r['fifties']}"),
+            (1630, 503, f"{avg:.2f}"), (1630, 544, f"{r['fours']} / {r['sixes']}"), (1630, 585, r["ducks"]),
+            (1386, 686, f"{r['bowl_balls'] // 6}.{r['bowl_balls'] % 6}"), (1386, 721, r["hattricks"]),
+            (1630, 686, f"{eco:.2f}"), (1386, 820, r["potm"]), (1630, 820, f"{cash_total(uid, r):,}")):
+        put(x, y, val, 23)
 
     out = io.BytesIO()
     img.convert("RGB").save(out, format="JPEG", quality=93, subsampling=0)
