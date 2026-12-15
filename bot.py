@@ -592,6 +592,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "💵 <b>Cash</b>\n<blockquote>/balance · your Cash\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
+             "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group</blockquote>"
              "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
@@ -1512,7 +1513,136 @@ def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
         STORE.update_matches(updates)
     except Exception as e:  # never break the game because the database hiccuped
         print("[store] could not save match stats:", e)
+    gstats_add(chat_id, updates)
     return "\n".join(lines)
+
+
+# ---------- /leaderboard (whole bot) and /gleaderboard (this group) ----------
+GSTATS = STORE.load_json("gstats", {})  # {"<chat id>": {"<uid>": {"name": ..., totals of matches in that group}}}
+_LB_SUM = ("runs", "wkts", "sixes", "fifties", "hundreds", "ducks", "gems")
+LB_CATS = {  # code: (button, title, stats column)
+    "duck": ("Duck Ranking", "DUCK RANKING", "ducks"),
+    "six": ("Sixes", "MOST SIXES", "sixes"),
+    "wkt": ("Wickets", "MOST WICKETS", "wkts"),
+    "run": ("Total Runs", "TOTAL RUNS", "runs"),
+    "fif": ("Half-Centuries", "HALF-CENTURIES", "fifties"),
+    "ton": ("Centuries", "CENTURIES", "hundreds"),
+    "hs": ("Most Runs in a Match", "MOST RUNS IN A MATCH", "hs"),
+    "cash": ("Cash Ranking", "CASH RANKING", "gems"),
+}
+LB_PAGE = 20
+
+
+def gstats_add(chat_id, updates):
+    """Add one finished match to the totals of the group it was played in."""
+    if not chat_id:
+        return
+    try:
+        group = GSTATS.setdefault(str(chat_id), {})
+        for u in updates:
+            r = group.setdefault(str(u["uid"]), {})
+            r["name"] = u["name"]
+            r["hs"] = max(r.get("hs", 0), u["hs"])
+            for k in _LB_SUM:
+                r[k] = r.get(k, 0) + u["inc"][k]
+        STORE.save_json("gstats", GSTATS)
+    except Exception as e:  # never break a finished match because of this
+        print("[gstats] could not save:", e)
+
+
+def _lb_values(scope: str, chat_id: int, cat: str):
+    """[(value, uid, name)], best first."""
+    col = LB_CATS[cat][2]
+    vals = {}
+    if scope == "g":
+        for uid, r in GSTATS.get(str(chat_id), {}).items():
+            vals[int(uid)] = (r.get(col, 0), r.get("name"))
+    else:
+        for r in STORE.all_stats():
+            uid = r.get("uid", r.get("id"))
+            key = uid if uid is not None else "n:" + str(r.get("name"))
+            v = r.get(col) or 0
+            if cat == "cash":
+                v = cash_earned(uid, r) + (cash_delta(uid) if uid is not None else 0)
+            vals[key] = (v, r.get("name"))
+        if cat == "cash":  # people who only have top-ups / bets and never played
+            for k, e in CASH.items():
+                if str(k).lstrip("-").isdigit() and int(k) not in vals:
+                    vals[int(k)] = (cash_delta(int(k)), e.get("n"))
+    return sorted(((v, uid, str(n or "Player")) for uid, (v, n) in vals.items() if v > 0),
+                  key=lambda x: (-x[0], x[2].lower()))
+
+
+def _lb_who(uid, name: str) -> str:
+    flag = jersey = ""
+    if isinstance(uid, int):
+        try:
+            import profile_mode
+            c = profile_mode.country_of(uid)
+            flag = f"{c[0]} " if c else ""
+        except Exception:
+            pass
+        n = jersey_of(uid)
+        jersey = f"[#{n}] " if n is not None else ""
+    return flag + jersey + html.escape(name[:40])
+
+
+def _lb_menu(scope: str):
+    title = "GROUP HALL OF FAME" if scope == "g" else "HALL OF FAME"
+    btns = [InlineKeyboardButton(c[0], callback_data=f"lb:{scope}:{k}:0") for k, c in LB_CATS.items()]
+    kb = InlineKeyboardMarkup([btns[i:i + 2] for i in range(0, len(btns), 2)])
+    return f"🏆 <b>{title}</b>\n{LINE}\nPick a ranking:", kb
+
+
+def _lb_page(scope: str, chat_id: int, cat: str, page: int):
+    try:
+        rows = _lb_values(scope, chat_id, cat)
+    except Exception as e:
+        print("[leaderboard] could not read stats:", e)
+        rows = []
+    pages = max(1, (len(rows) + LB_PAGE - 1) // LB_PAGE)
+    page = max(0, min(page, pages - 1))
+    body = "\n".join(f"{i}. {_lb_who(uid, name)} — {v:,}"
+                     for i, (v, uid, name) in enumerate(rows[page * LB_PAGE:(page + 1) * LB_PAGE], page * LB_PAGE + 1))
+    where = "THIS GROUP" if scope == "g" else "ALL GROUPS"
+    text = (f"🏆 <b>{LB_CATS[cat][1]}</b> · {where}\n👥 Total players: {len(rows)} · Page {page + 1}/{pages}\n"
+            f"{LINE}\n{body or 'No entries yet.'}")
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Back", callback_data=f"lb:{scope}:{cat}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"lb:{scope}:{cat}:{page + 1}"))
+    kb = [nav] if nav else []
+    kb.append([InlineKeyboardButton("📋 Return to Ranking menu", callback_data=f"lb:{scope}:menu:0")])
+    return text, InlineKeyboardMarkup(kb)
+
+
+async def leaderboard_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/leaderboard - rankings across the whole bot."""
+    text, kb = _lb_menu("a")
+    await update.message.reply_text(text, parse_mode=HTML, reply_markup=kb)
+
+
+async def gleaderboard_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/gleaderboard - rankings of this group only."""
+    if update.effective_chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Use /gleaderboard in a group. For the whole bot use /leaderboard.")
+        return
+    text, kb = _lb_menu("g")
+    await update.message.reply_text(text, parse_mode=HTML, reply_markup=kb)
+
+
+async def leaderboard_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, scope, cat, page = q.data.split(":")
+    await q.answer()
+    if cat != "menu" and cat not in LB_CATS:
+        return
+    text, kb = _lb_menu(scope) if cat == "menu" else _lb_page(scope, q.message.chat.id, cat, int(page))
+    try:
+        await q.edit_message_text(text, parse_mode=HTML, reply_markup=kb)
+    except TelegramError:
+        pass
 
 
 # ---------- head to head (/h2h) ----------
@@ -8965,6 +9095,9 @@ def main():
     app.add_handler(CommandHandler("bothealth", bothealth_cmd))
     app.add_handler(CommandHandler(["user_ranks", "userranks"], user_ranks_cmd))
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))
+    app.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
+    app.add_handler(CommandHandler("gleaderboard", gleaderboard_cmd))
+    app.add_handler(CallbackQueryHandler(leaderboard_cb, pattern=r"^lb:[ag]:"))
     app.add_handler(CommandHandler("addcash", addcash_cmd))
     app.add_handler(CommandHandler("give", give_cmd))
     app.add_handler(CommandHandler(["balance", "bal"], balance_cmd))

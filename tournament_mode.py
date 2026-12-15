@@ -23,7 +23,8 @@ Team matches only.  Flow:
   /dummytourmatch [@Captain1] [@Captain2] (host / sudo / owner) runs a throw-away test match that starts in 5 minutes.
 
   Live match: /declare (batting captain / host closes the innings), /forfeit (captain: forfeits that match;
-  host: /forfeit [Team_Code] removes the team from the whole tournament, even mid-match).
+  host: /forfeit [Team_Code] removes the team from the whole tournament, even mid-match;
+  /unforfeit [Team_Code] brings it back).
 
 bot.py calls setup(<bot module>) and register(app) once, and on_finish() after every match.
 """
@@ -269,6 +270,7 @@ def register(app):
     app.add_handler(CommandHandler("freewin", freewin_cmd))
     app.add_handler(CommandHandler("resetmatch", resetmatch_cmd))
     app.add_handler(CommandHandler("forfeit", forfeit_cmd))
+    app.add_handler(CommandHandler("unforfeit", unforfeit_cmd))
     app.add_handler(CommandHandler("dummytourmatch", dummytourmatch_cmd, filters=filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("declare", declare_cmd, filters=filters.ChatType.GROUPS & _TourGame()))
     app.add_handler(CallbackQueryHandler(_declare_cb, pattern=r"^dcl:(yes|no):\d+:\d+$"))
@@ -5068,8 +5070,47 @@ async def forfeit_cmd(update, ctx):
     await _reply_kb(msg, f"⚠️ <b>{esc(tm['name'])}</b> will forfeit <b>{esc(t['name'])}</b>.\n{B.LINE}\n"
                       f"🎁 <b>{len(left)}</b> unplayed or running match(es) become wins for their opponents "
                       "(a match in progress ends right now).\n"
-                      "Matches already played keep their results. This can't be undone.", kb([[btn("✅ Yes, forfeit", f"tour:ff:{t['id']}:{tm['id']}"),
+                      "Matches already played keep their results. The host can undo this with /unforfeit until that stage ends.", kb([[btn("✅ Yes, forfeit", f"tour:ff:{t['id']}:{tm['id']}"),
                                                              btn("❌ No", f"tour:ffn:{t['id']}:{tm['id']}")]]))
+
+
+async def unforfeit_cmd(update, ctx):
+    """/unforfeit [Team_Code] - host / sudo: brings a forfeited team back; its free wins against it are removed."""
+    msg = update.message
+    t, err = _staff_tour(update)
+    if err:
+        await msg.reply_text(err)
+        return
+    if not ctx.args:
+        await _reply(msg, "Usage: <code>/unforfeit [Team_Code]</code>\nSee the codes with /toursquad.")
+        return
+    tm = _find_team(t, " ".join(ctx.args))
+    if not tm:
+        await msg.reply_text("I couldn't find that team. Use its code (see /toursquad).")
+        return
+    if not tm.get("out"):
+        await msg.reply_text(f"{tm['name']} hasn't forfeited.")
+        return
+    phase = t.get("phase")
+    if phase in ("playoffs", "done"):
+        await msg.reply_text("Too late: the playoffs have started or the tournament is over.")
+        return
+    wins = []
+    for m in t["matches"]:
+        r = m.get("res") or {}
+        if (m["status"] == "done" and tm["id"] in (m["a"], m["b"]) and r.get("walkover")
+                and r.get("winner") != tm["id"] and "forfeited the tournament)" in r.get("text", "")):
+            wins.append(m)
+    if any(m.get("stage", "group") != phase for m in wins):
+        await msg.reply_text("Too late: the stage in which this team forfeited has already ended.")
+        return
+    tm.pop("out", None)
+    for m in wins:
+        _reset_match(t, m)
+    _save()
+    nos = ", ".join(f"M{m['no']}" for m in wins) or "none"
+    await _reply(msg, f"✅ <b>{esc(tm['name'])}</b> is back in <b>{esc(t['name'])}</b>.\n"
+                      f"Matches reopened: <b>{nos}</b>. Schedule them again with /schedule.")
 
 
 async def _forfeit_cb(q, ctx, p):
