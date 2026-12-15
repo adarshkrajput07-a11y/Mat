@@ -11,7 +11,7 @@ Team matches only.  Flow:
   /hpanel   host panel: venues, date/time/venue per match, fixtures, points table, auto-schedule
   /edittour tournament rules: overs, playing XI size, mode, pick time, timezone, points, Test mode (2 innings a side)
   Teams: /addteam /addcap /addvc /addsquad /removesquad /rmsquad /syncsquad /setsquadsize /squadcap /squadvc /setteamlogo /removesquadlogo /changecap /squad
-  Stats: /tourrecords /orangecap /purplecap /mvprace
+  Stats: /tourrecords /orangecap /purplecap /mvprace /mytourstats
   Stat fixes (host): /addtourruns [runs] and /addtourwicket [wickets] (reply to / @mention the player; negative numbers take stats away)
   Stages: group -> /endgroupstage -> (Super N: one group, or 2-4 groups with their own points tables)
           -> /startplayoffs -> Qualifier 1 / Eliminator / Qualifier 2 / Final
@@ -239,7 +239,7 @@ def register(app):
     for name, fn in (("addteam", addteam_cmd), ("addcap", addcap_cmd), ("addvc", addvc_cmd),
                      ("squadcap", squadcap_cmd), ("squadvc", squadvc_cmd), ("addsquad", addsquad_cmd), ("rmsquad", removesquad_cmd),
                      ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd),
-                     ("mysquad", mysquad_cmd), ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
+                     ("mysquad", mysquad_cmd), ("mytourstats", mytourstats_cmd), ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
                      ("purplecap", purplecap_cmd), ("mvprace", mvprace_cmd),
                      ("addtourruns", addtourruns_cmd), ("addtourwicket", addtourwicket_cmd),
                      ("addtourwickets", addtourwicket_cmd),
@@ -6016,6 +6016,64 @@ async def addtourruns_cmd(update, ctx):
 
 async def addtourwicket_cmd(update, ctx):
     await _add_tour_stat(update, ctx, "wkts", "wickets", "addtourwicket")
+
+
+def _rank(rows, uid):
+    return next((i for i, a in enumerate(rows, 1) if a["uid"] == uid), None)
+
+
+def my_tour_stats_text(t, uid, name):
+    """The /mytourstats card of one player in tournament `t` (None if the player is in no team of it)."""
+    tm = _team_of_uid(t, uid)
+    if not tm:
+        return None
+    tot = player_totals(t)
+    a = tot.get(uid) or {"uid": uid, "m": 0, "inn": 0, "runs": 0, "balls": 0, "fours": 0, "sixes": 0, "hs": 0,
+                         "wkts": 0, "bb": 0, "rc": 0, "bw": 0, "br": 0, "potm": 0}
+    rows = list(tot.values())
+    r_orange = _rank(sorted((x for x in rows if x["runs"] > 0), key=lambda x: (-x["runs"], x["balls"])), uid)
+    r_purple = _rank(sorted((x for x in rows if x["wkts"] > 0), key=lambda x: (-x["wkts"], x["rc"], x["bb"])), uid)
+    r_mvp = _rank(sorted((x for x in rows if mvp_points(x) > 0),
+                         key=lambda x: (-mvp_points(x), -x["wkts"], -x["runs"])), uid)
+    tag = lambda r: f"  <i>(#{r})</i>" if r else ""
+    sr = a["runs"] * 100 / a["balls"] if a["balls"] else 0.0
+    avg = a["runs"] / a["inn"] if a["inn"] else 0.0
+    eco = a["rc"] * 6 / a["bb"] if a["bb"] else 0.0
+    note = "" if a["m"] else "\n<i>No match played yet in this tournament.</i>"
+    return (f"<b>『 🏏 MY TOURNAMENT STATS 』</b>\n{B.LINE}\n"
+            f"👤 {B.link(uid, _pname(tm, uid) or name)}\n"
+            f"🛡 Team: <b>{esc(tm['name'])}</b> <code>{esc(tm['code'])}</code>\n"
+            f"🏆 {esc(t.get('name', 'Tournament'))}\n"
+            f"<blockquote>🎮 Matches: <b>{a['m']}</b> · 🌟 POTM: <b>{a['potm']}</b>\n"
+            f"⭐ MVP points: <b>{mvp_points(a)}</b>{tag(r_mvp)}</blockquote>\n"
+            f"🏏 <b>BATTING</b>\n"
+            f"<blockquote>🏅 Runs: <b>{a['runs']}</b>{tag(r_orange)}\n"
+            f"🔝 Highest: <b>{a['hs']}</b>\n"
+            f"⚖️ Average: <b>{avg:.2f}</b>\n"
+            f"⚡ Strike Rate: <b>{sr:.1f}</b>\n"
+            f"💣 6s | 4s: <b>{a['sixes']}</b> | <b>{a['fours']}</b></blockquote>\n"
+            f"⚾ <b>BOWLING</b>\n"
+            f"<blockquote>🎯 Wickets: <b>{a['wkts']}</b>{tag(r_purple)}\n"
+            f"🏆 Best: <b>{a['bw']}/{a['br']}</b>\n"
+            f"⏱ Overs: <b>{a['bb'] // 6}.{a['bb'] % 6}</b>\n"
+            f"📉 Economy: <b>{eco:.2f}</b></blockquote>{note}")
+
+
+async def mytourstats_cmd(update, ctx):
+    """/mytourstats - your stats in the tournament running in this group (reply to someone to see theirs)."""
+    msg = update.message
+    t = _read_tour(update)
+    if not t:
+        await msg.reply_text("I couldn't tell which tournament. Use this in the tournament group.")
+        return
+    rep = msg.reply_to_message
+    u = rep.from_user if rep and rep.from_user and not rep.from_user.is_bot else update.effective_user
+    text = my_tour_stats_text(t, u.id, u.full_name)
+    if not text:
+        who = "You are" if u.id == update.effective_user.id else f"{esc(u.full_name)} is"
+        await _reply(msg, f"{who} not in any team of <b>{esc(t.get('name', 'this tournament'))}</b>.")
+        return
+    await _reply(msg, text)
 
 
 async def orangecap_cmd(update, ctx):
