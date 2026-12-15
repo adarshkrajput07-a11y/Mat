@@ -69,6 +69,7 @@ TOUR_PICK_TIMEOUT = 150
 TOUR_PICK_WARN_AT = [90, 60, 30, 15]
 # Test mode (team / tournament matches): 2 innings a side, no over limit
 TEST_LIVES = 3          # hearts a batter has in each innings
+NORMAL_MAX_ZEROS = 2   # normal team match: playing MORE than this many 0s in a row is OUT (3rd 0 in a row)
 TEST_MAX_ZEROS = 2      # 0s a batter may play in ONE over; every extra 0 costs a life
 TEST_POWER_AFTER = 10   # after this many balls a batter faces, the next ball is a free 1-6 "power ball"
 TEST_FOLLOW_ON = 100    # first-innings lead that allows the follow-on
@@ -325,10 +326,7 @@ def owner_bat_text(who: str, role: str = "NEW BATTER", side: str = "") -> str:
 async def solo_new_batter(ctx, g):
     """Solo / 1v1: announce the batter who just came in (a special post when a bot owner bats)."""
     p = striker(g)
-    if p.uid in OWNER_IDS:
-        await say_media(ctx, g.chat_id, "owner_bat", owner_bat_text(nm(p), "NEW BATTER"))
-    else:
-        await say_media(ctx, g.chat_id, "new_batter", new_batter_text(nm(p)))
+    await say_media(ctx, g.chat_id, "new_batter", new_batter_text(nm(p)))
 
 
 # ---- partnerships (team matches): 30 / 50 / 100 / 150 / 200 runs ----
@@ -521,6 +519,7 @@ class Player:
     inn_balls: int = 0
     lives: int = 3       # Test mode: hearts left in this innings
     ov_zeros: int = 0    # Test mode: 0s played in the current over
+    zero_run: int = 0    # normal team match: 0s played in a row (reset by any run)
 
 
 @dataclass
@@ -5501,8 +5500,8 @@ async def impact_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def rebat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     g = tgames.get(update.effective_chat.id)
     club = _club_rules(g) if g else None
-    if not g or not (g.tour or club) or g.state not in PLAY_STATES:
-        await update.message.reply_text("/rebat is available only in a live tournament or club match.")
+    if not g or g.state not in PLAY_STATES:
+        await update.message.reply_text("/rebat works only during a live team match.")
         return
     if g.so:
         await update.message.reply_text("🔁 /rebat can't be used during a Super Over.")
@@ -5520,7 +5519,7 @@ async def rebat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if ir["either_or"] and getattr(g, "impact_count", {}).get(g.bat, 0) > 0:
                 await update.message.reply_text("Your team used Impact — with 'Either one only', Rebat is no longer available.")
                 return
-        elif not club["rebat"]:
+        elif club and not club["rebat"]:  # normal team match: Rebat is always allowed
             await update.message.reply_text("Rebat is OFF for club matches (the owner can turn it on in /clubsetup).")
             return
         if update.effective_user.id != g.host_id and not tour_host_ok(g, update.effective_user.id) \
@@ -5547,6 +5546,7 @@ async def rebat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("This batter has already used their Rebat.")
             return
         g.out.remove(target); g.wkts = max(0, g.wkts - 1)
+        g.players[target].zero_run = 0
         g.rebat_used = getattr(g, "rebat_used", set()); g.rebat_used.add(target)
         if g.tour:
             g.rebat_teams = getattr(g, "rebat_teams", set()); g.rebat_teams.add(g.bat)
@@ -7080,9 +7080,7 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
     g.players[uid].batted = True
     g.players[uid].ov_zeros = 0
     who, side = nm(g.players[uid]), team_label(g, g.bat)
-    if uid in OWNER_IDS:  # a bot owner is batting: special post instead of NEW BATTER / STRIKER / NON-STRIKER
-        await say_media(ctx, g.chat_id, "owner_bat", owner_bat_text(who, role, side))
-    elif role == "NEW BATTER":
+    if role == "NEW BATTER":
         text = (f"🟢 <b>{role} IN!</b>\n{quote_block(random.choice(NEWBAT_QUOTES))}"
                 f"{who} takes guard at the crease.")
         await say_media(ctx, g.chat_id, "new_batter", text)
@@ -7258,7 +7256,16 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
     bowl.balls_bowled += 1
     g.balls += 1
     ovs = f"{(g.balls - 1) // 6}.{(g.balls - 1) % 6 + 1}"
-    lives_out, life_msg = False, ""
+    lives_out, life_msg, zero_out = False, "", False
+    if not g.test and not timed_out:  # normal match: too many 0s in a row is out
+        if shot == 0:
+            bat.zero_run += 1
+            if bat.zero_run > NORMAL_MAX_ZEROS and shot != g.bowl_value:
+                zero_out = True
+            elif bat.zero_run == NORMAL_MAX_ZEROS and shot != g.bowl_value:
+                life_msg = f"\n⚠️ {nm(bat)} has played {bat.zero_run} zeros in a row. One more 0 and they are OUT!"
+        else:
+            bat.zero_run = 0
     if g.test:
         bat.inn_balls += 1
         if not timed_out and shot == 0:
@@ -7277,7 +7284,7 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         survived = bat.lives > 0
 
     drs_res = None
-    if g.real and not timed_out and not lives_out and shot == g.bowl_value:
+    if g.real and not timed_out and not lives_out and not zero_out and shot == g.bowl_value:
         drs_res = await real_drs(ctx, g, bat, bowl)  # Real Cricket: batter / captain may review (3 per innings)
 
     if survived:
@@ -7291,13 +7298,13 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
     elif drs_res == "notout":  # DRS overturned it: the batter survives, the ball is a dot
         bowl.wkt_streak = 0
         _log(g, ovs, 0, bat, bowl, "DRS: not out")
-    elif timed_out or lives_out or shot == g.bowl_value:
+    elif timed_out or lives_out or zero_out or shot == g.bowl_value:
         g.wkts += 1
         g.out.add(bat.uid)
         g.striker = None
         pship_reset(g)  # the partnership ends with the wicket
         bat.ducks += br == 0
-        if not timed_out and not lives_out:
+        if not timed_out and not lives_out and not zero_out:
             bowl.wickets += 1
             bowl.wkt_streak += 1
             if br == 0:
@@ -7305,6 +7312,10 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
             else:
                 kind, wq = "BOWLED", rq(BOWLED_QUOTES)
             line = f"<b>{kind}</b> · {nm(bowl)} STRIKES!\n<i>“{wq}”</i>"
+        elif zero_out:
+            kind = "TOO MANY DOTS"
+            line = (f"<b>TOO MANY ZEROS</b> · {NORMAL_MAX_ZEROS + 1} dots in a row!\n"
+                    "<i>“Dot pe dot, ab pavilion ka rasta pakdo guru!”</i>")
         elif lives_out:
             kind = "OUT OF LIVES"
             line = (f"<b>OUT OF LIVES</b> · {hearts(bat)} no hearts left!\n"
@@ -7316,7 +7327,7 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket",
                         f"💥 <b>W I C K E T !</b>\n<blockquote>{line}</blockquote>"
                         f"❌ {nm(bat)} · <b>{br}</b> ({bb}b) · {bat.fours}×4 {bat.sixes}×6\n"
-                        + ("" if timed_out or lives_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
+                        + ("" if timed_out or lives_out or zero_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
                         + f"📊 {score_line(g)}")
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
@@ -8839,14 +8850,23 @@ def _log(g, ov, k, bat, bowl, txt):
 
 
 def _board_kb(ctx, chat_id, live=True):
-    """'See live scoring' button (opens the mini app on this match). None when the mini app is off."""
+    """'Open Mini App' button under the /score message (full live scoreboard). None when the mini app is off."""
     if not live:
         return None
     try:
         import miniapp
-        return miniapp.live_markup(ctx.bot.username, chat_id)
+        kb = miniapp.live_markup(ctx.bot.username, chat_id)
     except Exception:
         return None
+    if not kb:
+        return None
+    try:  # same button(s), labelled "Open Mini App"
+        rows = [[InlineKeyboardButton("📱 Open Mini App", url=b.url, web_app=b.web_app,
+                                      callback_data=b.callback_data) for b in row]
+                for row in kb.inline_keyboard]
+        return InlineKeyboardMarkup(rows)
+    except Exception:
+        return kb
 
 
 async def _drop_board(ctx, rec):
