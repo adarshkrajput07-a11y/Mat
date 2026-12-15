@@ -1520,16 +1520,23 @@ def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
 # ---------- /leaderboard (whole bot) and /gleaderboard (this group) ----------
 GSTATS = STORE.load_json("gstats", {})  # {"<chat id>": {"<uid>": {"name": ..., totals of matches in that group}}}
 _LB_SUM = ("runs", "wkts", "sixes", "fifties", "hundreds", "ducks", "gems")
-LB_CATS = {  # code: (button, title, stats column)
-    "duck": ("Duck Ranking", "DUCK RANKING", "ducks"),
-    "six": ("Sixes", "MOST SIXES", "sixes"),
-    "wkt": ("Wickets", "MOST WICKETS", "wkts"),
-    "run": ("Total Runs", "TOTAL RUNS", "runs"),
-    "fif": ("Half-Centuries", "HALF-CENTURIES", "fifties"),
-    "ton": ("Centuries", "CENTURIES", "hundreds"),
-    "hs": ("Most Runs in a Match", "MOST RUNS IN A MATCH", "hs"),
-    "cash": ("Cash Ranking", "CASH RANKING", "gems"),
+LB_CATS = {  # code: (button, title, stats column, button colour); listed in menu order
+    "run": ("🔥 Run Machines", "🔥 RUN MACHINES", "runs", "success"),
+    "wkt": ("🎯 Wicket Hunters", "🎯 WICKET HUNTERS", "wkts", "primary"),
+    "six": ("🚀 Six Smashers", "🚀 SIX SMASHERS", "sixes", "primary"),
+    "hs": ("💥 Best Knock", "💥 BEST KNOCK", "hs", "success"),
+    "ton": ("👑 Century Kings", "👑 CENTURY KINGS", "hundreds", "success"),
+    "fif": ("⭐ Fifty Stars", "⭐ FIFTY STARS", "fifties", "primary"),
+    "duck": ("🦆 Duck Club", "🦆 DUCK CLUB", "ducks", "danger"),
+    "cash": ("💰 Rich List", "💰 RICH LIST", "gems", "danger"),
 }
+
+
+def _lb_btn(label: str, data: str, style: str):
+    """A coloured button: style is primary (blue), success (green) or danger (red)."""
+    return InlineKeyboardButton(label, callback_data=data, api_kwargs={"style": style})
+
+
 LB_PAGE = 20
 
 
@@ -1588,10 +1595,12 @@ def _lb_who(uid, name: str) -> str:
 
 
 def _lb_menu(scope: str):
-    title = "GROUP HALL OF FAME" if scope == "g" else "HALL OF FAME"
-    btns = [InlineKeyboardButton(c[0], callback_data=f"lb:{scope}:{k}:0") for k, c in LB_CATS.items()]
-    kb = InlineKeyboardMarkup([btns[i:i + 2] for i in range(0, len(btns), 2)])
-    return f"🏆 <b>{title}</b>\n{LINE}\nPick a ranking:", kb
+    title = "STADIUM LEGENDS" if scope == "g" else "MATRIX LEGENDS"
+    btns = [_lb_btn(c[0], f"lb:{scope}:{k}:0", c[3]) for k, c in LB_CATS.items()]
+    # one wide button on top and at the bottom, pairs in between
+    kb = InlineKeyboardMarkup([btns[:1]] + [btns[i:i + 2] for i in range(1, len(btns) - 1, 2)] + [btns[-1:]])
+    where = "Heroes of this group" if scope == "g" else "Heroes of every group"
+    return f"『 🏟 <b>{title}</b> 』\n{LINE}\n<blockquote>{where}\nChoose your battle 👇</blockquote>", kb
 
 
 def _lb_page(scope: str, chat_id: int, cat: str, page: int):
@@ -1602,18 +1611,19 @@ def _lb_page(scope: str, chat_id: int, cat: str, page: int):
         rows = []
     pages = max(1, (len(rows) + LB_PAGE - 1) // LB_PAGE)
     page = max(0, min(page, pages - 1))
-    body = "\n".join(f"{i}. {_lb_who(uid, name)} — {v:,}"
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    body = "\n".join(f"{medals.get(i, f'<code>{i:>2}</code>')} {_lb_who(uid, name)}  ➜  <b>{v:,}</b>"
                      for i, (v, uid, name) in enumerate(rows[page * LB_PAGE:(page + 1) * LB_PAGE], page * LB_PAGE + 1))
-    where = "THIS GROUP" if scope == "g" else "ALL GROUPS"
-    text = (f"🏆 <b>{LB_CATS[cat][1]}</b> · {where}\n👥 Total players: {len(rows)} · Page {page + 1}/{pages}\n"
-            f"{LINE}\n{body or 'No entries yet.'}")
+    where = "This group" if scope == "g" else "All groups"
+    text = (f"『 <b>{LB_CATS[cat][1]}</b> 』\n{LINE}\n<blockquote>{body or 'No entries yet.'}</blockquote>\n"
+            f"🌍 {where} · 👥 {len(rows)} players · 📄 {page + 1}/{pages}")
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ Back", callback_data=f"lb:{scope}:{cat}:{page - 1}"))
+        nav.append(_lb_btn("◀️ Prev", f"lb:{scope}:{cat}:{page - 1}", "primary"))
     if page < pages - 1:
-        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"lb:{scope}:{cat}:{page + 1}"))
+        nav.append(_lb_btn("Next ▶️", f"lb:{scope}:{cat}:{page + 1}", "primary"))
     kb = [nav] if nav else []
-    kb.append([InlineKeyboardButton("📋 Return to Ranking menu", callback_data=f"lb:{scope}:menu:0")])
+    kb.append([_lb_btn("🏟 All Rankings", f"lb:{scope}:menu:0", "success")])
     return text, InlineKeyboardMarkup(kb)
 
 
