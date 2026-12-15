@@ -5750,7 +5750,9 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer()
         text, kb = await place(ctx, g, user.id, user.full_name, side)
-        await say(ctx, chat_id, text, kb)
+        if kb:  # the player still has to press Start in DM: tell them with the button
+            await say(ctx, chat_id, text, kb)
+        await refresh_lobby(ctx, g)
 
     elif act == "leave":
         if g.state != "lobby":
@@ -5763,8 +5765,8 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         g.teams[side].remove(user.id)
         g.players.pop(user.id, None)
         ug_drop(user.id, chat_id)
-        await q.answer()
-        await say(ctx, chat_id, f"👋 {link(user.id, user.full_name)} left the lobby.")
+        await q.answer("You left the lobby.")
+        await refresh_lobby(ctx, g)
 
     elif act == "hv":
         side = team_of(g, user.id)
@@ -5851,17 +5853,60 @@ async def place(ctx, g: TeamGame, uid: int, name: str, side: str, by_host=False)
     return text, kb
 
 
+def team_lobby_text(g: TeamGame) -> str:
+    """The registration message: rules, time left and both teams as they fill up."""
+    end = g.__dict__.get("lobby_end") or (time.time() + TEAM_LOBBY_SECONDS)
+    left = max(0, int(end - time.time()))
+    cap = _cap(g)
+    parts = [f"<b>『 ✅ TEAM REGISTRATION IS OPEN 』</b>\n{LINE}\n"
+             f"⏳ Lobby closes in <b>{fmt_secs(left) or '0 seconds'}</b>\n"
+             f"👥 Minimum <b>{MIN_TEAM} players</b> per side\n"
+             + ("🧪 Format: <b>Test Match</b> (2 innings a side, no over limit)\n" if g.test else "")
+             + (real_tag(g) + "\n" if g.real else "")]
+    for side in "AB":
+        rows = [f"{i}. {link(u, g.players[u].name[:22])}" for i, u in enumerate(g.teams[side], 1) if u in g.players]
+        parts.append(f"\n{ICON[side]} <b>TEAM {side}</b> · {len(g.teams[side])}/{cap}\n"
+                     f"<blockquote>{chr(10).join(rows) if rows else '—'}</blockquote>")
+    parts.append("<i>Tap a team to join. Switched sides? Hit 🚪 Leave Lobby and pick again before the lock!</i> 👇")
+    return "".join(parts)
+
+
+async def refresh_lobby(ctx, g: TeamGame):
+    """Edit the registration message so it always lists the players of Team A and Team B.
+    Several quick joins are merged into one edit, so Telegram's rate limit is never hit."""
+    if g.state != "lobby" or not g.reg_msg:
+        return
+    g.__dict__["lb_dirty"] = True
+    if g.__dict__.get("lb_busy"):
+        return
+    g.__dict__["lb_busy"] = True
+    try:
+        while g.__dict__.get("lb_dirty") and g.state == "lobby":
+            g.__dict__["lb_dirty"] = False
+            text = team_lobby_text(g)
+            for fn, key in ((ctx.bot.edit_message_text, "text"), (ctx.bot.edit_message_caption, "caption")):
+                try:
+                    await fn(chat_id=g.chat_id, message_id=g.reg_msg, reply_markup=TEAM_KB, parse_mode=HTML, **{key: text})
+                    break
+                except BadRequest as e:
+                    if "not modified" in str(e).lower():
+                        break  # already up to date
+                except RetryAfter as e:
+                    await asyncio.sleep(min(float(getattr(e, "retry_after", 2)) + 0.5, 10))
+                    g.__dict__["lb_dirty"] = True
+                    break
+                except TelegramError:
+                    break
+            await asyncio.sleep(1.0)
+    finally:
+        g.__dict__["lb_busy"] = False
+
+
 async def open_team_lobby(ctx, g: TeamGame):
     g.state = "lobby"
     cancel_jobs(ctx, f"tlobby:{g.chat_id}")
-    text = (f"<b>『 ✅ TEAM REGISTRATION IS OPEN 』</b>\n{LINE}\n"
-            f"⏳ Lobby closes in <b>{fmt_secs(TEAM_LOBBY_SECONDS)}</b>\n"
-            f"👥 Minimum <b>{MIN_TEAM} players</b> per side\n"
-            + ("🧪 Format: <b>Test Match</b> (2 innings a side, no over limit)\n" if g.test else "")
-            + (real_tag(g) + "\n" if g.real else "") + "\n"
-            "<i>Tap a team to join — switched sides? Hit 🚪 Leave Lobby and "
-            "pick again before the lock!</i> 👇")
-    m = await say_media(ctx, g.chat_id, "team_lobby", text, TEAM_KB)
+    g.__dict__["lobby_end"] = time.time() + TEAM_LOBBY_SECONDS
+    m = await say_media(ctx, g.chat_id, "team_lobby", team_lobby_text(g), TEAM_KB)
     g.reg_msg = m.message_id
     try:
         await ctx.bot.pin_chat_message(g.chat_id, m.message_id, disable_notification=True)
@@ -6060,7 +6105,9 @@ async def add_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("A ball is being played right now. Try again in a moment.")
         return
     text, kb = await place(ctx, g, uid, name, side, by_host=True)
-    await say(ctx, chat.id, text, kb)
+    if g.state != "lobby" or kb:
+        await say(ctx, chat.id, text, kb)
+    await refresh_lobby(ctx, g)
     _persist_tour(g)
     if g.state == "closed" and min(len(g.teams["A"]), len(g.teams["B"])) >= MIN_TEAM:
         await start_captains(ctx, g)
@@ -6191,6 +6238,7 @@ async def remove_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await say(ctx, chat.id, f"<b>『 🚪 PLAYER REMOVED 』</b>\n{LINE}\n"
                             f"👤 {link(uid, name)} was removed from {team_label(g, side)}{scope}.\n"
                             f"Team size: <b>{n}</b> player{'s' if n != 1 else ''}")
+    await refresh_lobby(ctx, g)
 
 
 async def penalty_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -6288,6 +6336,7 @@ async def shift_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await say(ctx, chat.id, f"<b>『 🔀 PLAYER SHIFTED 』</b>\n{LINE}\n"
                             f"👤 {link(uid, name)}: {tname(cur)} ➜ {tname(dest)}\n"
                             f"{tname(cur)}: <b>{len(g.teams[cur])}</b> · {tname(dest)}: <b>{len(g.teams[dest])}</b>")
+    await refresh_lobby(ctx, g)
     if g.state == "closed" and min(len(g.teams["A"]), len(g.teams["B"])) >= MIN_TEAM:
         await start_captains(ctx, g)
 
@@ -8591,32 +8640,38 @@ def _team_plain(g: TeamGame, side: str) -> str:
 
 
 def _score_pic_key(g: TeamGame, final: bool):
-    return (final, g.innings, g.bat, g.score, g.wkts, g.balls,
-            tuple(_team_innings(g, t) for t in "AB"))
+    bw = g.players.get(g.bowler)
+    return (final, g.innings, g.bat, g.score, g.wkts, g.balls, g.striker, g.non_striker, g.bowler,
+            bw.balls_bowled if bw else 0, tuple(_team_innings(g, t) for t in "AB"))
 
 
 def _score_pic_sync(g: TeamGame, final: bool):
-    if g.test:  # the score picture is drawn for a fixed number of overs
+    """PNG bytes of the live scoreboard picture (score_image.py + score_template.png), or None."""
+    if g.test:  # the picture is drawn for a fixed number of overs
         return None
     try:
-        import score_card
+        import score_image
     except ImportError:
         return None
-    if not score_card.available():
+    if not score_image.available():
         return None
-    names, scores, tags = {}, {}, {}
-    for t in "AB":
-        names[t] = _team_plain(g, t)
-        inn = _team_innings(g, t)
-        scores[t] = (inn[0], inn[1]) if inn else None
-        if final:
-            tags[t] = None
-        elif t == g.bat:
-            tags[t] = "BATTING"
-        else:
-            tags[t] = "YET TO BAT" if inn is None else None
-    target = g.target if g.innings == 2 else None
-    return score_card.score_png(names, scores, tags, g.balls, g.overs, target)
+    batters = []
+    for uid, on in ((g.striker, True), (g.non_striker, False)):
+        p = g.players.get(uid)
+        if p:
+            batters.append((p.name, p.runs, p.balls, p.fours, p.sixes, on))
+    bw = g.players.get(g.bowler)
+    win_bat, proj = win_forecast(g)
+    first = g.first if (g.innings == 2 and g.first) else None
+    return score_image.render({
+        "bat_team": _team_plain(g, g.bat), "bowl_team": _team_plain(g, other(g.bat)),
+        "innings": g.innings, "overs": g.overs, "balls": g.balls, "score": g.score, "wkts": g.wkts,
+        "target": g.target if g.innings == 2 else None,
+        "bowl_score": (first["score"], first["wkts"]) if first else None,
+        "batters": batters,
+        "bowler": (bw.name, bw.balls_bowled, bw.runs_conceded, bw.wickets) if (bw and not final) else None,
+        "win_bat": win_bat, "proj": proj, "wk_left": max(wkt_cap(g, g.bat) - g.wkts, 0), "final": final,
+    })
 
 
 async def _score_pic(g: TeamGame, final: bool = False):
@@ -8803,6 +8858,48 @@ async def _drop_board(ctx, rec):
             pass
 
 
+def _caption_for(g, text: str) -> str:
+    """A photo caption holds 1024 characters: the long final scorecard falls back to the short score box."""
+    return text if len(re.sub(r"<[^>]+>", "", text)) <= 1000 else team_score_box(g)
+
+
+async def _refresh_photo_board(ctx, key, rec, g, live: bool, force: bool):
+    """/score of a team match: ONE photo message (score picture + the live box as its caption)."""
+    from telegram import InputMediaPhoto
+    mode, chat_id = key
+    cap = _caption_for(g, team_board(g, final=not live))
+    pkey = _score_pic_key(g, not live)
+    now = time.time()
+    stale = pkey != rec.get("img_key")
+    do_pic = stale and (force or not live or now - rec.get("img_t", 0) >= 6)
+    try:
+        data = await _score_pic(g, final=not live) if do_pic else None
+        if data:
+            await ctx.bot.edit_message_media(chat_id=chat_id, message_id=rec["msg_id"],
+                                             media=InputMediaPhoto(data, caption=cap, parse_mode=HTML),
+                                             reply_markup=_board_kb(ctx, chat_id, live))
+            rec["text"], rec["img_key"], rec["img_t"] = cap, pkey, now
+        elif cap != rec["text"] or force:
+            await ctx.bot.edit_message_caption(chat_id=chat_id, message_id=rec["msg_id"], caption=cap,
+                                               parse_mode=HTML, reply_markup=_board_kb(ctx, chat_id, live))
+            rec["text"] = cap
+    except RetryAfter:
+        return  # Telegram says slow down: try again on the next round
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            rec["text"] = cap
+            if do_pic:
+                rec["img_key"], rec["img_t"] = pkey, now
+        else:  # the board message was deleted: stop refreshing it
+            live_boards.pop(key, None)
+            return
+    except TelegramError:
+        pass
+    if not live:
+        await _drop_board(ctx, rec)
+        live_boards.pop(key, None)
+
+
 async def _refresh_board(ctx, key, force: bool = False):
     rec = live_boards.get(key)
     if not rec:
@@ -8810,6 +8907,8 @@ async def _refresh_board(ctx, key, force: bool = False):
     mode, chat_id = key
     g = rec["g"]
     live = (tgames if mode == "team" else games).get(chat_id) is g
+    if rec.get("photo"):
+        return await _refresh_photo_board(ctx, key, rec, g, live, force)
     text = (team_board if mode == "team" else solo_board)(g, final=not live)
     if text != rec["text"] or force:
         try:
@@ -8874,7 +8973,18 @@ async def _post_board(ctx, mode: str, g):
                     pass
     img_id = img_key = None
     text = (team_board if mode == "team" else solo_board)(g)
-    msg = await ctx.bot.send_message(g.chat_id, text, parse_mode=HTML, reply_markup=_board_kb(ctx, g.chat_id))
+    msg, photo = None, False
+    data = await _score_pic(g) if mode == "team" else None
+    if data:  # picture + live box in ONE message
+        try:
+            text = _caption_for(g, text)
+            msg = await ctx.bot.send_photo(g.chat_id, data, caption=text, parse_mode=HTML,
+                                           reply_markup=_board_kb(ctx, g.chat_id))
+            photo, img_key = True, _score_pic_key(g, False)
+        except TelegramError as e:
+            logging.getLogger("cricket").warning("score photo failed: %s", e)
+    if msg is None:
+        msg = await ctx.bot.send_message(g.chat_id, text, parse_mode=HTML, reply_markup=_board_kb(ctx, g.chat_id))
     pinned = False
     try:
         await ctx.bot.pin_chat_message(g.chat_id, msg.message_id, disable_notification=True)
@@ -8882,7 +8992,8 @@ async def _post_board(ctx, mode: str, g):
     except Exception:
         pass
     live_boards[key] = {"g": g, "msg_id": msg.message_id, "text": text, "pinned": pinned,
-                        "posted": time.time(), "img_id": img_id, "img_key": img_key, "img_t": time.time()}
+                        "posted": time.time(), "img_id": img_id, "img_key": img_key, "img_t": time.time(),
+                        "photo": photo}
     if not pinned:
         await say(ctx, g.chat_id, "📌 I couldn't pin the scoreboard. Make me an admin with the "
                                   "<b>Pin Messages</b> right and use the command again. "
