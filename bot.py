@@ -2286,13 +2286,13 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
     sr = r["runs"] / r["balls"] * 100 if r["balls"] else 0
     eco = r["conceded"] / (r["bowl_balls"] / 6) if r["bowl_balls"] else 0
     for x, val, label in ((1222, r["runs"], "RUNS"), (1393, r["wkts"], "WICKETS"), (1555, r["matches"], "MATCHES")):
-        put(x, 440, f"{val:,}", 25, "c")
+        put(x, 440, _short_num(val), 25, "c")
         put(x, 461, label, 13, "c", fill=(175, 210, 255))
     for x, y, val in (
             (1386, 503, r["hs"]), (1386, 544, f"{sr:.1f}"), (1386, 585, f"{r['hundreds']} / {r['fifties']}"),
             (1630, 503, f"{avg:.2f}"), (1630, 544, f"{r['fours']} / {r['sixes']}"), (1630, 585, r["ducks"]),
             (1386, 686, f"{r['bowl_balls'] // 6}.{r['bowl_balls'] % 6}"), (1386, 721, r["hattricks"]),
-            (1630, 686, f"{eco:.2f}"), (1386, 820, r["potm"]), (1630, 820, f"{cash_total(uid, r):,}")):
+            (1630, 686, f"{eco:.2f}"), (1386, 820, r["potm"]), (1630, 820, _short_num(cash_total(uid, r)))):
         put(x, y, val, 23)
     put(1418, 820, "Matrix Cash", 18, "l", maxw=106)  # the template's "Cash" caption is erased
 
@@ -2301,28 +2301,51 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
     return out.getvalue()
 
 
+def _short_num(n) -> str:
+    """1,234 stays as is; very big numbers become 12.5M / 3.2B / 1.1T ... so they always fit."""
+    n = int(n)
+    if abs(n) < 10_000_000:
+        return f"{n:,}"
+    units = ["", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc"]
+    i = 0
+    v = float(n)
+    while abs(v) >= 1000 and i < len(units) - 1:
+        v /= 1000
+        i += 1
+    return f"{v:.2f}".rstrip("0").rstrip(".") + units[i]
+
+
 def _usercard_text(r, uid, name, lvl, cur, pct, bar, tier, role, avg, sr, eco, wr, form) -> str:
-    """The message under the /usercard picture (kept under Telegram's 1024-character caption limit)."""
+    """The message under the /usercard picture: one icon per stat, one box per section."""
     streak = len(r["form"]) - len(r["form"].rstrip("W")) if r["form"] else 0
     hot = f" · 🔥 {streak} win streak" if streak >= 2 else ""
+    overs = f"{r['bowl_balls'] // 6}.{r['bowl_balls'] % 6}"
     return (
         f"<b>『 🏏 MATRIX PLAYER CARD 』</b>\n{LINE}\n"
         f"👤 <b>{name}</b>{{JERSEY}}\n"
         f"{{COUNTRY}}"
         f"🎖 <b>{tier}</b> · {role} · Level <b>{lvl}</b>{hot}\n"
-        f"✨ {bar} <b>{pct}%</b>  ({cur}/1,000 XP)\n"
-        f"💰 <b>Matrix Cash:</b> {cash_total(uid, r):,}\n"
-        f"<blockquote>🏏 <b>BATTING</b>\n"
-        f"Runs <b>{r['runs']:,}</b> · Avg <b>{avg:.1f}</b> · SR <b>{sr:.1f}</b>\n"
-        f"HS <b>{r['hs']}</b> · 4s <b>{r['fours']}</b> · 6s <b>{r['sixes']}</b>\n"
-        f"50s <b>{r['fifties']}</b> · 100s <b>{r['hundreds']}</b> · Ducks <b>{r['ducks']}</b></blockquote>"
-        f"<blockquote>⚾ <b>BOWLING</b>\n"
-        f"Wickets <b>{r['wkts']}</b> · Eco <b>{eco:.1f}</b>\n"
-        f"Best <b>{r['best_w']}/{r['best_r']}</b> · Hat-tricks <b>{r['hattricks']}</b></blockquote>"
-        f"<blockquote>👑 <b>CAREER</b>\n"
-        f"Matches <b>{r['matches']}</b> · Wins <b>{r['wins']}</b> · Win rate <b>{wr:.0f}%</b>\n"
-        f"🟠 Orange Caps <b>{r['orange']}</b> · 🟣 Purple Caps <b>{r['purple']}</b> · 🌟 POTM <b>{r['potm']}</b>\n"
-        f"Form  {form}</blockquote>")
+        f"✨ {bar} <b>{pct}%</b> · {cur}/1,000 XP\n"
+        f"💰 Matrix Cash: <b>{_short_num(cash_total(uid, r))}</b>\n\n"
+        f"🏏 <b>BATTING</b>\n"
+        f"<blockquote>🏅 Runs: <b>{_short_num(r['runs'])}</b>\n"
+        f"🔝 Highest: <b>{r['hs']}</b>\n"
+        f"⚖️ Average: <b>{avg:.2f}</b>\n"
+        f"⚡ Strike Rate: <b>{sr:.1f}</b>\n"
+        f"💣 6s | 4s: <b>{r['sixes']}</b> | <b>{r['fours']}</b>\n"
+        f"💯 100s | 50s: <b>{r['hundreds']}</b> | <b>{r['fifties']}</b>\n"
+        f"🦆 Ducks: <b>{r['ducks']}</b></blockquote>\n"
+        f"⚾ <b>BOWLING</b>\n"
+        f"<blockquote>🎯 Wickets: <b>{_short_num(r['wkts'])}</b>\n"
+        f"🏆 Best: <b>{r['best_w']}/{r['best_r']}</b>\n"
+        f"🎩 Hat-tricks: <b>{r['hattricks']}</b>\n"
+        f"⏱ Overs: <b>{overs}</b>\n"
+        f"📉 Economy: <b>{eco:.2f}</b></blockquote>\n"
+        f"🏆 <b>MATCHES &amp; AWARDS</b>\n"
+        f"<blockquote>🎮 Matches: <b>{_short_num(r['matches'])}</b> · Wins: <b>{_short_num(r['wins'])}</b> ({wr:.0f}%)\n"
+        f"🌟 POTM: <b>{r['potm']}</b>\n"
+        f"🟠 Orange Caps: <b>{r['orange']}</b> · 🟣 Purple Caps: <b>{r['purple']}</b>\n"
+        f"📈 Form: {form}</blockquote>")
 
 
 async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2380,7 +2403,7 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if ctry:
             cap = cap.replace("{COUNTRY}", f"🌍 {ctry[0]} <b>{html.escape(ctry[1])}</b>\n")
         cap = cap.replace("{JERSEY}", "").replace("{COUNTRY}", "")
-        if len(cap) <= 1024:
+        if len(html.unescape(re.sub(r"<[^>]+>", "", cap))) <= 1000:
             await _retry(ctx.bot.send_photo, chat_id, png, caption=cap, parse_mode=HTML)
         else:  # too long for a caption: picture first, then the full text card
             await _retry(ctx.bot.send_photo, chat_id, png)
