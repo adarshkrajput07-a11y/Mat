@@ -2083,7 +2083,7 @@ def _card_png_classic(r: dict, uid: int, name: str, lvl: int, cur: int, tier: st
     fill_to = 36 + int(680 * min(cur, 1000) / 1000)
     if fill_to > 40:
         d.rounded_rectangle([36, 502, fill_to, 508], 3, fill=BLUE)
-    d.text((36, 528), f"XP {cur}/1000  ·  {r['matches']} MATCHES  ·  {r['wins']} WINS  ·  CASH {cash_total(uid, r):,}",
+    d.text((36, 528), f"XP {cur}/1000  ·  {r['matches']} MATCHES  ·  {r['wins']} WINS  ·  MATRIX CASH {cash_total(uid, r):,}",
            font=_card_font(11), fill=DIM, anchor="lm")
     d.text((36, 560), "#MatrixCricket", font=_card_font(10), fill=(70, 110, 190), anchor="lm")
 
@@ -2294,10 +2294,35 @@ def _card_png(r: dict, uid: int, name: str, lvl: int, cur: int, tier: str, role:
             (1386, 686, f"{r['bowl_balls'] // 6}.{r['bowl_balls'] % 6}"), (1386, 721, r["hattricks"]),
             (1630, 686, f"{eco:.2f}"), (1386, 820, r["potm"]), (1630, 820, f"{cash_total(uid, r):,}")):
         put(x, y, val, 23)
+    put(1418, 820, "Matrix Cash", 18, "l", maxw=106)  # the template's "Cash" caption is erased
 
     out = io.BytesIO()
     img.convert("RGB").save(out, format="JPEG", quality=93, subsampling=0)
     return out.getvalue()
+
+
+def _usercard_text(r, uid, name, lvl, cur, pct, bar, tier, role, avg, sr, eco, wr, form) -> str:
+    """The message under the /usercard picture (kept under Telegram's 1024-character caption limit)."""
+    streak = len(r["form"]) - len(r["form"].rstrip("W")) if r["form"] else 0
+    hot = f" · 🔥 {streak} win streak" if streak >= 2 else ""
+    return (
+        f"<b>『 🏏 MATRIX PLAYER CARD 』</b>\n{LINE}\n"
+        f"👤 <b>{name}</b>{{JERSEY}}\n"
+        f"{{COUNTRY}}"
+        f"🎖 <b>{tier}</b> · {role} · Level <b>{lvl}</b>{hot}\n"
+        f"✨ {bar} <b>{pct}%</b>  ({cur}/1,000 XP)\n"
+        f"💰 <b>Matrix Cash:</b> {cash_total(uid, r):,}\n"
+        f"<blockquote>🏏 <b>BATTING</b>\n"
+        f"Runs <b>{r['runs']:,}</b> · Avg <b>{avg:.1f}</b> · SR <b>{sr:.1f}</b>\n"
+        f"HS <b>{r['hs']}</b> · 4s <b>{r['fours']}</b> · 6s <b>{r['sixes']}</b>\n"
+        f"50s <b>{r['fifties']}</b> · 100s <b>{r['hundreds']}</b> · Ducks <b>{r['ducks']}</b></blockquote>"
+        f"<blockquote>⚾ <b>BOWLING</b>\n"
+        f"Wickets <b>{r['wkts']}</b> · Eco <b>{eco:.1f}</b>\n"
+        f"Best <b>{r['best_w']}/{r['best_r']}</b> · Hat-tricks <b>{r['hattricks']}</b></blockquote>"
+        f"<blockquote>👑 <b>CAREER</b>\n"
+        f"Matches <b>{r['matches']}</b> · Wins <b>{r['wins']}</b> · Win rate <b>{wr:.0f}%</b>\n"
+        f"🟠 Orange Caps <b>{r['orange']}</b> · 🟣 Purple Caps <b>{r['purple']}</b> · 🌟 POTM <b>{r['potm']}</b>\n"
+        f"Form  {form}</blockquote>")
 
 
 async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2327,21 +2352,7 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     wr = r["wins"] / r["matches"] * 100
     form = "".join("🟢" if c == "W" else "🔴" for c in r["form"]) or "—"
     name = html.escape(r["name"])
-    text = (
-        f"🏏 <b>MATRIX CRICKET BOT</b>\n\n"
-        f"👤 <b>{name}</b>\n"
-        f"  ✦ Level: {lvl} · Tier: {tier}\n  ✦ Role: {role}\n\n"
-        f"✨ <b>LEVEL {lvl}</b> · {cur} / 1,000 XP\n{bar} {pct}%\n"
-        f"💵 Cash: {cash_total(target.id, r)}\n\n"
-        f"<blockquote>🏏 <b>BATTING</b>\nRuns: {r['runs']} · Avg: {avg:.1f}\n"
-        f"SR: {sr:.1f} · HS: {r['hs']}\n4s: {r['fours']} · 6s: {r['sixes']}\n"
-        f"50s: {r['fifties']} · 100s: {r['hundreds']}\nDucks: {r['ducks']}</blockquote>\n"
-        f"<blockquote>⚾ <b>BOWLING</b>\nWkts: {r['wkts']} · Eco: {eco:.1f}\n"
-        f"Best: {r['best_w']}/{r['best_r']} · Hat-tricks: {r['hattricks']}</blockquote>\n"
-        f"<blockquote>👑 <b>CAREER</b>\nMatches: {r['matches']} · Wins: {r['wins']}\n"
-        f"Win Rate: {wr:.0f}%\n🟠 Orange Cap: {r['orange']}\n🟣 Purple Cap: {r['purple']}\n"
-        f"🌟 POTM Awards: {r['potm']}</blockquote>\n"
-        f"<blockquote>📈 <b>FORM</b>\n{form}</blockquote>")
+    text = _usercard_text(r, target.id, name, lvl, cur, pct, bar, tier, role, avg, sr, eco, wr, form)
     chat_id = update.effective_chat.id
     jersey = jersey_of(target.id)
     streak = len(r["form"]) - len(r["form"].rstrip("W")) if r["form"] else 0
@@ -2353,6 +2364,7 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             avatar = bytes(await f.download_as_bytearray())
     except Exception:
         avatar = None
+    plain = text.replace("{JERSEY}", f" · 👕 <b>#{jersey}</b>" if jersey is not None else "").replace("{COUNTRY}", "")
     try:
         import asyncio
         try:
@@ -2362,13 +2374,12 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctry = None
         png = await asyncio.to_thread(_card_png, r, target.id, r["name"], lvl, cur, tier, role, streak, jersey, avatar,
                                       ctry[1] if ctry else None)
-        # the card text stays exactly as before; the picture is the new stats card
+        cap = text
         if jersey is not None:
-            cap = text.replace(f"👤 <b>{name}</b>\n", f"👤 <b>{name}</b> · 👕 <b>#{jersey}</b>\n", 1)
-        else:
-            cap = text
+            cap = cap.replace("{JERSEY}", f" · 👕 <b>#{jersey}</b>")
         if ctry:
-            cap = cap.replace("\n  ✦ Level:", f"\n  ✦ Country: {ctry[0]} {html.escape(ctry[1])}\n  ✦ Level:", 1)
+            cap = cap.replace("{COUNTRY}", f"🌍 {ctry[0]} <b>{html.escape(ctry[1])}</b>\n")
+        cap = cap.replace("{JERSEY}", "").replace("{COUNTRY}", "")
         if len(cap) <= 1024:
             await _retry(ctx.bot.send_photo, chat_id, png, caption=cap, parse_mode=HTML)
         else:  # too long for a caption: picture first, then the full text card
@@ -2379,14 +2390,14 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         logging.getLogger("cricket").exception("usercard image failed, sending the text card")
     try:  # fallback: the old text card
         if avatar is not None:
-            await ctx.bot.send_photo(chat_id, avatar, caption=text, parse_mode=HTML)
+            await ctx.bot.send_photo(chat_id, avatar, caption=plain, parse_mode=HTML)
             return
     except TelegramError:
         pass
     if MEDIA.get("user_card"):
-        if await say_media(ctx, chat_id, "user_card", text):
+        if await say_media(ctx, chat_id, "user_card", plain):
             return
-    await say(ctx, chat_id, text)
+    await say(ctx, chat_id, plain)
 
 
 async def user_ranks_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -8621,7 +8632,55 @@ def _team_row(g: TeamGame, t: str, uid: int) -> str:
     return f"  {mark}{_pn(p)} — {bat}{bowl}"
 
 
+def _score_box(score, wkts, balls, icon, team, inn, overs=None, target=None, batters=(), bowler=None, extra=""):
+    """The live score as one box: score, team, run rate, who is batting and who is bowling."""
+    crr = score * 6 / balls if balls else 0.0
+    rows = [f"📊 <b>SCORE - {score}/{wkts}</b> · <b>{balls // 6}.{balls % 6}</b> Ov",
+            f"{icon} <b>{html.escape(team)}</b> · {inn}", "", "📈 <b>INNINGS</b>", f"CRR: <b>{crr:.2f}</b>"]
+    if overs:
+        left = max(overs * 6 - balls, 0)
+        rows.append(f"Overs Left: <b>{left // 6}.{left % 6}</b>")
+        if target:
+            rows += [f"Target: <b>{target}</b> · Need <b>{max(target - score, 0)}</b> from <b>{left}</b> balls"]
+            if left:
+                rows.append(f"RRR: <b>{max(target - score, 0) * 6 / left:.2f}</b>")
+    if extra:
+        rows.append(extra)
+    rows += ["", "🏏 <b>BATTING</b>"]
+    for name, runs, b, on_strike in batters:
+        sr = runs / b * 100 if b else 0.0
+        rows.append(f"{html.escape(name)}{' 🏏' if on_strike else ''} — <b>{runs}</b> ({b}b) · SR {sr:.1f}")
+    if not batters:
+        rows.append("—")
+    rows += ["", "⚾ <b>BOWLING</b>"]
+    if bowler:
+        name, w, r, bb = bowler
+        eco = r / (bb / 6) if bb else 0.0
+        rows.append(f"{html.escape(name)} — <b>{w}/{r}</b> · {bb // 6}.{bb % 6} Ov · Eco {eco:.2f}")
+    else:
+        rows.append("—")
+    return "<blockquote>" + "\n".join(rows) + "</blockquote>"
+
+
+def team_score_box(g: TeamGame) -> str:
+    """/score of a team match: only the live score, in a box."""
+    bats = []
+    for uid, on in ((g.striker, True), (g.non_striker, False)):
+        p = g.players.get(uid)
+        if p:
+            bats.append((p.name, bs_runs(g, p), bs_balls(g, p), on))
+    bw = g.players.get(g.bowler)
+    inn = f"Inn {g.innings}/4" if g.test else ("1st Inn" if g.innings == 1 else "2nd Inn")
+    return _score_box(g.score, g.wkts, g.balls, ICON[g.bat], _team_plain(g, g.bat), inn,
+                      None if g.test else g.overs,
+                      g.target if (g.innings == 2 and not g.test) else None, bats,
+                      (bw.name, bw.wickets, bw.runs_conceded, bw.balls_bowled) if bw else None,
+                      chase_line(g).strip() if g.test else "")
+
+
 def team_board(g: TeamGame, final: bool = False) -> str:
+    if not final:  # the live board is just the score, in a box (the full scorecard comes when the match ends)
+        return team_score_box(g)
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     out = [f"<b>『 📊 LIVE SCOREBOARD · TEAM MATCH 』</b>", LINE,
            (f"{where}🏏 Test match · Innings <b>{g.innings}</b>/4" if g.test else
@@ -8791,14 +8850,6 @@ async def _post_board(ctx, mode: str, g):
                 except Exception:
                     pass
     img_id = img_key = None
-    if mode == "team":  # Matrix Cricket Bot score card first, the live board text under it
-        data = await _score_pic(g)
-        if data:
-            try:
-                pm = await _retry(ctx.bot.send_photo, g.chat_id, data)
-                img_id, img_key = pm.message_id, _score_pic_key(g, False)
-            except Exception:
-                logging.getLogger("cricket").exception("could not send the score picture")
     text = (team_board if mode == "team" else solo_board)(g)
     msg = await ctx.bot.send_message(g.chat_id, text, parse_mode=HTML, reply_markup=_board_kb(ctx, g.chat_id))
     pinned = False
@@ -8969,6 +9020,20 @@ async def testgraph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                           + "\n<i>Made-up data, just to test the graph.</i>", parse_mode=HTML)
 
 
+async def testscore_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/testscore [chase] - owners and sudo users: shows how /score looks, from made-up data (no match needed)."""
+    if not owner_ok(update):
+        return
+    chase = bool(ctx.args and ctx.args[0].lower() in ("chase", "2", "2nd"))
+    if chase:
+        text = _score_box(64, 3, 27, "🔵", "Team Stephen", "2nd Inn", 5, 98,
+                          [("Nachiket2417", 21, 11, True), ("Stephenn01", 10, 6, False)], ("Vintge_arrived", 1, 14, 12))
+    else:
+        text = _score_box(80, 3, 24, "🔵", "Team Stephen", "1st Inn", 10,
+                          None, [("Nachiket2417", 5, 1, True), ("Stephenn01", 10, 3, False)], ("Vintge_arrived", 0, 0, 0))
+    await update.message.reply_text(text + "<i>Sample data. Send /testscore chase for a chase.</i>", parse_mode=HTML)
+
+
 async def score_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/score - live scoreboard of the TEAM match (pinned + refreshed automatically)."""
     chat_id = update.effective_chat.id
@@ -9127,6 +9192,7 @@ def main():
     app.add_handler(CommandHandler("changeover", changeover_cmd, filters=grp))
     app.add_handler(CommandHandler("skipdrinkbreak", skipdrinkbreak_cmd, filters=grp))
     app.add_handler(CommandHandler("score", score_cmd, filters=grp))
+    app.add_handler(CommandHandler("testscore", testscore_cmd))
     app.add_handler(CommandHandler("graph", graph_cmd, filters=grp))
     app.add_handler(CommandHandler("testgraph", testgraph_cmd))
     app.add_handler(CommandHandler("solo_score", solo_score_cmd, filters=grp))
