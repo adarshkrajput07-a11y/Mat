@@ -151,6 +151,7 @@ ALIASES.update({
     "aucunsold": "auc_unsold", "auctrophy": "auc_trophy", "aucplayer": "auc_player",
     "aucdefault": "auc_player", "aucnoprofile": "auc_player",
     "1v1": "duel", "duel": "duel", "challenge": "duel",
+    "2v2": "duo", "duo": "duo",  # /addfile 2v2: the picture / GIF / video attached to the 2v2 lobby message
     "teamlobby": "team_lobby", "teamarena": "team_arena", "captain": "captain",
     # Tournament mode media (/addfile tourwelcome ...)
     "tourwelcome": "tour_welcome", "tourtable": "tour_table", "tourlineup": "tour_lineup",
@@ -171,7 +172,7 @@ ALIASES.update({
 MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
 KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, welcome_member, "
             "lobby, arena, bowling, facetheball, newbatter, scorecard, potm, usercard, "
-            "1v1, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
+            "1v1, 2v2, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
             "aucbid, aucsold, aucunsold, auctrophy, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
@@ -6042,7 +6043,8 @@ async def open_team_lobby(ctx, g: TeamGame):
     g.state = "lobby"
     cancel_jobs(ctx, f"tlobby:{g.chat_id}")
     g.__dict__["lobby_end"] = time.time() + TEAM_LOBBY_SECONDS
-    m = await say_media(ctx, g.chat_id, "team_lobby", team_lobby_text(g), TEAM_KB)
+    m = await say_media(ctx, g.chat_id, "duo" if (g.duo and MEDIA.get("duo")) else "team_lobby",
+                        team_lobby_text(g), TEAM_KB)
     g.reg_msg = m.message_id
     try:
         await ctx.bot.pin_chat_message(g.chat_id, m.message_id, disable_notification=True)
