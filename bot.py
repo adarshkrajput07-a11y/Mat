@@ -18,6 +18,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from styled_buttons import Btn
+try:  # /batting and /bowling pictures (lineup_image.py + batting_lineup.png + bowling_lineup.png)
+    import lineup_image
+except Exception:  # pragma: no cover
+    lineup_image = None
 try:  # Player of the Match picture (potm_image.py + potm_template.png)
     from potm_image import make_potm_image
 except Exception:  # pragma: no cover
@@ -580,7 +584,7 @@ WELCOME = ("<b>『 🏏 MATRIX CRICKET BOT 』</b>\n"
 
 HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "🎮 <b>Play</b>\n<blockquote>/start · open the mode menu\n/join · join a solo lobby\n"
-             "/1v1 · challenge someone\n/h2h · reply to a player: your head-to-head record\n"
+             "/1v1 · challenge someone\n/2v2 · 2 players a side, team match\n/h2h · reply to a player: your head-to-head record\n"
              "/endgame · end the running match (host)</blockquote>"
              "👥 <b>Team match</b>\n<blockquote>/batting [no] · pick or view the batters\n"
              "/bowling [no] · pick or view the bowlers\n/teams · both squads\n/score · live scoreboard\n"
@@ -598,8 +602,9 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
 def menu_kb(uid: int):
     rows = [[Btn("🏏 Solo", callback_data="mode:solo"),
              Btn("🤝 Team", callback_data="mode:team")],
-            [Btn("💰 Auction", callback_data="auction:start"),
-             Btn("🏆 Tournament", callback_data="tour:new")]]
+            [Btn("⚔️ 2v2", callback_data="mode:duo"),
+             Btn("💰 Auction", callback_data="auction:start")],
+            [Btn("🏆 Tournament", callback_data="tour:new")]]
     rows.append([Btn("📚 Commands", callback_data="help:open"),
                  Btn("✖️ Cancel", callback_data=f"mc:{uid}")])
     return Markup(rows)
@@ -640,6 +645,43 @@ async def say(ctx, chat_id, text, markup=None):
                         reply_markup=markup)
 
 
+class Generating:
+    """A temporary 'generating...' message for slow pictures. It is posted before the picture work starts and
+    deleted as soon as the picture is ready (or failed), right before the real post goes out:
+
+        async with Generating(ctx, chat_id, "📊 <b>Generating scorecard...</b>"):
+            png = await asyncio.to_thread(make_picture)
+        await send_photo(...)
+
+    or step by step: g = Generating(...); await g.start(); ...; await g.stop()  (stop() is safe to call twice).
+    It never raises: if the note can't be sent or deleted the picture is made and sent as usual."""
+
+    def __init__(self, ctx, chat_id, text="⏳ <b>Generating...</b>"):
+        self.ctx, self.chat_id, self.text, self.msg = ctx, chat_id, text, None
+
+    async def start(self):
+        try:
+            self.msg = await self.ctx.bot.send_message(self.chat_id, self.text, parse_mode=HTML)
+        except Exception:
+            self.msg = None
+        return self
+
+    async def stop(self):
+        m, self.msg = self.msg, None
+        if m is not None:
+            try:
+                await m.delete()
+            except Exception:
+                pass
+
+    async def __aenter__(self):
+        return await self.start()
+
+    async def __aexit__(self, *exc):
+        await self.stop()
+        return False
+
+
 async def send_potm(ctx, chat_id, potm):
     """Player of the Match: the winner's profile photo on the Matrix POTM picture, name on the plate.
     Falls back to the saved 'potm' media (if any) when the picture cannot be made or sent."""
@@ -647,15 +689,16 @@ async def send_potm(ctx, chat_id, potm):
     try:
         if make_potm_image is not None:
             avatar = None
-            if potm.uid > 0:
-                try:
-                    photos = await ctx.bot.get_user_profile_photos(potm.uid, limit=1)
-                    if photos.total_count and photos.photos:
-                        f = await ctx.bot.get_file(photos.photos[0][-1].file_id)
-                        avatar = bytes(await f.download_as_bytearray())
-                except Exception:
-                    avatar = None  # no photo / hidden by privacy: the picture uses a default silhouette
-            buf = await asyncio.to_thread(make_potm_image, potm.name, avatar)
+            async with Generating(ctx, chat_id, "🏆 <b>Generating Player of the Match...</b>"):
+                if potm.uid > 0:
+                    try:
+                        photos = await ctx.bot.get_user_profile_photos(potm.uid, limit=1)
+                        if photos.total_count and photos.photos:
+                            f = await ctx.bot.get_file(photos.photos[0][-1].file_id)
+                            avatar = bytes(await f.download_as_bytearray())
+                    except Exception:
+                        avatar = None  # no photo / hidden by privacy: the picture uses a default silhouette
+                buf = await asyncio.to_thread(make_potm_image, potm.name, avatar)
             if buf is not None:
                 return await _retry(ctx.bot.send_photo, chat_id, buf, caption=caption, parse_mode=HTML)
     except Exception:
@@ -2378,6 +2421,7 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     jersey = jersey_of(target.id)
     streak = len(r["form"]) - len(r["form"].rstrip("W")) if r["form"] else 0
+    gen = await Generating(ctx, chat_id, "🪪 <b>Generating user card...</b>").start()
     avatar = None
     try:  # the person's own profile picture goes in the round frame of the card
         photos = await ctx.bot.get_user_profile_photos(target.id, limit=1)
@@ -2396,6 +2440,7 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctry = None
         png = await asyncio.to_thread(_card_png, r, target.id, r["name"], lvl, cur, tier, role, streak, jersey, avatar,
                                       ctry[1] if ctry else None)
+        await gen.stop()  # the card is ready: remove the note, then post it
         cap = text
         if jersey is not None:
             cap = cap.replace("{JERSEY}", f" · 👕 <b>#{jersey}</b>")
@@ -2410,6 +2455,7 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     except Exception:
         logging.getLogger("cricket").exception("usercard image failed, sending the text card")
+    await gen.stop()
     try:  # fallback: the old text card
         if avatar is not None:
             await ctx.bot.send_photo(chat_id, avatar, caption=plain, parse_mode=HTML)
@@ -3553,6 +3599,9 @@ async def menu_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if arg == "team":
             await team_menu(q, ctx)
             return
+        if arg == "duo":
+            await duo_menu(q, ctx)
+            return
         if g or chat_id in tgames:
             await q.answer("A game is already running here.", show_alert=True)
             return
@@ -3768,7 +3817,8 @@ async def send_solo_arena(ctx, g: Game, text: str):
     Falls back to the old saved-media post if the image can't be made or sent."""
     try:
         names = [g.players[u].name for u in g.order]
-        buf = await asyncio.to_thread(make_solo_arena_image, names) if make_solo_arena_image else None  # Pillow work off the event loop
+        async with Generating(ctx, g.chat_id, "🎮 <b>Generating Solo Arena...</b>"):
+            buf = await asyncio.to_thread(make_solo_arena_image, names) if make_solo_arena_image else None  # Pillow work off the event loop
         if buf is not None:
             return await _retry(ctx.bot.send_photo, g.chat_id, buf, caption=text, parse_mode=HTML)
     except Exception:
@@ -4413,6 +4463,7 @@ class TeamGame:
     rain_on: bool = False                         # Real Cricket: mid-chase rain + DLS
     drink_on: bool = False                        # Real Cricket: drinks break at the innings break
     dls: dict = field(default_factory=dict)       # Real Cricket: rain / DLS state of this match
+    duo: bool = False                             # /2v2: exactly 2 players a side, starts when all 4 have joined
 
 
 tgames: dict = {}  # chat_id -> TeamGame
@@ -4790,6 +4841,8 @@ def _club_rules(g):
 
 def _cap(g) -> int:
     """Most players one side may have: the club 'playing XI' rule in a club fixture, otherwise MAX_TEAM."""
+    if getattr(g, "duo", False):  # /2v2: exactly two players a side
+        return 2
     r = _club_rules(g)
     return min(MAX_TEAM, r["playing"]) if r else MAX_TEAM
 
@@ -4936,9 +4989,38 @@ def squad_text(g: "TeamGame", side: str) -> str:
     return out
 
 
-async def send_squad(ctx, chat_id, key: str, text: str):
-    """Squad card with its banner (/addfile bowlingsquad | battingsquad). A photo caption holds only
+def _lineup_rows(g: "TeamGame", side: str):
+    """(batting?, rows) for lineup_image: batting -> (name, is_out); bowling -> (name, wickets, runs)."""
+    ps = [g.players[u] for u in g.teams[side] if u in g.players]
+    if side == g.bat:
+        return True, [(p.name, p.uid in g.out) for p in ps]
+    return False, [(p.name, p.wickets, p.runs_conceded) for p in ps]
+
+
+async def send_squad(ctx, chat_id, key: str, text: str, g: "TeamGame" = None, side: str = None):
+    """Squad card with its banner. With g/side the Matrix Batting Lineup / Bowling Squad picture is drawn with the
+    real players (lineup_image.py + batting_lineup.png / bowling_lineup.png); otherwise, or if that can't be made,
+    the banner saved with /addfile bowlingsquad | battingsquad is used. A photo caption holds only
     1024 characters, so a long list is sent as the banner + title, then the list as a normal message."""
+    if g is not None and lineup_image is not None:
+        try:
+            batting, rows = _lineup_rows(g, side)
+            async with Generating(ctx, chat_id, "🏏 <b>Generating batting lineup...</b>" if batting
+                                  else "⚾ <b>Generating bowling squad...</b>"):
+                fn = lineup_image.batting_png if batting else lineup_image.bowling_png
+                png = await asyncio.to_thread(fn, rows)
+            if png:
+                plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+                if len(plain) > 1000:
+                    cut = text.find("<blockquote>")
+                    head = text[:cut].rstrip("\n") if cut > 0 else ""
+                    await _retry(ctx.bot.send_photo, chat_id, png, caption=head or None, parse_mode=HTML)
+                    await say_long(ctx, chat_id, text[cut:] if cut > 0 else text)
+                else:
+                    await _retry(ctx.bot.send_photo, chat_id, png, caption=text, parse_mode=HTML)
+                return
+        except Exception:
+            logging.getLogger("cricket").exception("lineup picture failed, using the saved banner")
     if MEDIA.get(key):
         plain = html.unescape(re.sub(r"<[^>]+>", "", text))
         if len(plain) > 1000:
@@ -5175,6 +5257,46 @@ async def team_menu(q, ctx):
     tgames[chat_id] = TeamGame(chat_id, chat_title=q.message.chat.title or "")
     await q.answer()
     await edit_any(q.message, HOST_TEXT, reply_markup=HOST_KB)
+
+
+# =====================================================================
+#                      2V2  (/2v2)
+# =====================================================================
+# Same idea as /1v1 but with two players on each side. It runs on the team engine: the person who
+# sends /2v2 is the host, 2 players join Team A and 2 join Team B (the match starts the moment the 4th
+# player joins), each team picks a captain, the host picks the overs, then toss -> batting / bowling
+# exactly like a normal team match (the bowler delivers by DM).
+async def open_duo(ctx, chat, user):
+    """Create a 2v2 lobby hosted by `user` in `chat`."""
+    g = TeamGame(chat.id, host_id=user.id, host_name=user.full_name, spam_free=True,
+                 chat_title=chat.title or "", duo=True)
+    g.state = "mode"
+    tgames[chat.id] = g
+    await open_team_lobby(ctx, g)
+
+
+async def duo_menu(q, ctx):
+    """The 2v2 button of the /start menu."""
+    chat = q.message.chat
+    if chat.type == ChatType.PRIVATE:
+        await q.answer("2v2 works inside groups.", show_alert=True)
+        return
+    blockers = running_blockers(chat.id)
+    if blockers:
+        await q.answer("A game is already running here.", show_alert=True)
+        return
+    await q.answer()
+    await open_duo(ctx, chat, q.from_user)
+
+
+async def duo_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/2v2 - open a 2 vs 2 lobby (2 players a side)."""
+    chat, user, msg = update.effective_chat, update.effective_user, update.message
+    blockers = running_blockers(chat.id, update)
+    if blockers:
+        await msg.reply_text(busy_text(blockers))
+        return
+    await open_duo(ctx, chat, user)
 
 
 
@@ -5630,6 +5752,14 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await say(ctx, chat_id, HOST_TEXT, HOST_KB)
         return
 
+    if act == "again2":  # Play Again after a 2v2
+        if chat_id in games or chat_id in tgames:
+            await q.answer("A game is already running here.", show_alert=True)
+            return
+        await q.answer()
+        await open_duo(ctx, q.message.chat, user)
+        return
+
     g = tgames.get(chat_id)
     if not g:
         await q.answer("This match has ended.", show_alert=True)
@@ -5753,6 +5883,9 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if kb:  # the player still has to press Start in DM: tell them with the button
             await say(ctx, chat_id, text, kb)
         await refresh_lobby(ctx, g)
+        if g.duo and g.state == "lobby" and len(g.teams["A"]) == 2 and len(g.teams["B"]) == 2:
+            await say_tmp(ctx, chat_id, "✅ <b>2v2 is full!</b> Locking the teams...", tag="lobbywarn")
+            await lock_teams(ctx, g)  # all 4 players are in: no need to wait for the timer
 
     elif act == "leave":
         if g.state != "lobby":
@@ -5858,9 +5991,12 @@ def team_lobby_text(g: TeamGame) -> str:
     end = g.__dict__.get("lobby_end") or (time.time() + TEAM_LOBBY_SECONDS)
     left = max(0, int(end - time.time()))
     cap = _cap(g)
-    parts = [f"<b>『 ✅ TEAM REGISTRATION IS OPEN 』</b>\n{LINE}\n"
+    head = "⚔️ 2V2 REGISTRATION IS OPEN" if g.duo else "✅ TEAM REGISTRATION IS OPEN"
+    size = ("👥 <b>2 players</b> per side · the match starts as soon as all 4 have joined\n" if g.duo
+            else f"👥 Minimum <b>{MIN_TEAM} players</b> per side\n")
+    parts = [f"<b>『 {head} 』</b>\n{LINE}\n"
              f"⏳ Lobby closes in <b>{fmt_secs(left) or '0 seconds'}</b>\n"
-             f"👥 Minimum <b>{MIN_TEAM} players</b> per side\n"
+             + size
              + ("🧪 Format: <b>Test Match</b> (2 innings a side, no over limit)\n" if g.test else "")
              + (real_tag(g) + "\n" if g.real else "")]
     for side in "AB":
@@ -6004,7 +6140,7 @@ async def after_captains(ctx, g: TeamGame):
         return
     await say(ctx, g.chat_id,
               f"👑 {link(g.host_id, g.host_name)}, select the match length 👇\n"
-              f"⏳ Defaults to 2 overs in {OVERS_SECONDS}s.", overs_kb(g.real))
+              f"⏳ Defaults to 2 overs in {OVERS_SECONDS}s.", overs_kb(g.real or g.duo))
     ctx.job_queue.run_once(t_over_default, OVERS_SECONDS, data=g.chat_id,
                            name=f"tover:{g.chat_id}")
 
@@ -6530,7 +6666,8 @@ async def send_teams_card(ctx, g: "TeamGame"):
     try:
         import teams_banner
         a, b = _team_names(g)
-        png = await asyncio.to_thread(teams_banner.teams_png, a, b)
+        async with Generating(ctx, g.chat_id, "👥 <b>Generating teams...</b>"):
+            png = await asyncio.to_thread(teams_banner.teams_png, a, b)
     except Exception:
         logging.getLogger("cricket").exception("teams banner failed")
         await say_long(ctx, g.chat_id, "\n\n".join(blocks))
@@ -6694,7 +6831,7 @@ async def batting_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(PAUSE_MSG)
         return
     if not ctx.args and not target:
-        await send_squad(ctx, g.chat_id, "batting_squad", squad_text(g, g.bat))
+        await send_squad(ctx, g.chat_id, "batting_squad", squad_text(g, g.bat), g, g.bat)
         return
     if g.state != "pick_bat":
         await msg.reply_text("I'm not asking for a batter right now.")
@@ -6739,7 +6876,7 @@ async def bowling_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     wt = other(g.bat)
     if not ctx.args and not target:
-        await send_squad(ctx, g.chat_id, "bowling_squad", squad_text(g, wt))
+        await send_squad(ctx, g.chat_id, "bowling_squad", squad_text(g, wt), g, wt)
         return
     if g.state != "pick_bowl":
         await msg.reply_text("I'm not asking for a bowler right now.")
@@ -7815,7 +7952,7 @@ async def _t_finish_test(ctx, g: TeamGame):
     if bet_txt:
         await say_long(ctx, g.chat_id, bet_txt)
     await say_long(ctx, g.chat_id, rewards,
-                   None if g.tour else Markup([[Btn("🔄 Play Again", callback_data="t:again"),
+                   None if g.tour else Markup([[Btn("🔄 Play Again", callback_data="t:again2" if g.duo else "t:again"),
                                                 Btn("🎮 More Modes", callback_data="other")]]))
     if g.tour:
         try:
@@ -8054,8 +8191,9 @@ async def _send_team_poster(ctx, g, inn, result_html, potm):
             teams.append({"name": f"Team {t}", "score": inn[t]["score"], "wkts": inn[t]["wkts"],
                           "balls": inn[t]["balls"], "bat": bat, "bowl": bowl})
         text = html.unescape(re.sub(r"<[^>]+>", "", result_html)).strip()
-        png = await asyncio.to_thread(msc.summary_png, "TEAM MATCH", None, teams, text, potm.name,
-                                      "MODE", "TEAM A VS TEAM B")
+        async with Generating(ctx, g.chat_id, "📊 <b>Generating scorecard...</b>"):
+            png = await asyncio.to_thread(msc.summary_png, "TEAM MATCH", None, teams, text, potm.name,
+                                          "MODE", "TEAM A VS TEAM B")
         await _retry(ctx.bot.send_photo, g.chat_id, png)
     except Exception:
         logging.getLogger("cricket").exception("team match poster failed")
@@ -8214,7 +8352,7 @@ async def t_finish(ctx, g: TeamGame):
     if bet_txt:
         await say_long(ctx, g.chat_id, bet_txt)
     await say_long(ctx, g.chat_id, rewards,
-                   None if g.tour else Markup([[Btn("🔄 Play Again", callback_data="t:again"),
+                   None if g.tour else Markup([[Btn("🔄 Play Again", callback_data="t:again2" if g.duo else "t:again"),
                                                 Btn("🎮 More Modes", callback_data="other")]]))
     if g.tour:  # tournament match: record the result, update the points table
         try:
@@ -8994,7 +9132,10 @@ async def _post_board(ctx, mode: str, g):
     img_id = img_key = None
     text = (team_board if mode == "team" else solo_board)(g)
     msg, photo = None, False
-    data = await _score_pic(g) if mode == "team" else None
+    data = None
+    if mode == "team":
+        async with Generating(ctx, g.chat_id, "📊 <b>Generating scorecard...</b>"):
+            data = await _score_pic(g)
     if data:  # picture + live box in ONE message
         try:
             text = _caption_for(g, text)
@@ -9112,7 +9253,8 @@ async def graph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     try:
         import asyncio
-        buf = await asyncio.to_thread(_worm_png, g)
+        async with Generating(ctx, msg.chat_id, "📈 <b>Generating graph...</b>"):
+            buf = await asyncio.to_thread(_worm_png, g)
     except ImportError:
         await msg.reply_text("📈 The graph needs matplotlib on the bot server: <code>pip install matplotlib</code>", parse_mode=HTML)
         return
@@ -9304,6 +9446,7 @@ def main():
                                    filters=grp))
     app.add_handler(CommandHandler("leavesolo", leavesolo, filters=grp))
     app.add_handler(CommandHandler("1v1", duel_cmd, filters=grp))
+    app.add_handler(CommandHandler("2v2", duo_cmd, filters=grp))
     app.add_handler(CommandHandler("aimode", aimode_cmd))
     app.add_handler(CommandHandler("startlog", startlog_cmd))
     app.add_handler(CommandHandler("stoplog", stoplog_cmd))
