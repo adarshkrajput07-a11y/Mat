@@ -603,8 +603,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
 def menu_kb(uid: int):
     rows = [[Btn("🏏 Solo", callback_data="mode:solo"),
              Btn("🤝 Team", callback_data="mode:team")],
-            [Btn("⚔️ 2v2", callback_data="mode:duo"),
-             Btn("💰 Auction", callback_data="auction:start")],
+            [Btn("💰 Auction", callback_data="auction:start")],
             [Btn("🏆 Tournament", callback_data="tour:new")]]
     rows.append([Btn("📚 Commands", callback_data="help:open"),
                  Btn("✖️ Cancel", callback_data=f"mc:{uid}")])
@@ -623,6 +622,11 @@ MODE_KB = Markup([[Btn("🛡️ Spam-Free Mode", callback_data="gm:spam"),
 def link(uid: int, name: str) -> str:
     """Blue, bold name that opens the player's profile when tapped."""
     return f'<a href="tg://user?id={uid}"><b>{html.escape(name)}</b></a>'
+
+
+def big_nm(p) -> str:
+    """CAPITAL bold name for the bowling / batting posters."""
+    return link(p.uid, _card_upper(p.name))
 
 
 def nm(p: Player) -> str:
@@ -3885,7 +3889,7 @@ async def call_bowl(ctx, g: Game):
     try:
         ai_bowls = g.ai and bowler.uid == g.ai_uid
         await say_media_tmp(ctx, g.chat_id, "bowling_call",
-                  f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n{nm(bowler)} · "
+                  f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n🔥 {big_nm(bowler)}\n"
                   f"{ball_label(g)}\n" + ("Bowling..." if ai_bowls else "Send your delivery in DM"),
                   None if ai_bowls else Markup([[Btn("🎯 Deliver Bowl", url=dm_url)]]),
                   tag="bowl")
@@ -4094,7 +4098,7 @@ async def call_bat(ctx, g: Game):
     warn = HATTRICK_WARN if hattrick_ball(g, g.bowler_id) else ""
     try:
         await say_media_tmp(ctx, g.chat_id, "face_ball",
-                  f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{warn}{nm(bt)} <b>{bt.runs}[{bt.balls}]</b> · "
+                  f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{warn}🔥 {big_nm(bt)}\n<b>{bt.runs}[{bt.balls}]</b> · "
                   f"{ball_label(g)}\nSend your shot (1–6) here", tag="bat")
     except Exception:
         logging.getLogger("cricket").exception("could not post FACE THE BALL in %s", g.chat_id)
@@ -7287,7 +7291,7 @@ async def call_tbowl(ctx, g: TeamGame):
     ball = g.balls % 6 + 1
     await say_media_tmp(ctx, g.chat_id, "bowling_call",
                     f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
-                    f"<blockquote>⚾ {nm(bowler)} to {nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
+                    f"<blockquote>⚾ {big_nm(bowler)}\nto {big_nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
                     + ((" · 🔥 <b>POWER BALL</b> (bowl 1–6)" if test_power_ball(bat) else " · bowl 1–3") if g.test else "")
                     + f"</blockquote>📩 <i>Send your delivery in DM</i>",
                     Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
@@ -7332,13 +7336,13 @@ async def call_tbat(ctx, g: TeamGame):
                     f"<b>{max(TEST_MAX_ZEROS - sp.ov_zeros, 0)}</b>\n🔥 Power ball in <b>{to_pow}</b>")
         await say_media_tmp(ctx, g.chat_id, "face_ball",
                             f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{HATTRICK_WARN if ht else ''}"
-                            f"{nm(sp)} <b>{sp.inn_runs}[{sp.inn_balls}]</b> · Over {ov_tag(g)} · "
+                            f"🔥 {big_nm(sp)}\n<b>{sp.inn_runs}[{sp.inn_balls}]</b> · Over {ov_tag(g)} · "
                             f"Ball {g.balls % 6 + 1}/6\n❤️ Lives: {hearts(sp)} <b>({sp.lives})</b>\n"
                             f"{rule}{chase_line(g)}")
         return
     await say_media_tmp(ctx, g.chat_id, "face_ball",
                     f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{HATTRICK_WARN if ht else ''}"
-                    f"{nm(g.players[g.striker])} "
+                    f"🔥 {big_nm(g.players[g.striker])}\n"
                     f"<b>{g.players[g.striker].runs}[{g.players[g.striker].balls}]</b> · Over "
                     f"{g.balls // 6 + 1}/{g.overs} · Ball {g.balls % 6 + 1}/6"
                     f"{chase_line(g)}\nSend your shot ({'1' if ht else '0'}–6) here")
