@@ -603,7 +603,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
 def menu_kb(uid: int):
     blue = lambda label, data: _lb_btn(label, data, "primary")
     rows = [[blue("🏏 Solo", "mode:solo"), blue("🤝 Team", "mode:team")],
-            [InlineKeyboardButton("💰 Auction", callback_data="auction:start")],
+            [_lb_btn("💰 Auction", "auction:start", "success")],
             [blue("🏆 Tournament", "tour:new")]]
     rows.append([_lb_btn("📚 Commands", "help:open", "success"), _lb_btn("✖️ Cancel", f"mc:{uid}", "danger")])
     return Markup(rows)
