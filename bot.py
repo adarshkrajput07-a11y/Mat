@@ -3906,8 +3906,8 @@ async def call_bowl(ctx, g: Game):
             f"💥 <b>Form:</b> {' '.join(g.form[-6:]) or 'None'}\n"
             + (f"🥎 <b>Ball:</b> {bat.balls + 1}\n" if g.duel else
                f"🥎 <b>Over:</b> {g.spell_balls}/{g.spell} balls.\n") +
-            f"🔻 <b>Your turn:</b> type a number (1–6) here to bowl.",
-            parse_mode=HTML)
+            f"🔻 <b>Your turn:</b> tap a number below or type it (1–6) to bowl.",
+            parse_mode=HTML, reply_markup=bowl_kb(g.chat_id, 6))
     except TelegramError:  # Forbidden, flood, network...: never skip the timer / AI move below
         pass
     schedule_move(ctx, g)
@@ -4046,6 +4046,14 @@ async def _deliver(ctx, g, user, msg, val: int):
                     await locked_msg.edit_reply_markup(reply_markup=mk)
             except Exception:
                 logging.getLogger("cricket").exception("could not add Return to GC button (chat=%s)", g.chat_id)
+
+
+def bowl_kb(chat_id, hi: int = 6):
+    """Coloured 1-6 buttons for the bowler's DM (blue 1-3, green 4-5, red 6); same handler as typing the number."""
+    sty = {1: "primary", 2: "primary", 3: "primary", 4: "success", 5: "success", 6: "danger"}
+    emo = {1: "1️⃣", 2: "2️⃣", 3: "3️⃣", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣"}
+    btns = [_lb_btn(f"{emo[n]}  Bowl {n}", f"dmb:{chat_id}:{n}", sty[n]) for n in range(1, hi + 1)]
+    return Markup([btns[i:i + 3] for i in range(0, len(btns), 3)])
 
 
 async def dm_delivery(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -5195,18 +5203,18 @@ async def say_long(ctx, chat_id, text, markup=None):
         await say(ctx, chat_id, c.rstrip("\n"), markup if i == len(chunks) - 1 else None)
 
 
-async def dm_ready(ctx, uid: int, text: str) -> bool:
+async def dm_ready(ctx, uid: int, text: str, reply_markup=None) -> bool:
     """Send a DM; False only when the player really has not started the bot (or blocked it).
     A user who already pressed Start (known_users) is never reported as "not started" because of a
     flood limit / timeout / network error: only Forbidden (blocked) counts as a real failure."""
     try:
-        await ctx.bot.send_message(uid, text, parse_mode=HTML)
+        await ctx.bot.send_message(uid, text, parse_mode=HTML, reply_markup=reply_markup)
         known_users.add(uid)
         return True
     except RetryAfter as e:
         await asyncio.sleep(min(float(getattr(e, "retry_after", 1)) + 0.5, 10))
         try:
-            await ctx.bot.send_message(uid, text, parse_mode=HTML)
+            await ctx.bot.send_message(uid, text, parse_mode=HTML, reply_markup=reply_markup)
             known_users.add(uid)
             return True
         except Forbidden:
@@ -7300,10 +7308,11 @@ async def call_tbowl(ctx, g: TeamGame):
                    f"🏏 <b>Batter:</b> {nm(bat)} ({bat.runs} off {bat.balls})\n"
                    f"📈 <b>Score:</b> {score_line(g)}{chase_line(g)}\n"
                    f"🥎 <b>Ball:</b> {ball}/6 of over {g.balls // 6 + 1}\n"
-                   + (f"🔻 <b>Your turn:</b> type a number (<b>1–6</b> — 🔥 power ball!) here to bowl."
+                   + (f"🔻 <b>Your turn:</b> tap a number below or type it (<b>1–6</b> — 🔥 power ball!) to bowl."
                       if g.test and test_power_ball(bat) else
-                      f"🔻 <b>Your turn:</b> type a number (<b>1–3</b>) here to bowl."
-                      if g.test else f"🔻 <b>Your turn:</b> type a number (1–6) here to bowl."))
+                      f"🔻 <b>Your turn:</b> tap a number below or type it (<b>1–3</b>) to bowl."
+                      if g.test else f"🔻 <b>Your turn:</b> tap a number below or type it (1–6) to bowl."),
+                   reply_markup=bowl_kb(g.chat_id, 6 if (not g.test or test_power_ball(bat)) else 3))
 
 
 async def team_dm(update: Update, ctx: ContextTypes.DEFAULT_TYPE, g: TeamGame):
