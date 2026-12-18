@@ -4049,10 +4049,8 @@ async def _deliver(ctx, g, user, msg, val: int):
 
 
 def bowl_kb(chat_id, hi: int = 6):
-    """Coloured 1-6 buttons for the bowler's DM (blue 1-3, green 4-5, red 6); same handler as typing the number."""
-    sty = {1: "primary", 2: "primary", 3: "primary", 4: "success", 5: "success", 6: "danger"}
-    emo = {1: "1️⃣", 2: "2️⃣", 3: "3️⃣", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣"}
-    btns = [_lb_btn(f"{emo[n]}  Bowl {n}", f"dmb:{chat_id}:{n}", sty[n]) for n in range(1, hi + 1)]
+    """Blue 1-6 buttons for the bowler's DM; same handler as typing the number."""
+    btns = [_lb_btn(str(n), f"dmb:{chat_id}:{n}", "primary") for n in range(1, hi + 1)]
     return Markup([btns[i:i + 3] for i in range(0, len(btns), 3)])
 
 
