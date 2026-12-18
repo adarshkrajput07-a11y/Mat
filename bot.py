@@ -596,7 +596,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "💵 <b>Cash</b>\n<blockquote>/balance · your Cash\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
-             "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group</blockquote>"
+             "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group\n/halloffame · records, legends, winners</blockquote>"
              "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
@@ -1699,6 +1699,90 @@ async def leaderboard_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(text, parse_mode=HTML, reply_markup=kb)
     except TelegramError:
         pass
+
+
+# ---------- /halloffame: all-time records, legends and winners ----------
+HOF_CHAMPS = STORE.load_json("hof_champs", [])  # tournament champions, newest last
+
+
+def hof_add_champion(title: str, team: str, players=None, group: str = "") -> None:
+    """Call this when a tournament ends, e.g. hof_add_champion("IPL 1", "Mumbai", ["A", "B"], chat_title)."""
+    try:
+        HOF_CHAMPS.append({"title": str(title)[:60], "team": str(team)[:60], "players": [str(p)[:30] for p in (players or [])][:15],
+                           "group": str(group)[:60], "ts": int(time.time())})
+        del HOF_CHAMPS[:-200]
+        STORE.save_json("hof_champs", HOF_CHAMPS)
+    except Exception as e:
+        print("[hof] could not save champion:", e)
+
+
+def _hof_rows():
+    try:
+        return list(STORE.all_stats())
+    except Exception as e:
+        print("[hof] could not read stats:", e)
+        return []
+
+
+def _hof_best(rows, col, label, fmt=None):
+    best = max(rows, key=lambda r: r.get(col) or 0, default=None)
+    if not best or not (best.get(col) or 0):
+        return f"{label} ➜ <i>no record yet</i>"
+    v = best.get(col)
+    uid = best.get("uid", best.get("id"))
+    return f"{label} ➜ <b>{fmt(best) if fmt else f'{v:,}'}</b> · {_lb_who(uid, str(best.get('name') or 'Player'))}"
+
+
+def _hof_page(page: str) -> str:
+    rows = _hof_rows()
+    head = {"rec": "📜 ALL-TIME RECORDS", "leg": "👑 LEGENDS", "win": "🏆 WINNERS"}[page]
+    if page == "rec":
+        bw = max((r for r in rows if r.get("best_w")), key=lambda r: (r["best_w"], -(r.get("best_r") or 0)), default=None)
+        bowl = (f"🎯 Best Bowling ➜ <b>{bw['best_w']}/{bw.get('best_r', 0)}</b> · "
+                f"{_lb_who(bw.get('uid', bw.get('id')), str(bw.get('name') or 'Player'))}") if bw else "🎯 Best Bowling ➜ <i>no record yet</i>"
+        body = "\n".join([
+            _hof_best(rows, "hs", "💥 Highest Score"), bowl,
+            _hof_best(rows, "runs", "🔥 Most Runs"), _hof_best(rows, "wkts", "🎯 Most Wickets"),
+            _hof_best(rows, "sixes", "🚀 Most Sixes"), _hof_best(rows, "hundreds", "👑 Most Centuries"),
+            _hof_best(rows, "hattricks", "🎩 Most Hat-tricks")])
+    elif page == "leg":
+        body = "\n".join([
+            _hof_best(rows, "orange", "🟠 Orange Caps"), _hof_best(rows, "purple", "🟣 Purple Caps"),
+            _hof_best(rows, "potm", "🌟 Player of the Match"), _hof_best(rows, "wins", "🥇 Most Wins"),
+            _hof_best(rows, "fifties", "⭐ Most Fifties"), _hof_best(rows, "matches", "🏟 Most Matches")])
+    else:
+        champs = "\n".join(
+            f"🏆 <b>{html.escape(c.get('title', 'Tournament'))}</b> ➜ {html.escape(c.get('team', '?'))}"
+            + (f"\n      <i>{html.escape(', '.join(c['players'][:6]))}</i>" if c.get("players") else "")
+            for c in reversed(HOF_CHAMPS[-8:])) or "<i>No tournament champions yet.</i>"
+        medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+        top = sorted((r for r in rows if r.get("wins")), key=lambda r: -(r.get("wins") or 0))[:5]
+        wins = "\n".join(f"{medals[i]} {_lb_who(r.get('uid', r.get('id')), str(r.get('name') or 'Player'))} ➜ <b>{r['wins']:,}</b> wins"
+                         for i, r in enumerate(top)) or "<i>No match winners yet.</i>"
+        body = f"<b>Tournament Champions</b>\n{champs}\n\n<b>Match Champions</b>\n{wins}"
+    return f"『 🏛 <b>HALL OF FAME</b> 』\n{LINE}\n<b>{head}</b>\n<blockquote>{body}</blockquote>"
+
+
+def _hof_kb(page: str):
+    names = {"rec": "📜 Records", "leg": "👑 Legends", "win": "🏆 Winners"}
+    return InlineKeyboardMarkup([[_lb_btn(("• " if k == page else "") + v, f"hof:{k}", "primary") for k, v in names.items()]])
+
+
+async def halloffame_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/halloffame - all-time records, legends and winners of the whole bot."""
+    await update.message.reply_text(_hof_page("rec"), parse_mode=HTML, reply_markup=_hof_kb("rec"))
+
+
+async def halloffame_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    page = q.data.split(":")[1]
+    await q.answer()
+    if page not in ("rec", "leg", "win"):
+        return
+    try:
+        await q.edit_message_text(_hof_page(page), parse_mode=HTML, reply_markup=_hof_kb(page))
+    except TelegramError:
+        pass  # "message is not modified" when the same tab is tapped again
 
 
 # ---------- head to head (/h2h) ----------
@@ -9519,6 +9603,8 @@ def main():
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))
     app.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
     app.add_handler(CommandHandler("gleaderboard", gleaderboard_cmd))
+    app.add_handler(CommandHandler(["halloffame", "hof"], halloffame_cmd))
+    app.add_handler(CallbackQueryHandler(halloffame_cb, pattern=r"^hof:"))
     app.add_handler(CallbackQueryHandler(leaderboard_cb, pattern=r"^lb:[ag]:"))
     app.add_handler(CommandHandler("addcash", addcash_cmd))
     app.add_handler(CommandHandler("give", give_cmd))

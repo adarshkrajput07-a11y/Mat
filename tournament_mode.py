@@ -6362,6 +6362,11 @@ async def _finish_tournament(ctx, t, fin):
     t["phase"] = "done"
     _save()
     champ, runner = fin["res"]["winner"], _loser(fin)
+    try:  # log the champions for /halloffame
+        B.hof_add_champion(t["name"], _tname(t, champ),
+                           [p.get("name", "") for p in t["teams"][champ].get("players", [])])
+    except Exception:
+        logging.getLogger("cricket").exception("could not log the champion for the Hall of Fame")
     cap = f"🏆 <b>{fancy('CHAMPIONS')}</b>\n👑 {esc(_tname(t, champ))}"
     if not await _send_logo(ctx, t["home"], t["teams"][champ], cap):
         await _banner(ctx, t["home"], "tour_champion", cap)
