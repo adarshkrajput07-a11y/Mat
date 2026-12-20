@@ -6393,6 +6393,8 @@ async def _progress_playoffs(ctx, t, m):
 #   1. the champions: the /addfile tourchampion media + the full squad + a congratulations paragraph
 #   2. Purple Cap, 3. Orange Cap, 4. MVP: each one on its own poster (award_cards.py) + congratulations
 #   5. the closing text with the runner-up and the top 5 of each board
+DIVIDER = "━━━━━━━━━━━━━━"
+
 CHAMP_CONGRATS = [
     "Congratulations {team}! From the first ball of the group stage to the last ball of the final you backed "
     "each other, stayed calm under pressure and rose every time it mattered. {runner} fought hard and pushed you "
@@ -6454,10 +6456,11 @@ async def _send_champions_post(ctx, t, champ, runner, chat=None):
     home, tm = chat or t["home"], t["teams"][champ]
     team, tour = esc(_tname(t, champ)), esc(t["name"])
     rname = esc(_tname(t, runner)) if runner else "the runners-up"
-    top = f"🏆 <b>{fancy('CHAMPIONS')}</b>\n👑 <b>{team}</b> · {tour}"
-    squad = quote(f"<b>{fancy('THE CHAMPION SQUAD')}</b>\n" + _squad_text(t, champ))
-    congrats = random.choice(CHAMP_CONGRATS).format(team=f"<b>{team}</b>", runner=f"<b>{rname}</b>", tour=tour)
-    full = f"{top}\n\n{squad}\n\n{congrats}"
+    top = (f"🏆 <b>{fancy('CHAMPIONS')}</b> 🏆\n👑 <b>{team}</b>\n🏟 <i>{tour}</i>")
+    body = (f"✨ <b>{fancy('THE CHAMPION SQUAD')}</b> ✨\n" + _squad_text(t, champ)
+            + f"\n{DIVIDER}\n🎉 <i>" + random.choice(CHAMP_CONGRATS).format(
+                team=f"<b>{team}</b>", runner=f"<b>{rname}</b>", tour=tour) + "</i>")
+    full = quote(f"{top}\n{DIVIDER}\n{body}")
     has_media = bool(getattr(B, "MEDIA", {}).get("tour_champion"))
 
     async def post(caption):
@@ -6469,8 +6472,14 @@ async def _send_champions_post(ctx, t, champ, runner, chat=None):
     if _vis_len(full) <= 1024:  # a Telegram caption holds 1024 characters: everything fits on the picture
         await post(full)
     else:  # big squad: the picture carries the headline, the squad and the paragraph follow at once
-        await post(top)
-        await B.say_long(ctx, home, f"{squad}\n\n{congrats}")
+        await post(quote(top))
+        await B.say_long(ctx, home, quote(body))
+
+
+def _award_caption(kind, who, code, tour, stat, card, team):
+    icon, title, text = AWARDS[kind]
+    return quote(f"{icon} <b>{fancy(title)}</b> {icon}\n👤 {who}{code}\n{DIVIDER}\n{card}\n{DIVIDER}\n🎉 <i>"
+                 + text.format(name=who, tour=tour, stat=stat, team=f"<b>{team}</b>") + "</i>")
 
 
 async def _send_award_post(ctx, t, kind, a):
@@ -6491,10 +6500,7 @@ async def _send_award_post(ctx, t, kind, a):
             stat = f"{mvp_points(a)} points"
             card = (f"⭐ <b>{mvp_points(a)}</b> points\n"
                     f"🏏 <b>{a['runs']}</b> runs  ·  🎯 <b>{a['wkts']}</b> wkts  ·  🏅 <b>{a['potm']}</b> POTM")
-        caption = (f"{icon} <b>{fancy(title)}</b>\n"
-                   f"{_plink(a)}  <code>{_code_of(t, a)}</code>\n"
-                   f"{quote(card)}\n"
-                   + text.format(name=f"<b>{esc(a['name'])}</b>", tour=esc(t["name"]), stat=stat, team=f"<b>{team}</b>"))
+        caption = _award_caption(kind, _plink(a), f"  <code>{_code_of(t, a)}</code>", esc(t["name"]), stat, card, team)
     except Exception:  # never lose the poster over its caption
         logging.getLogger("cricket").exception("award caption failed (%s)", kind)
         caption = f"{icon} <b>{fancy(title)}</b>\n<b>{esc(a.get('name', ''))}</b> · {esc(t['name'])}"
@@ -6536,8 +6542,12 @@ async def _test_award(update, ctx, kind):
         return
     name = str(found[0][1]).lstrip("@") or "Player"
     icon, title, text = AWARDS[kind]
-    caption = (f"🧪 <i>Test poster</i>\n{icon} <b>{fancy(title)}</b>\n"
-               + text.format(name=f"<b>{esc(name)}</b>", tour=esc(tour), stat="Here is a sample line", team="<b>their team</b>"))
+    stat, card = {
+        "purple": ("14 wickets", "🎯 <b>14</b> wickets  ·  ⏱ 22.3 ov\n💎 Eco <b>6.40</b>  ·  ⭐ Best <b>4/18</b>"),
+        "orange": ("312 runs", "🏏 <b>312</b> runs  ·  📅 9 inn\n🔝 HS <b>86</b>  ·  ⚡ SR <b>148.5</b>"),
+        "mvp": ("468 points", "⭐ <b>468</b> points\n🏏 <b>212</b> runs  ·  🎯 <b>9</b> wkts  ·  🏅 <b>3</b> POTM"),
+    }[kind]
+    caption = _award_caption(kind, f"<b>{esc(name)}</b>", "", esc(tour), stat, card, "Matrix Champions")
     try:
         import award_cards
         png = await asyncio.to_thread(award_cards.make_award_png, kind, tour, name, B._draw_mixed, B._mixed_width)
@@ -6562,7 +6572,8 @@ async def testmvp_cmd(update, ctx):
 
 
 async def testtourchampion_cmd(update, ctx):
-    """/testtourchampion [Team_Code]: the champions post (media + squad + congratulations) for that team, as a test."""
+    """/testtourchampion [Team_Code]: the champions post (media + squad + congratulations) for that team, as a test.
+    The runner-up is the team that lost the final of that team's tournament ("the runners-up" if no final is finished yet)."""
     msg, user = update.message, update.effective_user
     mine = [t for t in DB["items"].values() if _is_sudo(user.id) or _is_host(t, user.id)]
     if not mine:
@@ -6580,7 +6591,11 @@ async def testtourchampion_cmd(update, ctx):
         return
     here = [t for t in _here(update)]
     t, tm = next(((t, tm) for t, tm in hits if t in here), hits[0])
-    runner = next((tid for tid in t["teams"] if tid != tm["id"]), None)
+    # the runner-up is the team that lost this tournament's final (the other side of the final if this team played it)
+    fin = _po_match(t, "final")
+    runner = None
+    if fin and fin["status"] == "done" and fin.get("res"):
+        runner = (fin["b"] if tm["id"] == fin["a"] else fin["a"]) if tm["id"] in (fin["a"], fin["b"]) else _loser(fin)
     try:
         await _send_champions_post(ctx, t, tm["id"], runner, chat=update.effective_chat.id)
     except Exception as e:
