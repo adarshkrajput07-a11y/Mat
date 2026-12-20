@@ -35,7 +35,7 @@ except Exception as _e:  # pragma: no cover
 from telegram import InlineKeyboardMarkup, InlineKeyboardMarkup as Markup, InlineKeyboardButton
 from telegram import Update
 from telegram.constants import ChatType, ParseMode
-from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ChatMemberHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
@@ -684,6 +684,51 @@ class Generating:
     async def __aexit__(self, *exc):
         await self.stop()
         return False
+
+
+# ---- every edit of a picture message shows a short "Generating..." note ----
+import contextvars
+import types as _types
+
+_GEN_SKIP = contextvars.ContextVar("gen_skip", default=False)  # set where a caller already shows its own note
+_GEN_ACTIVE: set = set()  # chats that already have a note up (quick edits in a row share it)
+PHOTO_EDIT_BUDGET = 4.0  # seconds: note + edit, then the note is deleted
+
+
+def _install_photo_edit_notes():
+    """Whenever the bot edits a message that carries a picture/video/GIF (caption edit or media swap), it first
+    posts '🖼 Generating...', does the edit (held to ~4 s) and then deletes the note. Done once, on the Bot
+    class, so every mode (solo, team, tournament, club, auction) gets it without changing its own code.
+    Edits of plain text messages, inline-mode messages and the backup document are left alone."""
+    from telegram import Bot
+    if getattr(Bot, "_gen_note_patched", False):
+        return
+
+    def make(orig, kind):
+        async def patched(self, *a, **kw):
+            chat_id = kw.get("chat_id", a[0] if a else None)
+            media = kw.get("media", a[3] if (kind == "media" and len(a) > 3) else None)
+            skip = (_GEN_SKIP.get() or chat_id is None or chat_id in _GEN_ACTIVE
+                    or (kind == "media" and type(media).__name__ == "InputMediaDocument"))
+            if skip:
+                return await orig(self, *a, **kw)
+            _GEN_ACTIVE.add(chat_id)
+            gen = await Generating(_types.SimpleNamespace(bot=self), chat_id,
+                                   "🖼 <b>Generating...</b>").start()
+            try:
+                return await asyncio.wait_for(orig(self, *a, **kw), PHOTO_EDIT_BUDGET - 0.5)
+            except asyncio.TimeoutError:
+                raise TimedOut("picture edit took too long")
+            finally:
+                _GEN_ACTIVE.discard(chat_id)
+                await gen.stop()
+        return patched
+
+    for name, kind in (("edit_message_caption", "caption"), ("edit_message_media", "media")):
+        orig = getattr(Bot, name, None)
+        if orig:
+            setattr(Bot, name, make(orig, kind))
+    Bot._gen_note_patched = True
 
 
 async def send_potm(ctx, chat_id, potm):
@@ -9260,9 +9305,41 @@ def _caption_for(g, text: str) -> str:
     return text if len(re.sub(r"<[^>]+>", "", text)) <= 1000 else team_score_box(g)
 
 
+async def _edit_score_photo(ctx, chat_id, msg_id, g, final, caption=None, markup=None):
+    """Swap the picture of an existing score message. While the new picture is being made the bot posts a
+    temporary '📊 Generating scorecard...' note, which is deleted right after the final edit.
+    The whole thing (picture + edit) is held to ~4 seconds: a slower picture is skipped (the old one stays,
+    the caption/text is still refreshed) and tried again on a later round.
+    Returns True if the picture was replaced. Telegram errors are raised to the caller."""
+    from telegram import InputMediaPhoto
+    t0 = time.monotonic()
+    gen = await Generating(ctx, chat_id, "📊 <b>Generating scorecard...</b>").start()
+    try:
+        data = await asyncio.wait_for(_score_pic(g, final=final), 2.5)
+        if not data:
+            return False
+        left = max(EDIT_BUDGET - (time.monotonic() - t0), 1.0)
+        media = (InputMediaPhoto(data, caption=caption, parse_mode=HTML) if caption is not None
+                 else InputMediaPhoto(data))
+        kw = {"reply_markup": markup} if markup is not None else {}
+        tok = _GEN_SKIP.set(True)  # this helper has its own "Generating scorecard..." note
+        try:
+            await asyncio.wait_for(ctx.bot.edit_message_media(chat_id=chat_id, message_id=msg_id, media=media,
+                                                              **kw), left)
+        finally:
+            _GEN_SKIP.reset(tok)
+        return True
+    except asyncio.TimeoutError:
+        return False
+    finally:
+        await gen.stop()
+
+
+EDIT_BUDGET = 4.0  # seconds: "Generating..." note + new picture + final edit
+
+
 async def _refresh_photo_board(ctx, key, rec, g, live: bool, force: bool):
     """/score of a team match: ONE photo message (score picture + the live box as its caption)."""
-    from telegram import InputMediaPhoto
     mode, chat_id = key
     cap = _caption_for(g, team_board(g, final=not live))
     pkey = _score_pic_key(g, not live)
@@ -9270,11 +9347,13 @@ async def _refresh_photo_board(ctx, key, rec, g, live: bool, force: bool):
     stale = pkey != rec.get("img_key")
     do_pic = stale and (force or not live or now - rec.get("img_t", 0) >= 6)
     try:
-        data = await _score_pic(g, final=not live) if do_pic else None
-        if data:
-            await ctx.bot.edit_message_media(chat_id=chat_id, message_id=rec["msg_id"],
-                                             media=InputMediaPhoto(data, caption=cap, parse_mode=HTML),
-                                             reply_markup=_board_kb(ctx, chat_id, live))
+        edited = False
+        if do_pic:
+            edited = await _edit_score_photo(ctx, chat_id, rec["msg_id"], g, not live, caption=cap,
+                                             markup=_board_kb(ctx, chat_id, live))
+            if not edited:
+                rec["img_t"] = time.time()  # too slow / no picture: back off before the next try
+        if edited:
             rec["text"], rec["img_key"], rec["img_t"] = cap, pkey, now
         elif cap != rec["text"] or force:
             await ctx.bot.edit_message_caption(chat_id=chat_id, message_id=rec["msg_id"], caption=cap,
@@ -9325,13 +9404,12 @@ async def _refresh_board(ctx, key, force: bool = False):
     if rec.get("img_id"):  # the score picture above the board (team matches)
         pkey = _score_pic_key(g, not live)
         if pkey != rec.get("img_key") and (not live or time.time() - rec.get("img_t", 0) >= 8):
-            data = await _score_pic(g, final=not live)
-            if data:
+            if True:
                 try:
-                    from telegram import InputMediaPhoto
-                    await ctx.bot.edit_message_media(chat_id=chat_id, message_id=rec["img_id"],
-                                                     media=InputMediaPhoto(data))
-                    rec["img_key"], rec["img_t"] = pkey, time.time()
+                    if await _edit_score_photo(ctx, chat_id, rec["img_id"], g, not live):
+                        rec["img_key"], rec["img_t"] = pkey, time.time()
+                    else:
+                        rec["img_t"] = time.time()
                 except RetryAfter:
                     pass
                 except BadRequest as e:
@@ -9624,6 +9702,7 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     restore_assets()  # re-download the /addpng template pictures if the disk was wiped
+    _install_photo_edit_notes()
     app = Application.builder().token(TOKEN).post_stop(_final_flush).build()
     app.add_error_handler(bot_error_handler)
     _BK["jq"] = app.job_queue
