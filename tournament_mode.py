@@ -6509,11 +6509,13 @@ async def _send_award_post(ctx, t, kind, a):
         import award_cards
         png = await asyncio.to_thread(award_cards.make_award_png, kind, t["name"], a["name"],
                                       B._draw_mixed, B._mixed_width)
-        await B._retry(ctx.bot.send_photo, home, png, caption=caption, parse_mode=B.HTML)
+        await B._retry(ctx.bot.send_photo, home, png, caption=caption, parse_mode=B.HTML, **UPLOAD_WAIT)
     except Exception:
         logging.getLogger("cricket").exception("award poster failed (%s), sending the text only", kind)
         await B.say_long(ctx, home, caption)
 
+
+UPLOAD_WAIT = dict(read_timeout=120, write_timeout=120, connect_timeout=30, pool_timeout=30)  # a picture upload may be slow
 
 TEST_CMDS = {"purple": "testpurple", "orange": "testorange", "mvp": "testmvp"}
 
@@ -6551,12 +6553,13 @@ async def _test_award(update, ctx, kind):
     try:
         import award_cards
         png = await asyncio.to_thread(award_cards.make_award_png, kind, tour, name, B._draw_mixed, B._mixed_width)
-        await B._retry(msg.reply_photo, png, caption=_fit_caption(caption), parse_mode=B.HTML)
+        await B._retry(msg.reply_photo, png, caption=_fit_caption(caption), parse_mode=B.HTML, **UPLOAD_WAIT)
     except Exception as e:
         logging.getLogger("cricket").exception("test award poster failed (%s)", kind)
-        await _reply(msg, f"❌ The poster could not be made:\n<code>{esc(type(e).__name__)}: {esc(str(e))[:300]}</code>\n"
-                          "Make sure <b>award_cards.py</b>, <b>award_purple_cap.png</b>, <b>award_orange_cap.png</b> and "
-                          "<b>award_mvp.png</b> are in the same folder as bot.py, then restart the bot.")
+        hint = ("Make sure <b>award_cards.py</b>, <b>award_purple_cap.png</b>, <b>award_orange_cap.png</b> and "
+                "<b>award_mvp.png</b> are in the same folder as bot.py, then restart the bot."
+                if isinstance(e, (ImportError, OSError)) else "Telegram did not accept the picture this time, please try again.")
+        await _reply(msg, f"❌ The poster could not be sent:\n<code>{esc(type(e).__name__)}: {esc(str(e))[:300]}</code>\n{hint}")
 
 
 async def testpurple_cmd(update, ctx):

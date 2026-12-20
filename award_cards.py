@@ -112,8 +112,9 @@ def _put(base, mask, cx, cy, fill, stroke=None, glow=None, angle=0.0, shadow=Tru
     base.paste(paint, pos, mask)
 
 
-def make_award_png(kind, tournament, player, draw_mixed, mixed_width):
-    """kind: 'purple' | 'orange' | 'mvp'. Returns the poster as PNG bytes."""
+def make_award_png(kind, tournament, player, draw_mixed, mixed_width, jpeg=True):
+    """kind: 'purple' | 'orange' | 'mvp'. Returns the finished poster as bytes: a JPEG by default (about 5x smaller,
+    so Telegram uploads it fast and does not time out), or a PNG with jpeg=False."""
     spec = SPECS[kind]
     base = Image.open(os.path.join(HERE, spec["file"])).convert("RGB")
     t = spec["tour"]
@@ -123,5 +124,8 @@ def make_award_png(kind, tournament, player, draw_mixed, mixed_width):
     _put(base, _fit_mask(player, n["w"], n["h"], draw_mixed, mixed_width),
          n["cx"], n["cy"], n["fill"], stroke=n["stroke"], glow=n["glow"], angle=n["angle"])
     out = io.BytesIO()
-    base.save(out, "PNG", optimize=True)
+    if jpeg:
+        base.save(out, "JPEG", quality=92, optimize=True, subsampling=0)
+    else:
+        base.save(out, "PNG", optimize=True)
     return out.getvalue()
