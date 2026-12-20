@@ -664,19 +664,10 @@ class Generating:
         self.ctx, self.chat_id, self.text, self.msg = ctx, chat_id, text, None
 
     async def start(self):
-        try:
-            self.msg = await self.ctx.bot.send_message(self.chat_id, self.text, parse_mode=HTML)
-        except Exception:
-            self.msg = None
-        return self
+        return self  # "Generating..." notes are switched off everywhere: nothing is sent
 
     async def stop(self):
-        m, self.msg = self.msg, None
-        if m is not None:
-            try:
-                await m.delete()
-            except Exception:
-                pass
+        self.msg = None
 
     async def __aenter__(self):
         return await self.start()
@@ -695,7 +686,7 @@ _GEN_ACTIVE: set = set()  # chats that already have a note up (quick edits in a 
 PHOTO_EDIT_BUDGET = 4.0  # seconds: note + edit, then the note is deleted
 
 
-def _install_photo_edit_notes():
+def _install_photo_edit_notes():  # (not called any more: the Generating notes are removed)
     """Whenever the bot edits a message that carries a picture/video/GIF (caption edit or media swap), it first
     posts '🖼 Generating...', does the edit (held to ~4 s) and then deletes the note. Done once, on the Bot
     class, so every mode (solo, team, tournament, club, auction) gets it without changing its own code.
@@ -9702,7 +9693,6 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     restore_assets()  # re-download the /addpng template pictures if the disk was wiped
-    _install_photo_edit_notes()
     app = Application.builder().token(TOKEN).post_stop(_final_flush).build()
     app.add_error_handler(bot_error_handler)
     _BK["jq"] = app.job_queue
