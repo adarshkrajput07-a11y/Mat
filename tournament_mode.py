@@ -5643,6 +5643,18 @@ def _team_block(t, tm, n):
 
 
 async def squad_cmd(update, ctx):
+    """/squad: whatever goes wrong inside, the user gets an answer and the traceback goes to the log."""
+    try:
+        await _squad_cmd(update, ctx)
+    except Exception:
+        logging.getLogger("cricket").exception("/squad failed")
+        try:
+            await update.message.reply_text("⚠️ I couldn't show that squad just now. Please try /squad again.")
+        except Exception:
+            pass
+
+
+async def _squad_cmd(update, ctx):
     """/squad [Team Name or Code] - the squad of a tournament team, with its logo.
     /squad alone shows the squads of every team in the tournament. """
     msg, chat = update.message, update.effective_chat.id
@@ -5687,10 +5699,32 @@ async def mysquad_cmd(update, ctx):
     await _send_squad(ctx, update.effective_chat.id, t, tm)
 
 
+async def _fresh_names(ctx, t, tm):
+    """Auction sync + live @usernames for a squad. Each step is optional: if it fails or Telegram is slow
+    (more than 4 s) the squad is shown with the names the bot already has instead of not at all."""
+    try:
+        _auto_sync(t)
+    except Exception:
+        logging.getLogger("cricket").exception("squad auto-sync failed")
+    try:
+        await asyncio.wait_for(_live_names(ctx, tm), 4)
+    except Exception:
+        pass
+
+
+def _squad_text_safe(t, tm):
+    try:
+        return _squad_text(t, tm)
+    except Exception:
+        logging.getLogger("cricket").exception("squad text failed")
+        rows = [f"  {n:02d}. {esc(p.get('name', '?'))}" for n, p in enumerate(tm.get("players", []), 1)]
+        return (f"🪪 <b>SQUAD - {esc(tm['name'])} ({esc(tm.get('code', ''))})</b>\n🏆 Tour: <b>{esc(t['name'])}</b>\n\n"
+                + ("\n".join(rows) or "  No players yet."))
+
+
 async def _send_squad(ctx, chat, t, tm):
-    _auto_sync(t)
-    await _live_names(ctx, tm)
-    text = _squad_text(t, tm)
+    await _fresh_names(ctx, t, tm)
+    text = _squad_text_safe(t, tm)
     close = kb([[btn("✖ Close", "tour:close")]])
     sent = False
     val = tm.get("logo")
@@ -5764,11 +5798,10 @@ async def _tsq_cb(update, ctx):
     elif p[1] == "b":  # back from a squad to the team buttons
         await B.edit_any(q.message, *_teams_screen(t, back=(len(p) > 3 and p[3] == "b")))
     else:  # the same message turns into the squad, with a Back button
-        _auto_sync(t)
-        await _live_names(ctx, tm)
+        await _fresh_names(ctx, t, tm)
         via = p[4] if len(p) > 4 else "n"
         back = kb([[btn("◀️ Back", f"tsq:b:{t['id']}:{via}")]])
-        await B.edit_any(q.message, _squad_text(t, tm), back)
+        await B.edit_any(q.message, _squad_text_safe(t, tm), back)
 
 
 async def toursquad_cmd(update, ctx):
