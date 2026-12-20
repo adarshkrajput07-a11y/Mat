@@ -5997,10 +5997,18 @@ async def _stat_cmd(update, ctx, title, fn, foot="", key=None, board=None):
         await update.message.reply_text("No matches have been completed yet.")
         return
     text = head(f"{title} · {esc(t['name']).upper()}") + body + foot
-    if board and await _send_board_pic(update.message, t, board, text):
-        return  # poster and text went out as one message
-    if key:
-        await _banner(ctx, update.effective_chat.id, key, f"<b>{fancy(title.split(' ', 1)[1])}</b>")
+    # No generated poster any more: the image/GIF/video saved with /addfile (tourpurple / tourorange / tourmvp)
+    # goes out with the ranking as its caption, in ONE message. No saved file: the ranking goes out as text.
+    if key and getattr(B, "MEDIA", {}).get(key):
+        try:
+            if _plain_len(text) <= 1024:  # fits: image + ranking in one message, nothing cut
+                await B.say_media(ctx, update.effective_chat.id, key, text)
+            else:  # too long for a caption: the image on its own, then the full ranking (never trimmed)
+                await B.say_media(ctx, update.effective_chat.id, key, f"<b>{fancy(title.split(' ', 1)[1])}</b>")
+                await _reply(update.message, text)
+            return
+        except TelegramError:
+            pass
     await _reply(update.message, text)
 
 
