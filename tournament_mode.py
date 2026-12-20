@@ -236,6 +236,9 @@ def register(app):
     app.add_handler(CommandHandler("tourhost", tourhost_cmd))
     app.add_handler(CommandHandler("edittour", edittour_cmd))
     app.add_handler(CommandHandler("gid", gid_cmd))
+    for name, fn in (("testpurple", testpurple_cmd), ("testorange", testorange_cmd), ("testmvp", testmvp_cmd),
+                     ("testtourchampion", testtourchampion_cmd)):
+        app.add_handler(CommandHandler(name, fn))
     for name, fn in (("addteam", addteam_cmd), ("addcap", addcap_cmd), ("addvc", addvc_cmd),
                      ("squadcap", squadcap_cmd), ("squadvc", squadvc_cmd), ("addsquad", addsquad_cmd), ("rmsquad", removesquad_cmd),
                      ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd),
@@ -6446,10 +6449,11 @@ def _award_winner(t, kind):
     return rows[0] if rows else None
 
 
-async def _send_champions_post(ctx, t, champ, runner):
+async def _send_champions_post(ctx, t, champ, runner, chat=None):
     """/addfile tourchampion media (else the team logo) with the full squad and a congratulations paragraph."""
-    home, tm = t["home"], t["teams"][champ]
-    team, rname, tour = esc(_tname(t, champ)), esc(_tname(t, runner)), esc(t["name"])
+    home, tm = chat or t["home"], t["teams"][champ]
+    team, tour = esc(_tname(t, champ)), esc(t["name"])
+    rname = esc(_tname(t, runner)) if runner else "the runners-up"
     top = f"🏆 <b>{fancy('CHAMPIONS')}</b>\n👑 <b>{team}</b> · {tour}"
     squad = quote(f"<b>{fancy('THE CHAMPION SQUAD')}</b>\n" + _squad_text(t, champ))
     congrats = random.choice(CHAMP_CONGRATS).format(team=f"<b>{team}</b>", runner=f"<b>{rname}</b>", tour=tour)
@@ -6473,23 +6477,27 @@ async def _send_award_post(ctx, t, kind, a):
     """One award poster (tournament name + winner name written on the template) with its congratulations."""
     home = t["home"]
     icon, title, text = AWARDS[kind]
-    team = esc(_tname(t, a["tid"]))
-    if kind == "purple":
-        stat = f"{a['wkts']} wickets"
-        card = (f"🎯 <b>{a['wkts']}</b> wickets  ·  ⏱ {a['bb'] // 6}.{a['bb'] % 6} ov\n"
-                f"💎 Eco <b>{(a['rc'] * 6 / a['bb'] if a['bb'] else 0):.2f}</b>  ·  ⭐ Best <b>{a['bw']}/{a['br']}</b>")
-    elif kind == "orange":
-        stat = f"{a['runs']} runs"
-        card = (f"🏏 <b>{a['runs']}</b> runs  ·  📅 {a['inn']} inn\n"
-                f"🔝 HS <b>{a['hs']}</b>  ·  ⚡ SR <b>{(a['runs'] * 100 / a['balls'] if a['balls'] else 0):.1f}</b>")
-    else:
-        stat = f"{mvp_points(a)} points"
-        card = (f"⭐ <b>{mvp_points(a)}</b> points\n"
-                f"🏏 <b>{a['runs']}</b> runs  ·  🎯 <b>{a['wkts']}</b> wkts  ·  🏅 <b>{a['potm']}</b> POTM")
-    caption = (f"{icon} <b>{fancy(title)}</b>\n"
-               f"{_plink(a)}  <code>{_code_of(t, a)}</code>\n"
-               f"{quote(card)}\n"
-               + text.format(name=f"<b>{esc(a['name'])}</b>", tour=esc(t["name"]), stat=stat, team=f"<b>{team}</b>"))
+    try:
+        team = esc(_tname(t, a["tid"]))
+        if kind == "purple":
+            stat = f"{a['wkts']} wickets"
+            card = (f"🎯 <b>{a['wkts']}</b> wickets  ·  ⏱ {a['bb'] // 6}.{a['bb'] % 6} ov\n"
+                    f"💎 Eco <b>{(a['rc'] * 6 / a['bb'] if a['bb'] else 0):.2f}</b>  ·  ⭐ Best <b>{a['bw']}/{a['br']}</b>")
+        elif kind == "orange":
+            stat = f"{a['runs']} runs"
+            card = (f"🏏 <b>{a['runs']}</b> runs  ·  📅 {a['inn']} inn\n"
+                    f"🔝 HS <b>{a['hs']}</b>  ·  ⚡ SR <b>{(a['runs'] * 100 / a['balls'] if a['balls'] else 0):.1f}</b>")
+        else:
+            stat = f"{mvp_points(a)} points"
+            card = (f"⭐ <b>{mvp_points(a)}</b> points\n"
+                    f"🏏 <b>{a['runs']}</b> runs  ·  🎯 <b>{a['wkts']}</b> wkts  ·  🏅 <b>{a['potm']}</b> POTM")
+        caption = (f"{icon} <b>{fancy(title)}</b>\n"
+                   f"{_plink(a)}  <code>{_code_of(t, a)}</code>\n"
+                   f"{quote(card)}\n"
+                   + text.format(name=f"<b>{esc(a['name'])}</b>", tour=esc(t["name"]), stat=stat, team=f"<b>{team}</b>"))
+    except Exception:  # never lose the poster over its caption
+        logging.getLogger("cricket").exception("award caption failed (%s)", kind)
+        caption = f"{icon} <b>{fancy(title)}</b>\n<b>{esc(a.get('name', ''))}</b> · {esc(t['name'])}"
     caption = _fit_caption(caption)
     try:
         import award_cards
@@ -6499,6 +6507,85 @@ async def _send_award_post(ctx, t, kind, a):
     except Exception:
         logging.getLogger("cricket").exception("award poster failed (%s), sending the text only", kind)
         await B.say_long(ctx, home, caption)
+
+
+TEST_CMDS = {"purple": "testpurple", "orange": "testorange", "mvp": "testmvp"}
+
+
+async def _test_award(update, ctx, kind):
+    """/testpurple /testorange /testmvp [Tour_Name] [@Username]: makes that award poster right now, as a test."""
+    msg, user = update.message, update.effective_user
+    cmd = TEST_CMDS[kind]
+    if not (_is_sudo(user.id) or any(_is_host(t, user.id) for t in DB["items"].values())):
+        await msg.reply_text("Only the owner, sudo users and tournament hosts can use this test command.")
+        return
+    usage = (f"Usage: <code>/{cmd} [Tour_Name] [@Username]</code>\n"
+             f"Write _ instead of a space in the tournament name, e.g. <code>/{cmd} Matrix_Premier_League @rahul</code>\n"
+             f"Or reply to a player's message with <code>/{cmd} [Tour_Name]</code>.")
+    args = list(ctx.args)
+    if not args:
+        await _reply(msg, usage)
+        return
+    tour = args[0].replace("_", " ").strip() or "Tournament"
+    found, errs = await _players_from(ctx, msg, args[1:], ghost=True)
+    if errs:
+        await _reply(msg, "\n".join(errs))
+        return
+    if not found:
+        await _reply(msg, usage)
+        return
+    name = str(found[0][1]).lstrip("@") or "Player"
+    icon, title, text = AWARDS[kind]
+    caption = (f"🧪 <i>Test poster</i>\n{icon} <b>{fancy(title)}</b>\n"
+               + text.format(name=f"<b>{esc(name)}</b>", tour=esc(tour), stat="Here is a sample line", team="<b>their team</b>"))
+    try:
+        import award_cards
+        png = await asyncio.to_thread(award_cards.make_award_png, kind, tour, name, B._draw_mixed, B._mixed_width)
+        await B._retry(msg.reply_photo, png, caption=_fit_caption(caption), parse_mode=B.HTML)
+    except Exception as e:
+        logging.getLogger("cricket").exception("test award poster failed (%s)", kind)
+        await _reply(msg, f"❌ The poster could not be made:\n<code>{esc(type(e).__name__)}: {esc(str(e))[:300]}</code>\n"
+                          "Make sure <b>award_cards.py</b>, <b>award_purple_cap.png</b>, <b>award_orange_cap.png</b> and "
+                          "<b>award_mvp.png</b> are in the same folder as bot.py, then restart the bot.")
+
+
+async def testpurple_cmd(update, ctx):
+    await _test_award(update, ctx, "purple")
+
+
+async def testorange_cmd(update, ctx):
+    await _test_award(update, ctx, "orange")
+
+
+async def testmvp_cmd(update, ctx):
+    await _test_award(update, ctx, "mvp")
+
+
+async def testtourchampion_cmd(update, ctx):
+    """/testtourchampion [Team_Code]: the champions post (media + squad + congratulations) for that team, as a test."""
+    msg, user = update.message, update.effective_user
+    mine = [t for t in DB["items"].values() if _is_sudo(user.id) or _is_host(t, user.id)]
+    if not mine:
+        await msg.reply_text("Only the owner, sudo users and tournament hosts can use this test command.")
+        return
+    usage = "Usage: <code>/testtourchampion [Team_Code]</code>, e.g. <code>/testtourchampion MM</code>"
+    if not ctx.args:
+        await _reply(msg, usage)
+        return
+    code = " ".join(ctx.args).replace("_", " ")
+    hits = [(t, _find_team(t, code)) for t in mine]
+    hits = [(t, tm) for t, tm in hits if tm]
+    if not hits:
+        await _reply(msg, f"No team with the code <b>{esc(code)}</b> in your tournaments.\n" + usage)
+        return
+    here = [t for t in _here(update)]
+    t, tm = next(((t, tm) for t, tm in hits if t in here), hits[0])
+    runner = next((tid for tid in t["teams"] if tid != tm["id"]), None)
+    try:
+        await _send_champions_post(ctx, t, tm["id"], runner, chat=update.effective_chat.id)
+    except Exception as e:
+        logging.getLogger("cricket").exception("test champions post failed")
+        await _reply(msg, f"❌ The champions post could not be made:\n<code>{esc(type(e).__name__)}: {esc(str(e))[:300]}</code>")
 
 
 async def _finish_tournament(ctx, t, fin):
