@@ -2528,9 +2528,9 @@ async def remakeschedule_cmd(update, ctx):
 
 async def fixtures_cmd(update, ctx):
     """/fixtures - matches that are not scheduled yet (no date, time or venue), paged."""
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
+        await update.message.reply_text(NO_TOUR)
         return
     text, markup = _fixtures_screen(t, 0, unset_only=True)
     await update.message.reply_text(text, parse_mode=B.HTML, reply_markup=markup,
@@ -3780,6 +3780,17 @@ def _read_tour(update):
     return mine[0] if len(mine) == 1 else None
 
 
+def _running_tour(update):
+    """Like _read_tour, but a tournament that has finished (or was ended) no longer counts: None."""
+    t = _read_tour(update)
+    if t and t.get("phase") != "done":
+        return t
+    return next((x for x in _here(update) if x.get("phase") != "done"), None)
+
+
+NO_TOUR = "🏁 No tournament is running right now."
+
+
 def _host_tour(update):
     """The tournament the sender hosts (the one of this group if there are several)."""
     uid = update.effective_user.id
@@ -4486,12 +4497,12 @@ def _schedule_screen(t, page=0, mytz=None):
 def _public_tour(update):
     """Tournament for read-only public commands (/schedule), usable in ANY group: the tournament of this
     group if it is the home / a venue, else the one the sender hosts, else the newest running tournament."""
-    t = _read_tour(update)
+    t = _running_tour(update)
     if t:
         return t
     allt = sorted(DB["items"].values(), key=lambda x: -x["id"])
     live = [x for x in allt if x.get("phase") != "done"]
-    return (live or allt or [None])[0]
+    return (live or [None])[0]  # a finished tournament is not shown any more
 
 
 async def schedule_cmd(update, ctx):
@@ -4500,9 +4511,10 @@ async def schedule_cmd(update, ctx):
     chat = update.effective_chat.id
     venue_tours = sorted((x for x in DB["items"].values() if any(v["id"] == chat for v in x["venues"])),
                          key=lambda x: -x["id"])
-    t = next((x for x in venue_tours if x.get("phase") != "done"), None) or (venue_tours[0] if venue_tours else None)
+    t = next((x for x in venue_tours if x.get("phase") != "done"), None)
     if not t:
-        await update.message.reply_text("🏟 /schedule works only in a tournament's venue group.")
+        await update.message.reply_text(NO_TOUR if venue_tours
+                                        else "🏟 /schedule works only in a tournament's venue group.")
         return
     await _fill_links(ctx, t)
     text, markup = _schedule_screen(t, 0)
@@ -4721,9 +4733,9 @@ async def _edit_view(q, text, markup):
 
 async def pointstable_cmd(update, ctx):
     """/pointstable - the points table, one group per page with buttons (plus the Super stage when there is one)."""
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
+        await update.message.reply_text(NO_TOUR)
         return
     if not t["groups"]:
         await update.message.reply_text("There is no points table yet — the groups haven't been made.")
@@ -5638,10 +5650,9 @@ async def squad_cmd(update, ctx):
         await msg.reply_text("There is no tournament yet.")
         return
     if not ctx.args:
-        t = _read_tour(update)
+        t = _running_tour(update)
         if not t:
-            await msg.reply_text("I couldn't tell which tournament. Use this in its group, or send a team code: "
-                                 "/squad [Team Name or Code]")
+            await msg.reply_text(NO_TOUR)
             return
         if not t["teams"]:
             await msg.reply_text("No teams have been added to this tournament yet.")
@@ -5762,9 +5773,9 @@ async def _tsq_cb(update, ctx):
 
 async def toursquad_cmd(update, ctx):
     """/toursquad - every team in the tournament of this group."""
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
+        await update.message.reply_text(NO_TOUR)
         return
     _auto_sync(t)
     teams = list(t["teams"].values())
@@ -5977,9 +5988,9 @@ async def _send_board_pic(msg, t, kind, caption) -> bool:
 
 
 async def _stat_cmd(update, ctx, title, fn, foot="", key=None, board=None):
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
+        await update.message.reply_text(NO_TOUR)
         return
     body = fn(t)
     if not body:
@@ -6092,9 +6103,9 @@ def my_tour_stats_text(t, uid, name):
 async def mytourstats_cmd(update, ctx):
     """/mytourstats - your stats in the tournament running in this group (reply to someone to see theirs)."""
     msg = update.message
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await msg.reply_text("I couldn't tell which tournament. Use this in the tournament group.")
+        await msg.reply_text(NO_TOUR)
         return
     rep = msg.reply_to_message
     u = rep.from_user if rep and rep.from_user and not rep.from_user.is_bot else update.effective_user
@@ -6138,9 +6149,9 @@ def _records_screen(t, page=0):
 
 async def tourrecords_cmd(update, ctx):
     """Show completed match scorecards as buttons, 10 matches per page."""
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await update.message.reply_text("I couldn't tell which tournament. Use this in its group.")
+        await update.message.reply_text(NO_TOUR)
         return
     arg = (ctx.args[0] if ctx.args else "").lstrip("mM#")
     if arg.isdigit():
@@ -6608,6 +6619,14 @@ async def testtourchampion_cmd(update, ctx):
 
 async def _finish_tournament(ctx, t, fin):
     t["phase"] = "done"
+    for m in t["matches"]:  # same clean-up as /endtour: nothing stays scheduled, open bets are refunded
+        if m["status"] in ("pending", "scheduled"):
+            m["status"], m["ts"], m["venue"] = "pending", None, None
+            m.pop("rem", None)
+            try:
+                _refund_bets(t, m)
+            except Exception:
+                pass
     _save()
     log = logging.getLogger("cricket")
     champ, runner = fin["res"]["winner"], _loser(fin)
@@ -6692,9 +6711,9 @@ def _predict_screen(t):
 async def predict_cmd(update, ctx):
     """/predict - today's matches with buttons to bet on a team."""
     msg = update.message
-    t = _read_tour(update)
+    t = _running_tour(update)
     if not t:
-        await msg.reply_text("I couldn't tell which tournament. Use this in the tournament group.")
+        await msg.reply_text(NO_TOUR)
         return
     if t.get("phase") == "done":
         await msg.reply_text("🏁 This tournament has ended.")
