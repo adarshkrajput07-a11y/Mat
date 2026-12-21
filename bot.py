@@ -36,6 +36,8 @@ from telegram import InlineKeyboardMarkup, InlineKeyboardMarkup as Markup, Inlin
 from telegram import Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
+import copy
+from telegram.ext import ExtBot
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ChatMemberHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
@@ -553,7 +555,7 @@ class Game:
     duel_msg: object = None  # the challenge message (edited when it is accepted / expires)
     duel_caller: Optional[int] = None  # 1v1: the challenger who calls the toss
     bowl_hist: list = field(default_factory=list)  # [(bowler_id, number), ...] locked deliveries
-    ai: bool = False         # True for /aimode: the second player is the bot itself
+    ai: bool = False         # True for /vsbot: the second player is the bot itself
     ai_uid: int = 0          # the bot's own user id (its Player key in g.players)
 
 
@@ -617,6 +619,71 @@ SPELL_KB = Markup([[Btn("⚡ 3 Balls", callback_data="spell:3"),
 MODE_KB = Markup([[Btn("🛡️ Spam-Free Mode", callback_data="gm:spam"),
                    Btn("⚔️ Normal Mode", callback_data="gm:normal")],
                   [Btn("⬅️ Back", callback_data="back")]])
+
+
+# ---------- small-caps font for everything the bot sends ----------
+_LOW = "abcdefghijklmnopqrstuvwxyz"
+_CAPS = "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ"
+_TO_CAPS, _FROM_CAPS = str.maketrans(_LOW, _CAPS), str.maketrans(_CAPS, _LOW)
+# commands, @usernames, links and e-mails must stay normal so they keep working
+_KEEP = r"https?://\S+|t\.me/\S+|[\w.+-]+@[\w-]+\.\w+|(?<!\w)[/@]\w+(?:@\w+)?"
+_PLAIN_RE = re.compile(f"({_KEEP})")
+_HTML_RE = re.compile(rf"(<[^<>]*>|&#?\w+;|{_KEEP})")
+
+
+def plain(text: str) -> str:
+    """Small caps back to normal letters (for text a user copied from the bot)."""
+    return text.translate(_FROM_CAPS)
+
+
+def fancy_font(text, html_mode=False):
+    if not isinstance(text, str):
+        return text
+    out, skip = [], 0
+    for i, part in enumerate((_HTML_RE if html_mode else _PLAIN_RE).split(text)):
+        if i % 2:  # a protected piece
+            tag = re.match(r"<(/?)(a|code|pre)\b", part) if html_mode else None
+            if tag:  # nothing inside links (player names) or code (copyable text) is changed
+                skip += -1 if tag.group(1) else 1
+            out.append(part)
+        else:
+            out.append(part if skip > 0 else part.translate(_TO_CAPS))
+    return "".join(out)
+
+
+def _fancy_data(endpoint: str, data: dict) -> dict:
+    if not endpoint.startswith(("send", "edit", "answerCallbackQuery")):
+        return data
+    data = dict(data)
+    for key, ents in (("text", "entities"), ("caption", "caption_entities")):
+        mode = data.get("parse_mode")
+        mode = mode.upper() if isinstance(mode, str) else ""
+        if key in data and not data.get(ents) and mode in ("", "HTML"):
+            data[key] = fancy_font(data[key], mode == "HTML")
+    markup = data.get("reply_markup")
+    if getattr(markup, "inline_keyboard", None):
+        markup = markup.to_dict()
+        for row in markup["inline_keyboard"]:
+            for button in row:
+                button["text"] = fancy_font(button["text"])
+        data["reply_markup"] = markup
+    media = data.get("media")
+    if getattr(media, "caption", None) and not media.caption_entities:
+        media = copy.copy(media)
+        mode = media.parse_mode if isinstance(media.parse_mode, str) else ""
+        with media._unfrozen():
+            media.caption = fancy_font(media.caption, mode.upper() == "HTML")
+        data["media"] = media
+    return data
+
+
+def install_font():
+    original = ExtBot._do_post
+
+    async def _do_post(self, endpoint, data, *args, **kwargs):
+        return await original(self, endpoint, _fancy_data(endpoint, data), *args, **kwargs)
+
+    ExtBot._do_post = _do_post
 
 
 # ---------- helpers ----------
@@ -8881,8 +8948,9 @@ async def duel_begin(ctx, g: Game, choice: str):
     pick_bowler(g)           # the other player bowls
     first, second = g.players[g.order[0]], g.players[g.order[1]]
     await sweep(ctx, g.chat_id)  # the bat/bowl question is answered
-    await say(ctx, g.chat_id, toss_done_text(nm(g.players[winner_id]), choice))
-    await asyncio.sleep(1)
+    if not g.ai:  # /vsbot has no toss to report
+        await say(ctx, g.chat_id, toss_done_text(nm(g.players[winner_id]), choice))
+        await asyncio.sleep(1)
     await say(ctx, g.chat_id,
               f"<b>『 ⚔️ 1V1 ARENA: LIVE 』</b>\n{LINE}\n"
               f"🏏 Batting: {nm(first)}\n🎯 Bowling: {nm(second)} (send your numbers in DM)\n\n"
@@ -8936,14 +9004,14 @@ async def finish_duel(ctx, g: Game, forfeit_uid=None):
     if not sent:
         await say(ctx, g.chat_id, text)
     if g.ai:
-        await say(ctx, g.chat_id, "🤖 Practice match vs Matrix AI — no XP or Cash.\nPlay again with /aimode")
+        await say(ctx, g.chat_id, "🤖 Practice match vs Matrix AI — no XP or Cash.\nPlay again with /vsbot")
     else:
         await say(ctx, g.chat_id, f"🎁 <b>REWARDS</b>\n<blockquote>{reward_txt}</blockquote>\n"
                                   "⚔️ Challenge someone again with /1v1")
 
 
 # =====================================================================
-#                      AI MODE  (/aimode)
+#                      AI MODE  (/vsbot)
 # You play a 1v1 against the bot itself. It uses the normal 1v1 flow, so everything (toss,
 # 1 innings each, chase, result) is identical; the bot just answers its own turns.
 # =====================================================================
@@ -9010,10 +9078,10 @@ async def ai_bat(ctx, g: Game):
 
 
 async def aimode_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/aimode - a 1v1 against the bot (starts straight away, nobody has to accept)."""
+    """/vsbot - a 1v1 against the bot (starts straight away, nobody has to accept)."""
     chat, user, msg = update.effective_chat, update.effective_user, update.message
     if chat.type == ChatType.PRIVATE:
-        await msg.reply_text("🤖 Use /aimode in a group where I'm added.")
+        await msg.reply_text("🤖 Use /vsbot in a group where I'm added.")
         return
     blockers = running_blockers(chat.id, update)
     if blockers:
@@ -9024,7 +9092,7 @@ async def aimode_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                             "your turn to bowl.")
     except Forbidden:
         await msg.reply_text("Start me in DM first (so I can message you when you bowl), "
-                             "then send /aimode again 👇", reply_markup=_start_dm_kb(ctx))
+                             "then send /vsbot again 👇", reply_markup=_start_dm_kb(ctx))
         return
     g = Game(chat.id, user.id, user.full_name, spell=10 ** 9, spam_free=True, chat_title=chat.title or "")
     g.duel, g.ai, g.ai_uid, g.state = True, True, ctx.bot.id, "starting"
@@ -9035,7 +9103,8 @@ async def aimode_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await say_tmp(ctx, chat.id, f"<b>『 🤖 AI 1V1 』</b>\n{LINE}\n"
                                 f"{link(user.id, user.full_name)}  🆚  <b>{AI_NAME}</b>\n✅ Match accepted",
                   tag="toss")
-    await start_duel(ctx, g)
+    g.order = random.sample(list(g.players), 2)  # no toss: order[0] bats first, the other bowls
+    await duel_begin(ctx, g, "bat")
 
 
 # =====================================================================
@@ -9695,6 +9764,7 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     restore_assets()  # re-download the /addpng template pictures if the disk was wiped
+    install_font()
     app = Application.builder().token(TOKEN).post_stop(_final_flush).build()
     app.add_error_handler(bot_error_handler)
     _BK["jq"] = app.job_queue
@@ -9758,7 +9828,7 @@ def main():
     app.add_handler(CommandHandler("leavesolo", leavesolo, filters=grp))
     app.add_handler(CommandHandler("1v1", duel_cmd, filters=grp))
     app.add_handler(CommandHandler("2v2", duo_cmd, filters=grp))
-    app.add_handler(CommandHandler("aimode", aimode_cmd))
+    app.add_handler(CommandHandler("vsbot", aimode_cmd))
     app.add_handler(CommandHandler("startlog", startlog_cmd))
     app.add_handler(CommandHandler("stoplog", stoplog_cmd))
     app.add_handler(CallbackQueryHandler(duel_cb, pattern=r"^duel:accept$"))

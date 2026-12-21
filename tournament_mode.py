@@ -251,7 +251,7 @@ def register(app):
         app.add_handler(CommandHandler(name, fn))
     # match-time lock: runs before every other handler (group -1)
     app.add_handler(CommandHandler("squadsize", _squadsize_hook, filters=filters.ChatType.GROUPS), group=-100)
-    app.add_handler(CommandHandler(["start", "1v1", "aimode"], _lock_cmd, filters=filters.ChatType.GROUPS), group=-1)
+    app.add_handler(CommandHandler(["start", "1v1", "vsbot"], _lock_cmd, filters=filters.ChatType.GROUPS), group=-1)
     app.add_handler(CommandHandler(["join", "joingame"], _lock_join_cmd, filters=filters.ChatType.GROUPS), group=-1)
     app.add_handler(CallbackQueryHandler(_lock_cb, pattern=r"^(mode:(solo|team)|auction:start|tour:new|t:again|again:.*)$"), group=-1)
     app.add_handler(CommandHandler("schedule", schedule_cmd))
@@ -534,7 +534,7 @@ def esc(s):
 
 def _tnorm(text):
     """Lower-case words only, so emoji, punctuation and extra spaces never break a name match."""
-    return " ".join(re.findall(r"\w+", str(text).lower()))
+    return " ".join(re.findall(r"\w+", B.plain(str(text)).lower()))
 
 
 def _tcode(t):
@@ -1294,7 +1294,7 @@ async def _w_venues(update, ctx, st, text):
 
 
 async def _parse_team(ctx, msg, used):
-    text = msg.text or ""
+    text = B.plain(msg.text or "")
     lines = text.split("\n")
     if len(lines) < 3 or not lines[0].strip():
         return None, ["Send the team name on line 1 and at least 2 players below it."]
