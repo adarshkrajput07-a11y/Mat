@@ -3317,6 +3317,42 @@ async def track(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # message and nothing else works until the owner sends /unlockbot (or /lockbot off).
 _lk = STORE.load_json("botlock", {})
 BOT_LOCKED = [bool(_lk.get("on")) if isinstance(_lk, dict) else False]
+LOCK_MODES = ("team", "solo", "auction")
+MODES_LOCKED = set(_lk.get("modes", [])) if isinstance(_lk, dict) else set()
+AUCTION_HANDLERS = []  # filled when auction_mode registers, so its commands and buttons can be locked
+
+
+def _locked_mode(update: Update):
+    """Which locked mode this command / button belongs to, or None."""
+    if not MODES_LOCKED:
+        return None
+    q, msg = update.callback_query, update.message
+    data = (q.data or "") if q else ""
+    words = ((msg.text or "") if msg else "").split()
+    cmd = words[0][1:].split("@")[0].lower() if words and words[0].startswith("/") else ""
+    if "team" in MODES_LOCKED and (data in ("mode:team", "mode:duo", "t:again", "t:again2") or cmd == "2v2"):
+        return "team"
+    if "solo" in MODES_LOCKED and (data == "mode:solo" or data == "duel:accept"
+                                   or data.startswith(("gm:", "again:")) or cmd in ("1v1", "vsbot")):
+        return "solo"
+    if "auction" in MODES_LOCKED:
+        chat = update.effective_chat
+        if data == "auction":
+            return "auction"
+        cricket = bool(chat and (chat.id in games or chat.id in tgames))
+        if (q or cmd) and words != ["/start"]:  # plain /start always works
+            if cmd in ("join", "teams") and in_auction(update) and not cricket:
+                return "auction"
+            if any(h.check_update(update) not in (None, False) for h in AUCTION_HANDLERS):
+                return "auction"
+    return None
+
+
+async def _set_mode_lock(msg, mode: str, on: bool):
+    MODES_LOCKED.add(mode) if on else MODES_LOCKED.discard(mode)
+    _set_lock(BOT_LOCKED[0])
+    await msg.reply_text(f"🔒 <b>{mode.title()} mode locked.</b> Matches already running can finish." if on
+                         else f"🔓 <b>{mode.title()} mode unlocked.</b>", parse_mode=HTML)
 _LOCK_NOTE: dict = {}  # chat id -> when the maintenance note was last sent there (avoids spamming a group)
 MAINTENANCE_TEXT = ("🛠 <b>BOT IS UNDER MAINTENANCE</b>\n"
                     "<blockquote>We're making things better right now.\n"
@@ -3326,7 +3362,7 @@ MAINTENANCE_TEXT = ("🛠 <b>BOT IS UNDER MAINTENANCE</b>\n"
 def _set_lock(on: bool):
     BOT_LOCKED[0] = on
     try:
-        STORE.save_json("botlock", {"on": on})
+        STORE.save_json("botlock", {"on": on, "modes": sorted(MODES_LOCKED)})
         backup_soon()
     except Exception as e:
         print("[lockbot] could not save:", e)
@@ -3334,11 +3370,22 @@ def _set_lock(on: bool):
 
 async def lock_gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Runs before every other handler (group -3): while the bot is locked only the owners get through."""
-    if not BOT_LOCKED[0]:
-        return
     u = update.effective_user
     if u and u.id in OWNER_IDS:
         return
+    if not BOT_LOCKED[0]:
+        mode = _locked_mode(update)
+        if not mode:
+            return
+        note = f"🔒 {mode.title()} mode is locked right now. Please try again later."
+        try:
+            if update.callback_query:
+                await update.callback_query.answer(note, show_alert=True)
+            else:
+                await update.message.reply_text(note)
+        except TelegramError:
+            pass
+        raise ApplicationHandlerStop
     try:
         if update.callback_query:
             await update.callback_query.answer("🛠 The bot is under maintenance. Please try again later.", show_alert=True)
@@ -3358,7 +3405,15 @@ async def lockbot_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user, msg = update.effective_user, update.message
     if not user or user.id not in OWNER_IDS:
         return
-    if ctx.args and ctx.args[0].lower() in ("off", "unlock", "open"):
+    arg = ctx.args[0].lower() if ctx.args else ""
+    if arg in LOCK_MODES:
+        await _set_mode_lock(msg, arg, not (len(ctx.args) > 1 and ctx.args[1].lower() == "off"))
+        return
+    if arg and arg not in ("off", "unlock", "open"):  # a typo must not lock the whole bot
+        await msg.reply_text("Usage: /lockbot · /lockbot team · /lockbot solo · /lockbot auction")
+        return
+    if arg:
+        MODES_LOCKED.clear()
         _set_lock(False)
         await msg.reply_text("🔓 <b>Bot unlocked.</b> Everyone can use it again.", parse_mode=HTML)
         return
@@ -3372,6 +3427,14 @@ async def unlockbot_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user, msg = update.effective_user, update.message
     if not user or user.id not in OWNER_IDS:
         return
+    arg = ctx.args[0].lower() if ctx.args else ""
+    if arg in LOCK_MODES:
+        await _set_mode_lock(msg, arg, False)
+        return
+    if arg:
+        await msg.reply_text("Usage: /unlockbot · /unlockbot team · /unlockbot solo · /unlockbot auction")
+        return
+    MODES_LOCKED.clear()
     _set_lock(False)
     await msg.reply_text("🔓 <b>Bot unlocked.</b> Everyone can use it again.", parse_mode=HTML)
 
@@ -9785,8 +9848,10 @@ def main():
     app.add_handler(CommandHandler("arenatest", arenatest_cmd))
     if auction_mode:  # registered first so its DM registration conversation wins while active
         auction_mode.BACKUP_SOON = backup_soon  # registrations are pushed to the Telegram backup right away
+        before = {h for group in app.handlers.values() for h in group}
         auction_mode.register(app, OWNER_IDS, in_auction,
                               lambda key: random.choice(MEDIA.get("auc_" + key) or [None]))
+        AUCTION_HANDLERS.extend(h for group in app.handlers.values() for h in group if h not in before)
     try:  # Tournament mode (tournament_mode.py) - typed answers are claimed before the number handlers
         import tournament_mode
         _restored_live = _restore_live_team_matches()
