@@ -5621,7 +5621,7 @@ def _squad_text(t, tm):
     lines += ["", f"👥 Players: <b>{len(tm['players'])}/{_smax(t)}</b>"]
     for n, p in enumerate(tm["players"], 1):
         tag = " 🧢" if p["uid"] == cap else (" 🏅" if p["uid"] == vc else "")
-        lines.append(f"  {n:02d}. {esc(_shown(p))}{tag}")
+        lines.append(f"  {n:02d}. {_lk(p["uid"], _shown(p))}{tag}")
     if not tm["players"]:
         lines.append("  No players yet.")
     lines += ["", "🧢 Captain  ·  🏅 Vice-captain"]
@@ -5636,7 +5636,7 @@ def _team_block(t, tm, n):
              + f" · 👥 {len(tm['players'])}/{_smax(t)}"]
     for k, p in enumerate(tm["players"], 1):
         tag = " 🧢" if p["uid"] == cap else (" 🏅" if p["uid"] == vc else "")
-        lines.append(f"  {k:02d}. {esc(_shown(p))}{tag}")
+        lines.append(f"  {k:02d}. {_lk(p["uid"], _shown(p))}{tag}")
     if not tm["players"]:
         lines.append("  No players yet.")
     return "\n".join(lines)
@@ -5717,17 +5717,25 @@ def _squad_text_safe(t, tm):
         return _squad_text(t, tm)
     except Exception:
         logging.getLogger("cricket").exception("squad text failed")
-        rows = [f"  {n:02d}. {esc(p.get('name', '?'))}" for n, p in enumerate(tm.get("players", []), 1)]
+        rows = [f"  {n:02d}. {_lk(p.get('uid', 0), p.get('name', '?'))}" for n, p in enumerate(tm.get("players", []), 1)]
         return (f"🪪 <b>SQUAD - {esc(tm['name'])} ({esc(tm.get('code', ''))})</b>\n🏆 Tour: <b>{esc(t['name'])}</b>\n\n"
                 + ("\n".join(rows) or "  No players yet."))
 
 
-async def _send_squad(ctx, chat, t, tm):
+def _squad_pic(tm):
+    """The team's own logo, else a picture saved with /addfile squad."""
+    if tm.get("logo"):
+        return tm["logo"]
+    files = getattr(B, "MEDIA", {}).get("squad_default")
+    return random.choice(files) if files else None
+
+
+async def _send_squad(ctx, chat, t, tm, markup=None):
     await _fresh_names(ctx, t, tm)
     text = _squad_text_safe(t, tm)
-    close = kb([[btn("✖ Close", "tour:close")]])
+    close = markup or kb([[btn("✖ Close", "tour:close")]])
     sent = False
-    val = tm.get("logo")
+    val = _squad_pic(tm)
     if val and ":" in val:
         kind, fid = val.split(":", 1)
         send = {"photo": ctx.bot.send_photo, "video": ctx.bot.send_video,
@@ -5796,12 +5804,21 @@ async def _tsq_cb(update, ctx):
     if p[1] == "t":
         await B.edit_any(q.message, *_teams_screen(t, back=True))
     elif p[1] == "b":  # back from a squad to the team buttons
-        await B.edit_any(q.message, *_teams_screen(t, back=(len(p) > 3 and p[3] == "b")))
+        text, markup = _teams_screen(t, back=(len(p) > 3 and p[3] == "b"))
+        if q.message.text is None:  # leaving a squad picture: show the list as a fresh text message
+            await ctx.bot.send_message(q.message.chat.id, text, parse_mode=B.HTML, reply_markup=markup)
+            await _drop(q.message)
+        else:
+            await B.edit_any(q.message, text, markup)
     else:  # the same message turns into the squad, with a Back button
         await _fresh_names(ctx, t, tm)
         via = p[4] if len(p) > 4 else "n"
         back = kb([[btn("◀️ Back", f"tsq:b:{t['id']}:{via}")]])
-        await B.edit_any(q.message, _squad_text_safe(t, tm), back)
+        if _squad_pic(tm):  # a text message can't simply become a picture: replace it
+            await _send_squad(ctx, q.message.chat.id, t, tm, back)
+            await _drop(q.message)
+        else:
+            await B.edit_any(q.message, _squad_text_safe(t, tm), back)
 
 
 async def toursquad_cmd(update, ctx):
@@ -6476,7 +6493,7 @@ def _vis_len(text):
     return len(re.sub(r"<[^>]+>", "", html.unescape(text)))
 
 
-def _squad_text(t, champ):
+def _champ_squad_text(t, champ):
     """Numbered squad of a team: captain first, then the vice captain, then everyone else."""
     tm = t["teams"][champ]
     cap, vc = tm.get("cap"), tm.get("vc")
@@ -6509,7 +6526,7 @@ async def _send_champions_post(ctx, t, champ, runner, chat=None):
     team, tour = esc(_tname(t, champ)), esc(t["name"])
     rname = esc(_tname(t, runner)) if runner else "the runners-up"
     top = (f"🏆 <b>{fancy('CHAMPIONS')}</b> 🏆\n👑 <b>{team}</b>\n🏟 <i>{tour}</i>")
-    body = (f"✨ <b>{fancy('THE CHAMPION SQUAD')}</b> ✨\n" + _squad_text(t, champ)
+    body = (f"✨ <b>{fancy('THE CHAMPION SQUAD')}</b> ✨\n" + _champ_squad_text(t, champ)
             + f"\n{DIVIDER}\n🎉 <i>" + random.choice(CHAMP_CONGRATS).format(
                 team=f"<b>{team}</b>", runner=f"<b>{rname}</b>", tour=tour) + "</i>")
     full = quote(f"{top}\n{DIVIDER}\n{body}")

@@ -167,6 +167,8 @@ ALIASES.update({
     "nonstriker": "non_striker_locked", "nonstrikerlocked": "non_striker_locked",
     "bothbatter": "both_batter", "bothbatters": "both_batter", "bothready": "both_batter",
     # toss-call picture (the Heads / Tails message in team and tournament matches): /addfile toss
+    # default picture for /squad when a team has no logo: /addfile squad
+    "squad": "squad_default", "squaddefault": "squad_default",
     "toss": "toss_call", "tosscall": "toss_call", "tosstime": "toss_call",
 })
 MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
@@ -176,7 +178,7 @@ KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, gro
             "aucbid, aucsold, aucunsold, auctrophy, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
-            "both_batter, toss, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
+            "both_batter, toss, squad, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
 MEDIA = STORE.load_json("media", {})  # {"run_4": ["video:<file_id>", "photo:<file_id>"], ...}
 # older saves hold one string per key; every key now holds a list of files
 MEDIA = {k: ([v] if isinstance(v, str) else list(v)) for k, v in MEDIA.items() if v}
