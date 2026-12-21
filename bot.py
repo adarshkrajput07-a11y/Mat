@@ -149,7 +149,7 @@ ALIASES.update({
     # Auction mode media (/addfile aucsold ...): welcome banner, registration, sets, intro video,
     # new-set banner, SOLD / UNSOLD GIFs, final GIF, default player picture
     "aucwelcome": "auc_welcome", "aucregister": "auc_register", "aucsets": "auc_sets",
-    "aucintro": "auc_intro", "auclive": "auc_live", "aucbid": "auc_bid", "aucsold": "auc_sold",
+    "aucintro": "auc_intro", "auclive": "auc_live", "aucbid": "auc_bid", "aucsold": "auc_sold", "auclobby": "auc_lobby",
     "aucunsold": "auc_unsold", "auctrophy": "auc_trophy", "aucplayer": "auc_player",
     "aucdefault": "auc_player", "aucnoprofile": "auc_player",
     "1v1": "duel", "duel": "duel", "challenge": "duel",
@@ -177,7 +177,7 @@ MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
 KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, welcome_member, "
             "lobby, arena, bowling, facetheball, newbatter, scorecard, potm, usercard, "
             "1v1, 2v2, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
-            "aucbid, aucsold, aucunsold, auctrophy, aucplayer, tourwelcome, tourtable, tourlineup, "
+            "aucbid, aucsold, aucunsold, auctrophy, auclobby, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
             "both_batter, toss, squad, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
