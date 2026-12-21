@@ -1859,7 +1859,7 @@ def _lb_who(uid, name: str) -> str:
 
 def _lb_menu(scope: str):
     title = "STADIUM LEGENDS" if scope == "g" else "MATRIX LEGENDS"
-    btns = [_lb_btn(c[0], f"lb:{scope}:{k}:0", c[3]) for k, c in LB_CATS.items()]
+    btns = [_lb_btn(c[0], f"lbrank:{scope}:{k}:0", c[3]) for k, c in LB_CATS.items()]
     # one wide button on top and at the bottom, pairs in between
     kb = InlineKeyboardMarkup([btns[:1]] + [btns[i:i + 2] for i in range(1, len(btns) - 1, 2)] + [btns[-1:]])
     where = "Heroes of this group" if scope == "g" else "Heroes of every group"
@@ -1882,11 +1882,11 @@ def _lb_page(scope: str, chat_id: int, cat: str, page: int):
             f"🌍 {where} · 👥 {len(rows)} players · 📄 {page + 1}/{pages}")
     nav = []
     if page > 0:
-        nav.append(_lb_btn("◀️ Prev", f"lb:{scope}:{cat}:{page - 1}", "primary"))
+        nav.append(_lb_btn("◀️ Prev", f"lbrank:{scope}:{cat}:{page - 1}", "primary"))
     if page < pages - 1:
-        nav.append(_lb_btn("Next ▶️", f"lb:{scope}:{cat}:{page + 1}", "primary"))
+        nav.append(_lb_btn("Next ▶️", f"lbrank:{scope}:{cat}:{page + 1}", "primary"))
     kb = [nav] if nav else []
-    kb.append([_lb_btn("🏟 All Rankings", f"lb:{scope}:menu:0", "success")])
+    kb.append([_lb_btn("🏟 All Rankings", f"lbrank:{scope}:menu:0", "success")])
     return text, InlineKeyboardMarkup(kb)
 
 
@@ -9958,7 +9958,7 @@ def main():
     app.add_handler(CommandHandler("gleaderboard", gleaderboard_cmd))
     app.add_handler(CommandHandler(["halloffame", "hof"], halloffame_cmd))
     app.add_handler(CallbackQueryHandler(halloffame_cb, pattern=r"^hof:"))
-    app.add_handler(CallbackQueryHandler(leaderboard_cb, pattern=r"^lb:[ag]:"))
+    app.add_handler(CallbackQueryHandler(leaderboard_cb, pattern=r"^lbrank:[ag]:"))
     app.add_handler(CommandHandler("addcash", addcash_cmd))
     app.add_handler(CommandHandler("give", give_cmd))
     app.add_handler(CommandHandler(["balance", "bal"], balance_cmd))
