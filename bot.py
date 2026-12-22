@@ -5667,6 +5667,10 @@ async def say_long(ctx, chat_id, text, markup=None):
             cur = ""
         cur += line + "\n"
     chunks.append(cur)
+    for k in range(len(chunks) - 1):  # a split inside a quote block: close it here, reopen it in the next chunk
+        if chunks[k].count("<blockquote") > chunks[k].count("</blockquote>"):
+            chunks[k] = chunks[k].rstrip("\n") + "</blockquote>\n"
+            chunks[k + 1] = "<blockquote>" + chunks[k + 1]
     for i, c in enumerate(chunks):
         await say(ctx, chat_id, c.rstrip("\n"), markup if i == len(chunks) - 1 else None)
 
@@ -8581,13 +8585,13 @@ def _pname(p, n: int = 26) -> str:
 def team_final_card(g, inn: dict, outs, result: str, closing: str, orange, purple, potm) -> str:
     """GPL-style tree scorecard: one block per player (batting + bowling), team headers, quote, awards."""
     out = [f"<b>『 🏁 {_sc('match over')} 』</b>  <i>· {g.overs} {_sc('over' + ('s' if g.overs != 1 else ''))} {_sc('a side')}</i>",
-           LINE, result, f"<i>“{html.escape(closing, quote=False)}”</i>"]
+           f"<blockquote>{result}\n<i>“{html.escape(closing, quote=False)}”</i></blockquote>"]
     for t in "AB":
         i = inn[t]
         rr = i["score"] * 6 / i["balls"] if i["balls"] else 0
-        out += ["", LINE,
-                f"{ICON[t]} <b>{html.escape(_team_plain(g, t)).upper()}</b> ➜ <b>{i['score']}/{i['wkts']}</b>",
-                f"└ ⏳ <b>{i['balls'] // 6}.{i['balls'] % 6}</b> {_sc('ov')} • {_sc('rr')} <b>{rr:.2f}</b>", LINE]
+        out += [f"{ICON[t]} <b>{html.escape(_team_plain(g, t)).upper()}</b> ➜ <b>{i['score']}/{i['wkts']}</b> "
+                f"· ⏳ {i['balls'] // 6}.{i['balls'] % 6} {_sc('ov')} • {_sc('rr')} {rr:.2f}"]
+        blk = []
         bats = [g.players[u] for u in g.teams[t] if u in g.players]
         bowls = [g.players[u] for u in g.teams[other(t)] if u in g.players]
         for p in bats:
@@ -8605,12 +8609,13 @@ def team_final_card(g, inn: dict, outs, result: str, closing: str, orange, purpl
                 det.append(_bowl_line(p))
             if not det:
                 det = [f"🏏 <i>{_sc('did not bat')}</i>"]
-            out += ["", f"👤 <b>{_pname(p)}</b> {tag}"]
-            out += [("├ " if k < len(det) - 1 else "└ ") + d for k, d in enumerate(det)]
-    out += ["", LINE,
-            f"🟠 <b>{_sc('orange cap')}</b> ➜ {nm(orange) + f' · {orange.runs} runs' if orange else '—'}",
+            blk += [f"👤 <b>{_pname(p)}</b> {tag}"]
+            blk += [("├ " if k < len(det) - 1 else "└ ") + d for k, d in enumerate(det)]
+            blk.append("")
+        out.append("<blockquote>" + "\n".join(blk).rstrip("\n") + "</blockquote>")
+    out += [f"<blockquote>🟠 <b>{_sc('orange cap')}</b> ➜ {nm(orange) + f' · {orange.runs} runs' if orange else '—'}",
             f"🟣 <b>{_sc('purple cap')}</b> ➜ {nm(purple) + f' · {purple.wickets} wickets' if purple else '—'}",
-            f"🏆 <b>{_sc('player of the match')}</b> ➜ {nm(potm)}"]
+            f"🏆 <b>{_sc('player of the match')}</b> ➜ {nm(potm)}</blockquote>"]
     return "\n".join(out)
 
 
