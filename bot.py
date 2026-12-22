@@ -8566,34 +8566,60 @@ def _bowl_rows(players) -> list:
     return ["-", f"{'BOWLER':<12}{'O':>4}{'R':>4}{'W':>3}{'ECO':>8}", "-"] + rows
 
 
+_SC = dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ"))
+
+
+def _sc(text: str) -> str:
+    """small-caps label (plain letters only; digits and symbols stay)."""
+    return "".join(_SC.get(ch, ch) for ch in text.lower())
+
+
+def _pname(p, n: int = 26) -> str:
+    return html.escape((p.name or "Player").strip()[:n].strip(), quote=False)
+
+
 def team_final_card(g, inn: dict, outs, result: str, closing: str, orange, purple, potm) -> str:
-    import textwrap
-    W = 34
-    items = [f"MATCH OVER · {g.overs} OVER{'S' if g.overs != 1 else ''} A SIDE".center(W), "="]
-    items.append(f"{'TEAM':<12}{'SCORE':>7}{'OVERS':>6}{'RR':>9}")
-    items.append("-")
+    """GPL-style tree scorecard: one block per player (batting + bowling), team headers, quote, awards."""
+    out = [f"<b>『 🏁 {_sc('match over')} 』</b>  <i>· {g.overs} {_sc('over' + ('s' if g.overs != 1 else ''))} {_sc('a side')}</i>",
+           LINE, result, f"<i>“{html.escape(closing, quote=False)}”</i>"]
     for t in "AB":
         i = inn[t]
         rr = i["score"] * 6 / i["balls"] if i["balls"] else 0
-        items.append(f"{_short(_team_plain(g, t), 11):<12}{str(i['score']) + '/' + str(i['wkts']):>7}"
-                     f"{str(i['balls'] // 6) + '.' + str(i['balls'] % 6):>6}{rr:>9.2f}")
-    items += ["="]
-    for ln in textwrap.wrap(_plain(result), W) or [""]:
-        items.append(ln.center(W))
-    for ln in textwrap.wrap("“" + _plain(closing) + "”", W):
-        items.append(ln.center(W))
-    for t in "AB":
-        i = inn[t]
+        out += ["", LINE,
+                f"{ICON[t]} <b>{html.escape(_team_plain(g, t)).upper()}</b> ➜ <b>{i['score']}/{i['wkts']}</b>",
+                f"└ ⏳ <b>{i['balls'] // 6}.{i['balls'] % 6}</b> {_sc('ov')} • {_sc('rr')} <b>{rr:.2f}</b>", LINE]
         bats = [g.players[u] for u in g.teams[t] if u in g.players]
         bowls = [g.players[u] for u in g.teams[other(t)] if u in g.players]
-        items += ["=", f"{_short(_team_plain(g, t), 14).upper()} · {i['score']}/{i['wkts']} "
-                       f"({i['balls'] // 6}.{i['balls'] % 6} ov)".ljust(W), "="]
-        items += _bat_rows(bats, outs) + _bowl_rows(bowls)
-    items += ["=",
-              f"ORANGE CAP  {_short(orange.name, 14) + ' · ' + str(orange.runs) + ' runs' if orange else '—'}",
-              f"PURPLE CAP  {_short(purple.name, 14) + ' · ' + str(purple.wickets) + ' wkts' if purple else '—'}",
-              f"PLAYER OF THE MATCH: {_short(potm.name, 12)}"]
-    return _box(items, W)
+        for p in bats:
+            det = []
+            if not p.batted:
+                tag = "⏳"
+            else:
+                dead = outs is not None and p.uid in outs
+                tag = "🎯" if dead else ("🟢" if outs is not None else "🏏")
+                sr = p.runs / p.balls * 100 if p.balls else 0
+                extra = (f" · {p.fours}×4" if p.fours else "") + (f" · {p.sixes}×6" if p.sixes else "")
+                det.append(f"🏏 <b>{p.runs}</b> ({p.balls}) · {_sc('sr')} {sr:.1f}{extra}"
+                           + ("" if dead or outs is None else " · <i>not out</i>"))
+            if p.balls_bowled:
+                det.append(_bowl_line(p))
+            if not det:
+                det = [f"🏏 <i>{_sc('did not bat')}</i>"]
+            out += ["", f"👤 <b>{_pname(p)}</b> {tag}"]
+            out += [("├ " if k < len(det) - 1 else "└ ") + d for k, d in enumerate(det)]
+    out += ["", LINE,
+            f"🟠 <b>{_sc('orange cap')}</b> ➜ {nm(orange) + f' · {orange.runs} runs' if orange else '—'}",
+            f"🟣 <b>{_sc('purple cap')}</b> ➜ {nm(purple) + f' · {purple.wickets} wickets' if purple else '—'}",
+            f"🏆 <b>{_sc('player of the match')}</b> ➜ {nm(potm)}"]
+    return "\n".join(out)
+
+
+def _bowl_line(p) -> str:
+    if not p.balls_bowled:
+        return f"🥎 <i>{_sc('did not bowl')}</i>"
+    eco = p.runs_conceded / (p.balls_bowled / 6)
+    return (f"🥎 <b>{p.wickets}</b>W · {p.runs_conceded}R · {p.balls_bowled // 6}.{p.balls_bowled % 6} ov · "
+            f"{_sc('eco')} {eco:.1f}")
 
 
 def card_line(p: Player) -> str:
