@@ -1890,6 +1890,81 @@ def _lb_page(scope: str, chat_id: int, cat: str, page: int):
     return text, InlineKeyboardMarkup(kb)
 
 
+def _sim_innings(bats, bowls, overs, target=None):
+    """Quick random innings for /testscorecard. Fills the Player stats; returns (score, wkts, balls, outs)."""
+    for p in bats:
+        p.batted = False
+    bats[0].batted = bats[1].batted = True
+    striker, non, nxt = bats[0], bats[1], 2
+    bowlers = bowls[-5:]
+    score = wk = balls = 0
+    outs = set()
+    while balls < overs * 6 and wk < len(bats) - 1:
+        bw = bowlers[(balls // 6) % len(bowlers)]
+        r = random.choices([0, 1, 2, 3, 4, 6, "W"], weights=[24, 28, 10, 2, 14, 12, 10])[0]
+        balls += 1
+        striker.balls += 1
+        bw.balls_bowled += 1
+        if r == "W":
+            wk += 1
+            bw.wickets += 1
+            outs.add(striker.uid)
+            if wk >= len(bats) - 1:
+                break
+            striker = bats[nxt]
+            striker.batted = True
+            nxt += 1
+        else:
+            striker.runs += r
+            bw.runs_conceded += r
+            score += r
+            striker.fours += r == 4
+            striker.sixes += r == 6
+            if r % 2:
+                striker, non = non, striker
+        if balls % 6 == 0:
+            striker, non = non, striker
+        if target is not None and score > target:
+            break
+    return score, wk, balls, outs
+
+
+async def testscorecard_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/testscorecard - a sample 11 v 11 scorecard (owners / sudo only)."""
+    u = update.effective_user
+    if not u or not _is_staff(u.id):
+        return
+    names = ["Rohit", "Virat Kohli", "Shubman", "Surya", "Hardik", "Jadeja", "Pant", "Axar", "Bumrah", "Shami", "Siraj",
+             "Warner", "Smith", "Labuschagne", "Head", "Maxwell", "Stoinis", "Carey", "Cummins", "Starc", "Hazlewood", "Zampa"]
+    g = _types.SimpleNamespace(chat_id=update.effective_chat.id, overs=10, tour=None, teams={"A": [], "B": []}, players={})
+    for k, n in enumerate(names[:22]):
+        uid = 900000 + k
+        g.players[uid] = Player(uid=uid, name=n)
+        g.teams["A" if k < 11 else "B"].append(uid)
+    A = [g.players[x] for x in g.teams["A"]]
+    B = [g.players[x] for x in g.teams["B"]]
+    s1, w1, b1, o1 = _sim_innings(A, B, 10)
+    s2, w2, b2, o2 = _sim_innings(B, A, 10, target=s1)
+    inn = {"A": {"score": s1, "wkts": w1, "balls": b1}, "B": {"score": s2, "wkts": w2, "balls": b2}}
+    if s2 > s1:
+        result = f"🏆 {tname('B')} won by <b>{10 - w2}</b> wicket{'s' if 10 - w2 != 1 else ''} ({60 - b2} balls left)"
+        winners = set(g.teams["B"])
+    elif s2 < s1:
+        result = f"🏆 {tname('A')} won by <b>{s1 - s2}</b> runs"
+        winners = set(g.teams["A"])
+    else:
+        result, winners = "🤝 <b>MATCH TIED!</b>", set()
+    ps = list(g.players.values())
+    pool = [p for p in ps if p.uid in winners] or ps
+    potm = max(pool, key=lambda p: p.runs + 5 * p.wickets)
+    orange = max(ps, key=lambda p: p.runs)
+    purple = max(ps, key=lambda p: (p.wickets, -p.runs_conceded))
+    purple = purple if purple.wickets else None
+    card = team_final_card(g, inn, o1 | o2, result, "Test scorecard — sample data only.", orange, purple, potm)
+    await say_long(ctx, g.chat_id, card)
+
+
+
 async def leaderboard_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/leaderboard - rankings across the whole bot."""
     text, kb = _lb_menu("a")
@@ -8440,9 +8515,58 @@ def _score_table(g, inn: dict) -> str:
     return _pre_table(["Team", "Score", "Overs", "RR"], rows) if rows else ""
 
 
+def _box(sections: list, w: int = 32) -> str:
+    """Boxed monospace block: each section is a list of lines, sections are split by a divider."""
+    out = ["┌" + "─" * (w + 2) + "┐"]
+    for si, sec in enumerate(sections):
+        if si:
+            out.append("├" + "─" * (w + 2) + "┤")
+        for ln in sec:
+            out.append("│ " + ln.ljust(w) + " │")
+    out.append("└" + "─" * (w + 2) + "┘")
+    return "<pre>" + html.escape("\n".join(out), quote=False) + "</pre>"
+
+
+def _bat_rows(players, outs=None) -> list:
+    import textwrap
+    head = f"{'BATTER':<12}{'R':>4}{'B':>4}{'4s':>3}{'6s':>3}{'SR':>5}"
+    rows, dnb = [], []
+    for p in players:
+        if not p.batted:
+            dnb.append(_short(p.name, 10))
+            continue
+        sr = p.runs / p.balls * 100 if p.balls else 0
+        star = "*" if outs is not None and p.uid not in outs else ""
+        rows.append(f"{(_short(p.name, 11) + star):<12}{p.runs:>4}{p.balls:>4}{p.fours:>3}{p.sixes:>3}{sr:>5.0f}")
+    secs = [[head] + (rows or ["—"])]
+    if dnb:
+        secs.append(textwrap.wrap("DNB: " + ", ".join(dnb), 32))
+    return secs
+
+
+def _bowl_rows(players) -> list:
+    rows = []
+    for p in players:
+        if not p.balls_bowled:
+            continue
+        eco = p.runs_conceded / (p.balls_bowled / 6)
+        rows.append(f"{_short(p.name, 11):<12}{str(p.balls_bowled // 6) + '.' + str(p.balls_bowled % 6):>4}"
+                    f"{p.runs_conceded:>4}{p.wickets:>3}{eco:>8.1f}")
+    if not rows:
+        return []
+    return [[f"{'BOWLER':<12}{'O':>4}{'R':>4}{'W':>3}{'ECO':>8}"] + rows]
+
+
 def team_final_card(g, inn: dict, outs, result: str, closing: str, orange, purple, potm) -> str:
-    out = [f"<b>『 🏁 MATCH OVER 』</b>", f"<i>{g.overs} over{'s' if g.overs != 1 else ''} per side</i>",
-           _score_table(g, inn) + f"<blockquote>{result}\n<i>“{html.escape(closing, quote=False)}”</i></blockquote>"]
+    rows = []
+    for t in "AB":
+        i = inn[t]
+        rr = i["score"] * 6 / i["balls"] if i["balls"] else 0
+        rows.append(f"{_short(_team_plain(g, t), 11):<12}{str(i['score']) + '/' + str(i['wkts']):>7}"
+                    f"{str(i['balls'] // 6) + '.' + str(i['balls'] % 6):>6}{rr:>7.2f}")
+    top = _box([[f"{'TEAM':<12}{'SCORE':>7}{'OVERS':>6}{'RR':>7}"] + rows])
+    out = ["<b>『 🏁 MATCH OVER 』</b>", f"<i>{g.overs} over{'s' if g.overs != 1 else ''} per side</i>", top,
+           f"<blockquote>{result}\n<i>“{html.escape(closing, quote=False)}”</i></blockquote>"]
     for t in "AB":
         i = inn[t]
         rr = i["score"] * 6 / i["balls"] if i["balls"] else 0
@@ -8450,11 +8574,11 @@ def team_final_card(g, inn: dict, outs, result: str, closing: str, orange, purpl
         bowls = [g.players[u] for u in g.teams[other(t)] if u in g.players]
         out.append(f"{ICON[t]} <b>{html.escape(_team_plain(g, t)).upper()} — {i['score']}/{i['wkts']} "
                    f"({i['balls'] // 6}.{i['balls'] % 6} ov) • RR {rr:.2f}</b>")
-        out.append(_bat_table(bats, outs) + _bowl_table(bowls))
-    out.append(LINE)
-    out.append(f"🟠 <b>ORANGE CAP</b>: {nm(orange) + f' · {orange.runs} runs' if orange else '—'}\n"
+        out.append(_box(_bat_rows(bats, outs) + _bowl_rows(bowls)))
+    out.append("<blockquote>"
+               f"🟠 <b>ORANGE CAP</b>: {nm(orange) + f' · {orange.runs} runs' if orange else '—'}\n"
                f"🟣 <b>PURPLE CAP</b>: {nm(purple) + f' · {purple.wickets} wickets' if purple else '—'}\n"
-               f"🏆 <b>PLAYER OF THE MATCH</b>: {nm(potm)}")
+               f"🏆 <b>PLAYER OF THE MATCH</b>: {nm(potm)}</blockquote>")
     return "\n".join(x for x in out if x)
 
 
@@ -8737,17 +8861,8 @@ async def t_finish(ctx, g: TeamGame):
     h2h_record("team", [(x, g.players[x].name, y, g.players[y].name,
                          x if winner == "A" else y if winner == "B" else None)
                         for x in g.teams["A"] for y in g.teams["B"] if x in g.players and y in g.players])
-    sections = []
-    for t in "AB":
-        i = inn[t]
-        sections.append(f"<blockquote>{ICON[t]} <b>TEAM {t}</b> · <b>{i['score']}/{i['wkts']}</b> "
-                        f"({i['balls'] // 6}.{i['balls'] % 6} ov)\n"
-                        + "\n".join(card_line(g.players[u]) for u in g.teams[t]) + "</blockquote>")
-    card = (f"<b>『 🏁 TEAM MATCH · FINAL SCORECARD 』</b>\n{LINE}\n<blockquote>{result}\n<i>“{html.escape(closing, quote=False)}”</i></blockquote>"
-            + "".join(sections) + f"{LINE}\n"
-            f"🟠 <b>ORANGE CAP</b>: {nm(orange) + f' · {orange.runs} runs' if orange else '—'}\n"
-            f"🟣 <b>PURPLE CAP</b>: {nm(purple) + f' · {purple.wickets} wickets' if purple else '—'}\n"
-            f"🏆 <b>PLAYER OF THE MATCH</b>: {nm(potm)}")
+    outs = None if so_text else (set(getattr(g, "all_out", set())) | set(g.out))
+    card = team_final_card(g, inn, outs, result, closing, orange, purple, potm)
     rewards = (f"🎁 <b>REWARDS</b>\n{reward_txt}\n\n"
                + f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
     bet_txt = team_bets_settle(g, winner)  # pay the bets before cleanup_team would refund them
@@ -9954,6 +10069,7 @@ def main():
     app.add_handler(CommandHandler("bothealth", bothealth_cmd))
     app.add_handler(CommandHandler(["user_ranks", "userranks"], user_ranks_cmd))
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))
+    app.add_handler(CommandHandler("testscorecard", testscorecard_cmd))
     app.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
     app.add_handler(CommandHandler("gleaderboard", gleaderboard_cmd))
     app.add_handler(CommandHandler(["halloffame", "hof"], halloffame_cmd))
