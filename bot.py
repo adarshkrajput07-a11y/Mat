@@ -8515,16 +8515,25 @@ def _score_table(g, inn: dict) -> str:
     return _pre_table(["Team", "Score", "Overs", "RR"], rows) if rows else ""
 
 
-def _box(sections: list, w: int = 32) -> str:
-    """Boxed monospace block: each section is a list of lines, sections are split by a divider."""
-    out = ["┌" + "─" * (w + 2) + "┐"]
-    for si, sec in enumerate(sections):
-        if si:
-            out.append("├" + "─" * (w + 2) + "┤")
-        for ln in sec:
-            out.append("│ " + ln.ljust(w) + " │")
-    out.append("└" + "─" * (w + 2) + "┘")
+def _box(items: list, w: int = 34) -> str:
+    """ONE monospace box. items: text lines, "=" = heavy divider, "-" = light divider."""
+    out = ["╔" + "═" * (w + 2) + "╗"]
+    for it in items:
+        if it == "=":
+            out.append("╠" + "═" * (w + 2) + "╣")
+        elif it == "-":
+            out.append("╟" + "─" * (w + 2) + "╢")
+        else:
+            out.append("║ " + it.ljust(w) + " ║")
+    out.append("╚" + "═" * (w + 2) + "╝")
     return "<pre>" + html.escape("\n".join(out), quote=False) + "</pre>"
+
+
+def _plain(text: str) -> str:
+    """HTML result text -> plain text for the box (tags and emoji removed)."""
+    t = html.unescape(re.sub(r"<[^>]+>", "", text or ""))
+    t = "".join(ch for ch in t if not (ord(ch) >= 0x1F000 or 0x2600 <= ord(ch) <= 0x27BF or ord(ch) in (0xFE0F, 0x200D)))
+    return " ".join(t.split())
 
 
 def _bat_rows(players, outs=None) -> list:
@@ -8538,10 +8547,10 @@ def _bat_rows(players, outs=None) -> list:
         sr = p.runs / p.balls * 100 if p.balls else 0
         star = "*" if outs is not None and p.uid not in outs else ""
         rows.append(f"{(_short(p.name, 11) + star):<12}{p.runs:>4}{p.balls:>4}{p.fours:>3}{p.sixes:>3}{sr:>5.0f}")
-    secs = [[head] + (rows or ["—"])]
+    items = [head, "-"] + (rows or ["—"])
     if dnb:
-        secs.append(textwrap.wrap("DNB: " + ", ".join(dnb), 32))
-    return secs
+        items += ["-"] + textwrap.wrap("DNB: " + ", ".join(dnb), 34)
+    return items
 
 
 def _bowl_rows(players) -> list:
@@ -8554,32 +8563,37 @@ def _bowl_rows(players) -> list:
                     f"{p.runs_conceded:>4}{p.wickets:>3}{eco:>8.1f}")
     if not rows:
         return []
-    return [[f"{'BOWLER':<12}{'O':>4}{'R':>4}{'W':>3}{'ECO':>8}"] + rows]
+    return ["-", f"{'BOWLER':<12}{'O':>4}{'R':>4}{'W':>3}{'ECO':>8}", "-"] + rows
 
 
 def team_final_card(g, inn: dict, outs, result: str, closing: str, orange, purple, potm) -> str:
-    rows = []
+    import textwrap
+    W = 34
+    items = [f"MATCH OVER · {g.overs} OVER{'S' if g.overs != 1 else ''} A SIDE".center(W), "="]
+    items.append(f"{'TEAM':<12}{'SCORE':>7}{'OVERS':>6}{'RR':>9}")
+    items.append("-")
     for t in "AB":
         i = inn[t]
         rr = i["score"] * 6 / i["balls"] if i["balls"] else 0
-        rows.append(f"{_short(_team_plain(g, t), 11):<12}{str(i['score']) + '/' + str(i['wkts']):>7}"
-                    f"{str(i['balls'] // 6) + '.' + str(i['balls'] % 6):>6}{rr:>7.2f}")
-    top = _box([[f"{'TEAM':<12}{'SCORE':>7}{'OVERS':>6}{'RR':>7}"] + rows])
-    out = ["<b>『 🏁 MATCH OVER 』</b>", f"<i>{g.overs} over{'s' if g.overs != 1 else ''} per side</i>", top,
-           f"<blockquote>{result}\n<i>“{html.escape(closing, quote=False)}”</i></blockquote>"]
+        items.append(f"{_short(_team_plain(g, t), 11):<12}{str(i['score']) + '/' + str(i['wkts']):>7}"
+                     f"{str(i['balls'] // 6) + '.' + str(i['balls'] % 6):>6}{rr:>9.2f}")
+    items += ["="]
+    for ln in textwrap.wrap(_plain(result), W) or [""]:
+        items.append(ln.center(W))
+    for ln in textwrap.wrap("“" + _plain(closing) + "”", W):
+        items.append(ln.center(W))
     for t in "AB":
         i = inn[t]
-        rr = i["score"] * 6 / i["balls"] if i["balls"] else 0
         bats = [g.players[u] for u in g.teams[t] if u in g.players]
         bowls = [g.players[u] for u in g.teams[other(t)] if u in g.players]
-        out.append(f"{ICON[t]} <b>{html.escape(_team_plain(g, t)).upper()} — {i['score']}/{i['wkts']} "
-                   f"({i['balls'] // 6}.{i['balls'] % 6} ov) • RR {rr:.2f}</b>")
-        out.append(_box(_bat_rows(bats, outs) + _bowl_rows(bowls)))
-    out.append("<blockquote>"
-               f"🟠 <b>ORANGE CAP</b>: {nm(orange) + f' · {orange.runs} runs' if orange else '—'}\n"
-               f"🟣 <b>PURPLE CAP</b>: {nm(purple) + f' · {purple.wickets} wickets' if purple else '—'}\n"
-               f"🏆 <b>PLAYER OF THE MATCH</b>: {nm(potm)}</blockquote>")
-    return "\n".join(x for x in out if x)
+        items += ["=", f"{_short(_team_plain(g, t), 14).upper()} · {i['score']}/{i['wkts']} "
+                       f"({i['balls'] // 6}.{i['balls'] % 6} ov)".ljust(W), "="]
+        items += _bat_rows(bats, outs) + _bowl_rows(bowls)
+    items += ["=",
+              f"ORANGE CAP  {_short(orange.name, 14) + ' · ' + str(orange.runs) + ' runs' if orange else '—'}",
+              f"PURPLE CAP  {_short(purple.name, 14) + ' · ' + str(purple.wickets) + ' wkts' if purple else '—'}",
+              f"PLAYER OF THE MATCH: {_short(potm.name, 12)}"]
+    return _box(items, W)
 
 
 def card_line(p: Player) -> str:
