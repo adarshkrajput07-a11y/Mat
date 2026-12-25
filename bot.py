@@ -227,13 +227,24 @@ RUN_QUOTES = {
         "Maximum! Crowd khadi, bowler ground par, aur ball Mars par! Oye guru!", "Pure power, pure timing! Jaise sher ne chhalang maari, CHHAKKA!",
         "Stands mein pahuncha diya! Wo to popcorn wale ke haath mein gayi, guru!"],
 }
-BOWLED_QUOTES = ["Timber! Stumps aise ude jaise patang kat gayi! Oye guru!", "Clean bowled! Jis ke ghar sheeshe ke hote hain, wo stumps par patthar nahi phenkte, ye to ud gaye!",
-                 "Bowler ne batter ko akhbaar ki tarah padh liya aur raddi mein bech diya!", "Bada wicket! Plan wahi, jo shaadi ke card mein likha tha, ekdum perfect!",
-                 "Skill ne maat di! Chalo pavilion, aaram karo champ, aaj ka din tumhara nahi!"]
+BOWLED_QUOTES = [
+    "Timber! Stumps aise ude jaise patang kat gayi!",
+    "Clean bowled! Batter dekhta reh gaya, gilli udd gayi.",
+    "Bowler ne batter ko akhbaar ki tarah padh liya!",
+    "Kya gend thi! Seedha stumps par, koi jawab nahi.",
+    "Skill ne maat di! Pavilion jao champ, aaram karo.",
+]
 DUCK_QUOTES = ["Duck! Khata bhi nahi khula aur dukaan band! Pavilion tak ka safar lamba hai guru!", "Zero pe out! Jaise bina namak ki dal, kisi ko pasand nahi aaya!",
                "Board par zero aur crowd ki aawaz gayab, jaise muhalle mein bijli gayi ho!"]
 GOLDEN_QUOTES = ["Golden duck! Pehli ball pe hi out, jaise baraat pahunchte hi band baaje band! Oye hoye!",
                  "Ek ball, zero run, aur pavilion tak ka lamba walk. Guru, ye to dukhi kar gaya!"]
+DUCK_SHORT = [
+    "Khata bhi nahi khula aur dukaan band!",
+    "Aaye, dekhe aur chal diye! Pavilion ki chai bula rahi thi.",
+    "Zero pe wapsi! Scorer ko pen bhi nahi uthana pada.",
+    "Bowler ne jaal bichaya aur batter seedha andar!",
+    "Itni jaldi wapsi! Dugout ki seat abhi tak garam hai.",
+]
 TIMED_QUOTES = ["Ghadi ne batter ko hara diya! Waqt kisi ka nahi hota guru!", "Crease tak der se pahunche, jaise train chhoot jaye plateform par aate aate! Umpire ne ungli utha di!",
                 "Crease par so gaye the kya? Ab sharminda hoke wapas, jaise baraati bina khaye!"]
 REMOVED_QUOTES = ["Khel kisi ka intezaar nahi karta, guru!", "Crease se bhi gaye, match se bhi gaye! Na khuda hi mila na visaal-e-sanam!",
@@ -4876,11 +4887,13 @@ async def _resolve(ctx, g: Game, shot: int):
         else:
             kind, wq = "BOWLED", rq(BOWLED_QUOTES)
         _log(g, ovs, "W", bat, bowl, kind)
-        await say_media(ctx, g.chat_id, "duck" if bat.runs == 0 else "wicket",
-                  f"💥 <b>W I C K E T !</b>\n"
-                  f"<blockquote><b>{kind}</b> · {nm(bowl)} STRIKES!\n<i>“{wq}”</i></blockquote>"
-                  f"❌ {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b) · {bat.fours}×4 {bat.sixes}×6\n"
-                  f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
+        text = (f"💥 <b>WICKET!</b> {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b)\n"
+                f"<i>“{wq}”</i>\n"
+                f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
+        if bat.runs == 0:  # ducks get a short post
+            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bat.balls}b)\n<i>“{rq(DUCK_SHORT)}”</i>\n"
+                    f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
+        await say_media(ctx, g.chat_id, "duck" if bat.runs == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
@@ -6325,7 +6338,9 @@ async def rebat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         target = None
         raw = ctx.args[0].lstrip("@") if ctx.args else ""
-        if raw.isdigit(): target = int(raw)
+        if raw.isdigit():  # squad number as shown by /batting (a full user ID also works)
+            n, squad = int(raw), g.teams[g.bat]
+            target = squad[n - 1] if 1 <= n <= len(squad) else n
         elif raw:
             for pl in g.players.values():
                 if pl.name.casefold() == raw.casefold(): target = pl.uid; break
@@ -6334,10 +6349,11 @@ async def rebat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if match:
                 for pl in tour["teams"][match[team_key]]["players"]:
                     if str(pl.get("username", "")).lstrip("@").casefold() == raw.casefold(): target = int(pl["uid"])
-        if target is None and update.message.reply_to_message:
-            target = update.message.reply_to_message.from_user.id
+        if target is None:  # reply, tapped name or @username (normal matches have no squad list to search)
+            found, _ = find_target(update.message, ctx.args)
+            target = found[0] if found else None
         if target not in g.out or target not in g.players or team_of(g, target) != g.bat:
-            await update.message.reply_text("Rebat is only for an OUT player. Mention/reply to a dismissed batter from the batting team: /rebat @Username")
+            await update.message.reply_text("Rebat is only for an OUT player. Reply to a dismissed batter, or use /rebat @Username or /rebat <number from /batting>.")
             return
         if getattr(g, "rebat_used", set()) and target in g.rebat_used:
             await update.message.reply_text("This batter has already used their Rebat.")
@@ -7870,6 +7886,8 @@ async def prompt_bat(ctx, g: TeamGame):
     if opening and g.striker is None:
         intro = (f"🔔 <b>INNINGS {g.innings}</b> · {tname(g.bat)} bat"
                  f"{chase_line(g)}\n\n")
+    if g.__dict__.pop("ns_asked", False) and need == "NON-STRIKER":
+        return  # the Striker Locked message has just asked for it
     lst = ""
     if not g.bat_list_shown:  # full list only once per innings
         g.bat_list_shown = True
@@ -7896,9 +7914,11 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
     if role == "NEW BATTER":
         await say_media(ctx, g.chat_id, "new_batter", new_batter_text(g.players[uid], overs_left_tag(g)))
     elif role == "STRIKER":
-        await say_media(ctx, g.chat_id, "striker_locked",
-                        locked_batter_text(g.players[uid], "STRIKER", "🏏",
-                                           "you're on strike! Face the first ball."))
+        text = locked_batter_text(g.players[uid], "STRIKER", "🏏", "you're on strike! Face the first ball.")
+        if g.non_striker is None:  # ask for the non-striker here instead of in a separate message
+            text += f"\n\n🧢 {nm(g.players[g.captains[g.bat]])}, send non-striker: <code>/batting &lt;number&gt;</code>"
+            g.__dict__["ns_asked"] = True
+        await say_media(ctx, g.chat_id, "striker_locked", text)
     else:
         await say_media(ctx, g.chat_id, "non_striker_locked",
                         locked_batter_text(g.players[uid], "NON-STRIKER", "🏃",
@@ -8184,11 +8204,14 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
             kind = "TIMED OUT"
             line = f"<b>TIMED OUT</b> · walked off the field!\n<i>“{rq(TIMED_QUOTES)}”</i>"
         _log(g, ovs, "W", bat, bowl, kind)
-        await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket",
-                        f"💥 <b>W I C K E T !</b>\n<blockquote>{line}</blockquote>"
-                        f"❌ {nm(bat)} · <b>{br}</b> ({bb}b) · {bat.fours}×4 {bat.sixes}×6\n"
-                        + ("" if timed_out or lives_out or zero_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
-                        + f"📊 {score_line(g)}")
+        text = (f"💥 <b>WICKET!</b> {nm(bat)} · <b>{br}</b> ({bb}b)\n"
+                + (f"<i>“{wq}”</i>\n" if kind == "BOWLED" else f"{line}\n")
+                + ("" if timed_out or lives_out or zero_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
+                + f"📊 {score_line(g)}")
+        if kind in ("DUCK", "GOLDEN DUCK"):  # ducks get a short post
+            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bb}b)\n<i>“{rq(DUCK_SHORT)}”</i>\n"
+                    f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n📊 {score_line(g)}")
+        await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
