@@ -429,29 +429,22 @@ def win_forecast(g):
     return min(max(p, 0.02), 0.98), proj
 
 
-def win_predictor_text(g) -> str:
-    p, proj = win_forecast(g)
-    over = g.balls // 6
-    head = f"<b>『 📊 WIN PREDICTOR · AFTER OVER {over} 』</b>\n{LINE}\n"
-    if p is None:
-        return (head + f"<blockquote>{score_line(g)}\n📈 {rate_line(g)}\n"
-                f"🔮 Projected score: <b>{round(proj)}</b></blockquote>"
-                "<i>The win % starts in the 2nd innings, once there is a target.</i>")
-    pa = p if g.bat == "A" else 1 - p
-    a, b = round(pa * 100), 100 - round(pa * 100)
-    filled = round(pa * 10)
-    bar = "🟥" * filled + "🟦" * (10 - filled)
-    return (head + f"<blockquote>{team_label(g, 'A')} · <b>{a}%</b>\n{bar}\n{team_label(g, 'B')} · <b>{b}%</b></blockquote>"
-            f"📊 {score_line(g)}{chase_line(g)}\n📈 {rate_line(g)}")
-
-
-async def _win_predictor_post(ctx, g):
-    if g.test:  # the predictor needs a fixed number of overs
-        return
+def win_predictor_block(g) -> str:
+    """Win predictor section of the end-of-over post ('' in Test mode: it needs a fixed number of overs)."""
+    if g.test:
+        return ""
     try:
-        await say(ctx, g.chat_id, win_predictor_text(g))
+        p, proj = win_forecast(g)
+        if p is None:
+            return f"\n\n🔮 <b>PROJECTED SCORE: {round(proj)}</b>"
+        pa = p if g.bat == "A" else 1 - p
+        a = round(pa * 100)
+        filled = round(pa * 10)
+        return (f"\n\n📊 <b>WIN PREDICTOR</b>\n{team_label(g, 'A')} · <b>{a}%</b>\n"
+                f"{'🟥' * filled + '🟦' * (10 - filled)}\n{team_label(g, 'B')} · <b>{100 - a}%</b>")
     except Exception:
         logging.getLogger("cricket").exception("win predictor failed")
+        return ""
 
 
 # ---- scorecard image + scorecard text in ONE message ----
@@ -506,6 +499,16 @@ def new_batter_text(p, overs_left: str = "") -> str:
             f"{over_line_}"
             f"{batter_stats_line(p.uid)}\n"
             f"👉 {nm(p)}, you're up! Get ready to bat.")
+
+
+def locked_batter_text(p, title: str, icon: str, call: str) -> str:
+    """Opening 'Striker / Non-Striker Locked' message: no overs line, its own layout."""
+    jersey = jersey_of(p.uid)
+    tag = f"#{jersey} " if jersey is not None else ""
+    return (f"🔒 <b>{title} LOCKED!</b>\n{LINE}\n"
+            f"{icon} <b>{tag}{html.escape(p.name)}</b>\n"
+            f"<blockquote>{batter_stats_line(p.uid)}</blockquote>\n"
+            f"👉 {nm(p)}, {call}")
 
 
 def _sym(k):
@@ -3800,6 +3803,9 @@ async def bc_button_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("That's not a link. Send a link or @username, like:\n@yourchannel\n\nOr tap ✖️ Cancel above.")
         return
     ids, payload = job
+    color = payload.get("color")
+    if color:
+        new = [InlineKeyboardButton(b.text, url=b.url, api_kwargs={"style": color}) for b in new]
     old = payload.get("rows") or []
     rows = [list(r) for r in old]
     if bc_wait[uid] == "same" and rows:
@@ -3875,7 +3881,18 @@ async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("You don't have broadcast access.", show_alert=True)
         return
     uid, action = q.from_user.id, q.data.split(":")[1]
-    bc_wait.pop(uid, None)
+    mode = bc_wait.pop(uid, None)
+    if action in ("primary", "success", "danger", "plain"):  # colour picked for the next button
+        await q.answer()
+        job = pending_bc.get(uid)
+        if not job:
+            await edit_any(q.message, "⌛ Nothing pending. Use /broadcast again.")
+            return
+        job[1]["color"] = None if action == "plain" else action
+        bc_wait[uid] = mode or "row"
+        await edit_any(q.message, "Now send a link or @username:\n@yourchannel\n\n"
+                                  "To choose the button name:\nJoin channel - @yourchannel")
+        return
     if action in ("row", "same", "clear"):
         await q.answer()
         job = pending_bc.get(uid)
@@ -3887,7 +3904,11 @@ async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await edit_any(q.message, text, reply_markup=kb)
         else:
             bc_wait[uid] = action
-            await q.message.reply_text("Send a link or @username:\n@yourchannel\n\nTo choose the button name:\nJoin channel - @yourchannel")
+            job[1]["color"] = None
+            colors = Markup([[_lb_btn("Blue", "bc:primary", "primary"), _lb_btn("Green", "bc:success", "success")],
+                             [_lb_btn("Red", "bc:danger", "danger"),
+                              InlineKeyboardButton("Default", callback_data="bc:plain")]])
+            await q.message.reply_text("🎨 Choose the button colour:", reply_markup=colors)
         return
     job = pending_bc.pop(uid, None)
     await q.answer()
@@ -3986,6 +4007,11 @@ def tour_host_ok(g, uid) -> bool:
         return bool(tour) and tmod._is_host(tour, uid)
     except Exception:
         return False
+
+
+def is_match_host(g, user_id) -> bool:
+    """Match setup is for the host only (plus the tournament hosts in a tournament match)."""
+    return user_id == g.host_id or tour_host_ok(g, user_id)
 
 
 async def is_admin(ctx, g, user_id) -> bool:
@@ -4337,7 +4363,7 @@ async def forcestart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not g or g.state != "lobby":
         return
     if not await is_admin(ctx, g, update.effective_user.id):
-        await update.message.reply_text("Only admins can force start.")
+        await update.message.reply_text("Only the host can force start.")
         return
     if len(g.players) < MIN_PLAYERS:
         await update.message.reply_text(f"Need at least {MIN_PLAYERS} players.")
@@ -6447,7 +6473,7 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if g.state != "overs":
             await q.answer("The match length is already set.", show_alert=True)
             return
-        if not await is_admin(ctx, g, user.id):
+        if not is_match_host(g, user.id):
             await q.answer("Only the host can choose the overs.", show_alert=True)
             return
         pick = parts[2] if len(parts) > 2 else ""
@@ -6857,8 +6883,8 @@ async def add_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not g or g.state in ("host", "mode"):
         await msg.reply_text("There's no team match to add players to.")
         return
-    if not (has_perm(user.id, "matches") or await is_admin(ctx, g, user.id)):
-        await msg.reply_text("Only the host, an admin or a sudo user can add players.")
+    if not (has_perm(user.id, "matches") or is_match_host(g, user.id)):
+        await msg.reply_text("Only the host or a sudo user can add players.")
         return
     usage = ("Usage: <code>/add A @username</code> or <code>/add B @username</code>\n"
              "Or reply to the player's message with <code>/add A</code>."
@@ -6938,8 +6964,8 @@ async def _team_edit_guard(update, ctx, what: str):
     if g.tour and what != "remove players from":
         await msg.reply_text("🔒 Players cannot be shifted between teams in a tournament match.")
         return None
-    if not (has_perm(user.id, "matches") or await is_admin(ctx, g, user.id)):
-        await msg.reply_text("Only the host, an admin or a sudo user can do this.")
+    if not (has_perm(user.id, "matches") or is_match_host(g, user.id)):
+        await msg.reply_text("Only the host or a sudo user can do this.")
         return None
     return g
 
@@ -7263,8 +7289,8 @@ async def rejointeams_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not g or g.state not in ("closed", "captains", "overs") + TOSS_STATES:
         await update.message.reply_text("There's nothing to reopen right now.")
         return
-    if not await is_admin(ctx, g, update.effective_user.id):
-        await update.message.reply_text("Only the host or an admin can reopen registration.")
+    if not is_match_host(g, update.effective_user.id):
+        await update.message.reply_text("Only the host can reopen registration.")
         return
     cancel_jobs(ctx, f"tcap:{g.chat_id}")
     cancel_jobs(ctx, f"tover:{g.chat_id}")
@@ -7358,7 +7384,7 @@ async def setover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if g.state in PLAY_STATES or g.state in TOSS_STATES:
         await msg.reply_text("The match has already started.")
         return
-    if not await is_admin(ctx, g, user.id):
+    if not is_match_host(g, user.id):
         await msg.reply_text("Only the host can set the overs.")
         return
     club = _club_rules(g)
@@ -7401,7 +7427,7 @@ async def changeover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if g.so:
         await msg.reply_text("A Super Over is being played: it is always 1 over a side.")
         return
-    if not await is_admin(ctx, g, user.id):
+    if not is_match_host(g, user.id):
         await msg.reply_text("Only the match host can change the overs.")
         return
     club = _club_rules(g)
@@ -7435,8 +7461,8 @@ async def changeover_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def team_forcestart(update: Update, ctx: ContextTypes.DEFAULT_TYPE, g: TeamGame):
     if g.state != "lobby":
         return
-    if not await is_admin(ctx, g, update.effective_user.id):
-        await update.message.reply_text("Only admins can force start.")
+    if not is_match_host(g, update.effective_user.id):
+        await update.message.reply_text("Only the host can force start.")
         return
     if min(len(g.teams["A"]), len(g.teams["B"])) < MIN_TEAM:
         await update.message.reply_text(f"Need at least {MIN_TEAM} players on each side.")
@@ -7867,17 +7893,16 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
     g.players[uid].batted = True
     g.players[uid].ov_zeros = 0
     who, side = batter_tag(g.players[uid]), team_label(g, g.bat)
-    stats = "\n" + batter_stats_line(uid)
     if role == "NEW BATTER":
         await say_media(ctx, g.chat_id, "new_batter", new_batter_text(g.players[uid], overs_left_tag(g)))
     elif role == "STRIKER":
         await say_media(ctx, g.chat_id, "striker_locked",
-                        f"🔒 <b>STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(STRIKER_QUOTES))}"
-                        f"🏏 <b>{who}</b> will face the first ball for {side}." + stats)
+                        locked_batter_text(g.players[uid], "STRIKER", "🏏",
+                                           "you're on strike! Face the first ball."))
     else:
         await say_media(ctx, g.chat_id, "non_striker_locked",
-                        f"🔒 <b>NON-STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(NONSTRIKER_QUOTES))}"
-                        f"🏃 <b>{who}</b> will back up at the other end for {side}." + stats)
+                        locked_batter_text(g.players[uid], "NON-STRIKER", "🏃",
+                                           "you're at the other end! Back up well."))
     if role == "NON-STRIKER":
         await say_media(ctx, g.chat_id, "both_batter",
                         f"✅ <b>BOTH BATTERS ARE READY!</b>\n{LINE}\n{quote_block(random.choice(READY_QUOTES))}"
@@ -7902,6 +7927,10 @@ async def prompt_bowl(ctx, g: TeamGame):
     await sweep(ctx, g.chat_id)
     wt = other(g.bat)
     cap = g.players[g.captains[wt]]
+    if g.balls and g.balls % 6 == 0 and g.bowl_list_shown:  # a new over (the graph post has just gone out)
+        await say_tmp(ctx, g.chat_id,
+                      f"🧢 {nm(cap)}, send the next bowler.\n<code>/bowling &lt;number&gt;</code>")
+        return
     if not g.bowl_list_shown:  # full list only once per innings
         g.bowl_list_shown = True
         lst = f"\n<blockquote>{roster(g, wt)}</blockquote>"
@@ -7930,10 +7959,6 @@ def new_bowler_text(uid: int, name: str, over: str) -> str:
             f"👉 {link(uid, name)}, you're up! Check your DM to bowl.")
 
 
-def new_bowler_kb(ctx):
-    return Markup([[Btn("🎯 Bowl Delivery", url=f"https://t.me/{ctx.bot.username}")]])
-
-
 async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/testnewbowler @username - preview the New Bowler message (owners / sudo only)."""
     msg, u = update.message, update.effective_user
@@ -7944,8 +7969,7 @@ async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(error, parse_mode=HTML)
         return
     uid, name = target or (u.id, u.full_name)
-    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"),
-                    new_bowler_kb(ctx))
+    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"))
 
 
 async def testnewbatter_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -7967,8 +7991,7 @@ async def assign_bowler(ctx, g: TeamGame, uid: int):
     await sweep(ctx, g.chat_id)  # the captain's "choose the bowler" call is answered
     g.bowler = uid
     await say_media_tmp(ctx, g.chat_id, "new_bowler",
-                        new_bowler_text(uid, g.players[uid].name, ov_tag(g)),
-                        new_bowler_kb(ctx))
+                        new_bowler_text(uid, g.players[uid].name, ov_tag(g)))
     await advance(ctx, g)
 
 
@@ -8209,11 +8232,12 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         return
     if over_done:
         ov_txt, ov_runs = over_line(g)
-        await _over_end_post(ctx, g, f"🔔 <b>END OF OVER {g.balls // 6}</b>\n"
-                                     f"<blockquote><i>“{over_quote(ov_runs)}”</i>\n\n"
-                                     f"🎯 {ov_txt} · <b>{ov_runs}</b> run{'s' if ov_runs != 1 else ''}\n"
-                                     f"📊 {score_line(g)}\n📈 {rate_line(g)}{chase_line(g)}</blockquote>")
-        await _win_predictor_post(ctx, g)
+        chase = chase_line(g)
+        await _over_end_post(ctx, g, f"🔔 <b>END OF OVER {g.balls // 6}</b>  ·  {team_label(g, g.bat)}\n{LINE}\n"
+                                     f"🎯 {ov_txt}  =  <b>{ov_runs}</b> run{'s' if ov_runs != 1 else ''}\n"
+                                     f"<i>“{over_quote(ov_runs)}”</i>\n\n"
+                                     f"<blockquote>📊 {score_line(g)}\n📈 {rate_line(g)}{chase}</blockquote>"
+                                     + win_predictor_block(g))
         if g.real and await real_rain_check(ctx, g):  # rain stopped play: a timer brings the match back
             return
     await advance(ctx, g)
@@ -9996,40 +10020,78 @@ def _worm_png(g):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
+    from matplotlib.ticker import MaxNLocator
     w = g.__dict__.get("worm", {})
-    bg, fg, grid = "#1c1c1e", "#e8eaed", "#3a3a3c"
-    fig, ax = plt.subplots(figsize=(7.2, 4.6), dpi=170)
-    fig.patch.set_facecolor(bg); ax.set_facecolor(bg)
-    top = 10
-    for inn in sorted(w):
-        d = w[inn]
-        xs = [i / 6 for i in range(len(d["pts"]))]
-        col = WORM_COLORS.get(inn, "#ffffff")
-        label = f"{tname(d['team'])[2:]}  {d['pts'][-1]}/{len(d['wk'])}"
-        ax.plot(xs, d["pts"], color=col, lw=2.2, label=label, solid_capstyle="round", zorder=3)
-        ax.scatter([xs[i] for i in d["wk"]], [d["pts"][i] for i in d["wk"]], color=col, s=46,
-                   edgecolors=bg, linewidths=1.4, zorder=4)
-        top = max(top, max(d["pts"]))
-    if getattr(g, "test", False):  # Test: no fixed overs, the x-axis fits the longest innings
+    bg, panel, fg, dim, grid = "#0f1420", "#171e2e", "#f2f4f8", "#8b95a9", "#28324a"
+    colors = {1: "#ff5d6c", 2: "#38bdf8", 3: "#fbbf24", 4: "#4ade80"}
+    test = getattr(g, "test", False)
+    names = dict(zip("AB", _team_names(g))) if getattr(g, "tour", None) else {}
+
+    def team_name(side):
+        raw = unicodedata.normalize("NFKC", names.get(side) or f"Team {side}")
+        return "".join(c for c in raw if ord(c) < 0x2000).strip()[:18] or f"Team {side}"
+
+    fig, (ax, bx) = plt.subplots(2, 1, figsize=(7.2, 7.4), dpi=170, sharex=True,
+                                 gridspec_kw={"height_ratios": [2.3, 1], "hspace": 0.16})
+    fig.patch.set_facecolor(bg)
+    if test:  # no fixed overs: the x-axis fits the longest innings
         ov = max([1] + [(len(d["pts"]) + 4) // 6 for d in w.values()])
     else:
         ov = max(int(g.overs), 1)
-    ymax = (int(top * 1.12) // 10 + 1) * 10
-    ax.set_xlim(0, ov); ax.set_ylim(0, ymax)
-    step = 1 if ov <= 10 else 5 if ov > 20 else 2
-    ax.set_xticks(range(0, ov + 1, step))
-    ax.tick_params(colors="#9aa0a6", labelsize=9, length=0)
-    ax.grid(axis="y", color=grid, lw=.8); ax.set_axisbelow(True)
-    for sp in ax.spines.values():
-        sp.set_visible(False)
-    ax.set_xlabel("overs", color="#9aa0a6", fontsize=9)
-    if len(w) == 2 and g.target and not getattr(g, "test", False):  # chase: show the target line
-        ax.axhline(g.target, color="#e8c26a", lw=1, ls="--", zorder=2)
-        ax.text(ov, g.target, f" target {g.target}", color="#e8c26a", fontsize=8, va="bottom", ha="right")
-    fig.text(0.07, 0.95, "Worm graph", color=fg, fontsize=17, fontweight="bold", va="top")
-    fig.text(0.07, 0.885, "Scoring comparison", color="#9aa0a6", fontsize=10, va="top")
-    leg = ax.legend(loc="upper left", frameon=False, fontsize=10, labelcolor=fg, ncol=2, bbox_to_anchor=(0, 1.13))
-    fig.subplots_adjust(left=0.09, right=0.97, bottom=0.13, top=0.78)
+    top, low, best_over, order = 10, 0, 6, sorted(w)
+    width = 0.8 / max(len(order), 1)
+    ends = []
+    for n, inn in enumerate(order):
+        d, col = w[inn], colors.get(inn, "#ffffff")
+        pts = d["pts"]
+        xs = [i / 6 for i in range(len(pts))]
+        ax.fill_between(xs, pts, color=col, alpha=0.10, lw=0, zorder=2)
+        ax.plot(xs, pts, color=col, lw=3, solid_capstyle="round", solid_joinstyle="round", zorder=3,
+                label=f"{team_name(d['team'])}  {pts[-1]}/{len(d['wk'])}",
+                path_effects=[pe.Stroke(linewidth=6, foreground=col, alpha=0.18), pe.Normal()])
+        ax.scatter([xs[i] for i in d["wk"]], [pts[i] for i in d["wk"]], color="#ffffff", s=60,
+                   edgecolors=col, linewidths=2.4, zorder=5)
+        ax.scatter([xs[-1]], [pts[-1]], color=col, s=50, zorder=4)
+        ends.append((xs[-1], pts[-1], col))
+        top, low = max(top, max(pts)), min(low, min(pts))
+        # runs in each over (bars); wickets as dots on top of their over
+        marks = list(range(0, len(pts) - 1, 6))
+        per = [pts[min(i + 6, len(pts) - 1)] - pts[i] for i in marks]
+        pos = [k + 0.1 + width * (n + 0.5) for k in range(len(per))]
+        bx.bar(pos, per, width=width * 0.92, color=col, zorder=3)
+        for k, x in enumerate(pos):
+            wk = sum(1 for i in d["wk"] if (i - 1) // 6 == k)
+            if wk:
+                bx.scatter([x] * wk, [max(per[k], 0) + 2 + 3 * j for j in range(wk)], color="#ffffff",
+                           edgecolors=col, linewidths=1.5, s=26, zorder=4)
+            best_over = max(best_over, per[k] + (3 * wk + 1 if wk else 0))
+    ymax = (int(top * 1.15) // 10 + 1) * 10
+    ax.set_xlim(0, ov); ax.set_ylim(low, ymax); bx.set_ylim(0, best_over * 1.2)
+    step = 1 if ov <= 12 else 5 if ov > 24 else 2
+    bx.set_xticks(range(0, ov + 1, step))
+    for axis in (ax, bx):
+        axis.set_facecolor(panel)
+        axis.tick_params(colors=dim, labelsize=9, length=0)
+        axis.grid(color=grid, lw=.8); axis.set_axisbelow(True)
+        axis.yaxis.set_major_locator(MaxNLocator(5 if axis is ax else 3, integer=True))
+        for sp in axis.spines.values():
+            sp.set_visible(False)
+    last_y = None
+    for x, y, col in sorted(ends, key=lambda e: e[1]):  # score tags, nudged apart if they would overlap
+        ty = y if last_y is None else max(y, last_y + ymax * 0.07)
+        last_y = ty
+        ax.annotate(str(y), (x, ty), xytext=(0, 11), textcoords="offset points", ha="center", color="#ffffff",
+                    fontsize=9, fontweight="bold", zorder=6, bbox={"boxstyle": "round,pad=0.3", "fc": col, "ec": "none"})
+    if len(w) == 2 and g.target and not test:  # chase: show the target line
+        ax.axhline(g.target, color="#facc15", lw=1.4, ls=(0, (5, 4)), zorder=2)
+        ax.text(0.15, g.target, f"TARGET {g.target}", color="#facc15", fontsize=8.5, fontweight="bold", va="bottom")
+    fig.text(0.07, 0.965, "MATCH GRAPH", color=fg, fontsize=19, fontweight="bold", va="top")
+    fig.text(0.07, 0.922, "Score worm  •  white dot = wicket", color=dim, fontsize=10, va="top")
+    ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.0), ncol=2, frameon=False, fontsize=11, labelcolor=fg)
+    bx.set_title("RUNS PER OVER", loc="left", color=dim, fontsize=9, fontweight="bold", pad=6)
+    bx.set_xlabel("overs", color=dim, fontsize=9)
+    fig.subplots_adjust(left=0.09, right=0.96, bottom=0.07, top=0.83)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg)
     plt.close(fig)
@@ -10044,7 +10106,7 @@ async def _over_end_post(ctx, g, text: str):
         import asyncio
         buf = await asyncio.to_thread(_worm_png, g)
         data = buf.getvalue()
-        if len(text) <= 1024:  # photo caption limit
+        if len(html.unescape(re.sub(r"<[^>]+>", "", text))) <= 1000:  # photo caption limit (visible text)
             await _retry(ctx.bot.send_photo, g.chat_id, data, caption=text, parse_mode=HTML)
             return
         await _retry(ctx.bot.send_photo, g.chat_id, data)
@@ -10084,7 +10146,7 @@ async def graph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         b = len(d["pts"]) - 1
         lines.append(f"{tname(d['team'])} · <b>{d['pts'][-1]}/{len(d['wk'])}</b> ({b // 6}.{b % 6} ov)")
     tour = f" · M{g.tour[1]}" if g.tour else ""
-    await msg.reply_photo(buf, caption=f"📈 <b>WORM GRAPH</b>{tour}\n{LINE}\n" + "\n".join(lines) + "\n🔴 ● = wicket", parse_mode=HTML)
+    await msg.reply_photo(buf, caption=f"📈 <b>WORM GRAPH</b>{tour}\n{LINE}\n" + "\n".join(lines) + "\n⚪ = wicket", parse_mode=HTML)
 
 
 async def testgraph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -10277,7 +10339,7 @@ def main():
     app.add_handler(CallbackQueryHandler(duel_opt_cb, pattern=r"^duel:opt:(bat|bowl)$"))
     app.add_handler(CommandHandler(["broadcast", "dummybroadcast"], broadcast))
     app.add_handler(CallbackQueryHandler(jn_cb, pattern=r"^jn:(yes|no):\d+$"))
-    app.add_handler(CallbackQueryHandler(bc_cb, pattern=r"^bc:(yes|no|row|same|clear)$"))
+    app.add_handler(CallbackQueryHandler(bc_cb, pattern=r"^bc:(yes|no|row|same|clear|primary|success|danger|plain)$"))
     app.add_handler(CommandHandler("joingame", joingame, filters=grp))
     app.add_handler(CommandHandler("forcestart", forcestart, filters=grp))
     app.add_handler(CommandHandler("endgame", endgame, filters=grp))
