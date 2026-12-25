@@ -3166,7 +3166,7 @@ async def _bs_render(ctx, page: str):
         return (f"<b>『 🔐 CONTROL ROOM 』</b>\n{LINE}\n"
                 "<blockquote>/lockbot · /unlockbot — maintenance mode\n"
                 "/bothealth — live health check\n/ban · /unban · /banlist — manage bans\n"
-                "/broadcast — message every user and group\n/backup · /restore — database backup\n"
+                "/broadcast — message every user and group\n/dummybroadcast — test a broadcast, sent only to you\n/backup · /restore — database backup\n"
                 "/setplayzone · /setchannel — change the group and channel links</blockquote>" + foot)
     # home
     return (f"<b>『 📊 MATRIX CRICKET · LIVE BOARD 』</b>\n{LINE}\n"
@@ -3720,10 +3720,11 @@ BC_USAGE = ("📣 <b>Broadcast</b>\n\n"
             "Reply to any message (text, photo, video…) with:\n"
             "<code>/broadcast</code> - everyone\n"
             "<code>/broadcast users</code> - DM users only\n"
-            "<code>/broadcast groups</code> - groups only\n\n"
+            "<code>/broadcast groups</code> - groups only\n"
+            "<code>/dummybroadcast</code> - test, only you get it\n\n"
             "Or send plain text: <code>/broadcast groups Hello everyone!</code>\n\n"
             "<b>Buttons:</b> tap <b>➕ Add button</b> on the confirmation, then send "
-            "<code>Name - link</code>.")
+            "a link, @username or <code>Name - link</code>.")
 
 BC_BUTTON = re.compile(r"\[([^\[\]\n]+)\|\s*((?:https?://|tg://|t\.me/)[^\s\[\]]+)\s*\]")
 
@@ -3743,18 +3744,26 @@ def bc_split_buttons(text: str):
 BC_TYPED = re.compile(r"^\[?\s*(.+?)[\s|:–—-]+((?:https?://|tg://|t\.me/|@)[^\s\]]+)\s*\]?$")
 
 
+BC_LINK_ONLY = re.compile(r"^(?:https?://|tg://|t\.me/|@)\S+$")
+
+
 def bc_read_buttons(text: str):
-    """One 'Name - link' per line -> list of buttons, or None if any line isn't one."""
+    """One 'Name - link' or just a link per line -> list of buttons, or None if any line is neither."""
     out = []
     for line in filter(None, (x.strip() for x in text.split("\n"))):
-        m = BC_TYPED.match(line)
-        if not m:
-            return None
-        label, url = m.group(1).strip(" |:–—-["), m.group(2)
+        if BC_LINK_ONLY.match(line):
+            label, url = "", line
+        else:
+            m = BC_TYPED.match(line)
+            if not m:
+                return None
+            label, url = m.group(1).strip(" |:–—-["), m.group(2)
         if url.startswith("@"):
             url = "https://t.me/" + url[1:]
-        if not label:
-            return None
+        url = url.replace("t.me/@", "t.me/")
+        if not label:  # no name given: make one from the link
+            name = re.match(r"(?:https?://)?t\.me/(\w+)/?$", url)
+            label = f"📢 Join {name.group(1).replace('_', ' ')}" if name else "🔗 Open link"
         out.append(InlineKeyboardButton(label, url=url))
     return out or None
 
@@ -3788,7 +3797,7 @@ async def bc_button_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     new = bc_read_buttons(msg.text)
     if not new:
-        await msg.reply_text("Send it like this:\nJoin channel - t.me/yourchannel\n\nOr tap ✖️ Cancel above.")
+        await msg.reply_text("That's not a link. Send a link or @username, like:\n@yourchannel\n\nOr tap ✖️ Cancel above.")
         return
     ids, payload = job
     old = payload.get("rows") or []
@@ -3823,6 +3832,9 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if first in ("users", "groups", "all"):
         target, rest = first, rest[len(first):].strip()
     rest, markup = bc_split_buttons(rest)
+    dummy = parts[0].split("@")[0].lower() == "/dummybroadcast"  # test run: only the sender gets it
+    if dummy:
+        target = "dummy (only you)"
     src = msg.reply_to_message
     if src and rest:  # replying: the replied message is what gets sent
         await msg.reply_text("When replying, add only button lines after /broadcast.\n"
@@ -3837,6 +3849,8 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     users = STORE.user_ids() if target != "groups" else []
     groups = STORE.chat_ids() if target != "users" else []
+    if dummy:
+        users, groups = [update.effective_user.id], []
     ids = users + groups
     if not ids:
         await msg.reply_text("No recipients saved yet.")
@@ -3873,7 +3887,7 @@ async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await edit_any(q.message, text, reply_markup=kb)
         else:
             bc_wait[uid] = action
-            await q.message.reply_text("Send the button name and link:\n\nJoin channel - t.me/yourchannel")
+            await q.message.reply_text("Send a link or @username:\n@yourchannel\n\nTo choose the button name:\nJoin channel - @yourchannel")
         return
     job = pending_bc.pop(uid, None)
     await q.answer()
@@ -10261,7 +10275,7 @@ def main():
     app.add_handler(CallbackQueryHandler(duel_cb, pattern=r"^duel:accept$"))
     app.add_handler(CallbackQueryHandler(duel_toss_cb, pattern=r"^duel:toss:[HT]$"))
     app.add_handler(CallbackQueryHandler(duel_opt_cb, pattern=r"^duel:opt:(bat|bowl)$"))
-    app.add_handler(CommandHandler("broadcast", broadcast))
+    app.add_handler(CommandHandler(["broadcast", "dummybroadcast"], broadcast))
     app.add_handler(CallbackQueryHandler(jn_cb, pattern=r"^jn:(yes|no):\d+$"))
     app.add_handler(CallbackQueryHandler(bc_cb, pattern=r"^bc:(yes|no|row|same|clear)$"))
     app.add_handler(CommandHandler("joingame", joingame, filters=grp))
