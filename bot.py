@@ -171,6 +171,7 @@ ALIASES.update({
     "bothbatter": "both_batter", "bothbatters": "both_batter", "bothready": "both_batter",
     # toss-call picture (the Heads / Tails message in team and tournament matches): /addfile toss
     # default picture for /squad when a team has no logo: /addfile squad
+    "teams": "teams_card", "teamscard": "teams_card",
     "squad": "squad_default", "squaddefault": "squad_default",
     "toss": "toss_call", "tosscall": "toss_call", "tosstime": "toss_call",
 })
@@ -181,7 +182,7 @@ KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, gro
             "aucbid, aucsold, aucunsold, auctrophy, auclobby, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
-            "both_batter, toss, squad, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
+            "both_batter, toss, squad, teams, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
 MEDIA = STORE.load_json("media", {})  # {"run_4": ["video:<file_id>", "photo:<file_id>"], ...}
 # older saves hold one string per key; every key now holds a list of files
 MEDIA = {k: ([v] if isinstance(v, str) else list(v)) for k, v in MEDIA.items() if v}
@@ -441,21 +442,26 @@ def win_forecast(g):
 
 
 def win_predictor_block(g) -> str:
-    """Win predictor section of the end-of-over post ('' in Test mode: it needs a fixed number of overs)."""
+    """Win predictor line of the end-of-over post ('' in Test mode: it needs a fixed number of overs)."""
     if g.test:
         return ""
     try:
         p, proj = win_forecast(g)
         if p is None:
-            return f"\n\n🔮 <b>PROJECTED SCORE: {round(proj)}</b>"
-        pa = p if g.bat == "A" else 1 - p
-        a = round(pa * 100)
-        filled = round(pa * 10)
-        return (f"\n\n📊 <b>WIN PREDICTOR</b>\n{team_label(g, 'A')} · <b>{a}%</b>\n"
-                f"{'🟥' * filled + '🟦' * (10 - filled)}\n{team_label(g, 'B')} · <b>{100 - a}%</b>")
+            return f"\n🔮 Projected score: <b>{round(proj)}</b>"
+        a = round((p if g.bat == "A" else 1 - p) * 100)
+        return f"\n🏆 Win: {ICON['A']} <b>{a}%</b> · {ICON['B']} <b>{100 - a}%</b>"
     except Exception:
         logging.getLogger("cricket").exception("win predictor failed")
         return ""
+
+
+def over_end_text(g) -> str:
+    """Caption of the end-of-over post."""
+    ov_txt, ov_runs = over_line(g)
+    return (f"🔔 <b>OVER {g.balls // 6}</b> · {team_label(g, g.bat)}\n"
+            f"🎯 {ov_txt}  =  <b>{ov_runs}</b>\n"
+            f"📊 {score_line(g)}\n📈 {rate_line(g)}{chase_line(g)}" + win_predictor_block(g))
 
 
 # ---- scorecard image + scorecard text in ONE message ----
@@ -4487,6 +4493,7 @@ async def start_game(ctx, g: Game):
     arena_text = (f"<b>『 🏟 SOLO ARENA: LIVE 』</b>\n{LINE}\n📋 <b>Order:</b>\n{order}\n\n"
                   f"🏏 Striker: {nm(striker(g))}\n🎯 Bowler: {nm(g.players[g.bowler_id])}")
     await send_solo_arena(ctx, g, arena_text)
+    await solo_new_batter(ctx, g)  # opening batter
     await call_bowl(ctx, g)
 
 
@@ -4521,11 +4528,25 @@ async def call_bowl(ctx, g: Game):
     dm_url = f"https://t.me/{ctx.bot.username}"  # no start param: just opens the DM
     try:
         ai_bowls = g.ai and bowler.uid == g.ai_uid
-        await say_media_tmp(ctx, g.chat_id, "bowling_call",
-                  f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n🔥 {big_nm(bowler)}\n"
-                  f"{ball_label(g)}\n" + ("Bowling..." if ai_bowls else "Send your delivery in DM"),
-                  None if ai_bowls else Markup([[Btn("🎯 Deliver Bowl", url=dm_url)]]),
-                  tag="bowl")
+        # New Bowler card: every over in 1v1 / vsbot, every new spell in solo
+        spell_key = (bowler.uid, bowler.balls_bowled // 6 if g.duel
+                     else bowler.balls_bowled - g.spell_balls)
+        if g.__dict__.get("announced_bowler") != spell_key:
+            g.__dict__["announced_bowler"] = spell_key
+            over = str(bowler.balls_bowled // 6 + 1) if g.duel else ""
+            m = await say_media_tmp(
+                ctx, g.chat_id, "new_bowler",
+                new_bowler_text(bowler.uid, bowler.name, over, call="bowling now..." if ai_bowls
+                                else "you're up! Check your DM to bowl."),
+                None if ai_bowls else new_bowler_kb(ctx), tag="bowl")
+            if m is not None:
+                CALL_MSG[g.chat_id] = m.message_id
+        else:
+            await say_media_tmp(ctx, g.chat_id, "bowling_call",
+                      f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n🔥 {big_nm(bowler)}\n"
+                      f"{ball_label(g)}\n" + ("Bowling..." if ai_bowls else "Send your delivery in DM"),
+                      None if ai_bowls else Markup([[Btn("🎯 Deliver Bowl", url=dm_url)]]),
+                      tag="bowl")
     except Exception:  # e.g. a flood limit: still start the timer below so the match can't freeze
         logging.getLogger("cricket").exception("could not post the bowling call in %s", g.chat_id)
     try:
@@ -7354,6 +7375,9 @@ async def send_teams_card(ctx, g: "TeamGame"):
     """/teams: the Matrix Cricket Bot banner (real team names on the shields in a tournament match) with both
     squads as its caption. Whatever does not fit the 1024-character caption follows as a normal message."""
     blocks = teams_blocks(g)
+    if MEDIA.get("teams_card"):  # picture / GIF / video added with /addfile teams
+        await say_card(ctx, g.chat_id, "teams_card", "\n\n".join(blocks))
+        return
     vis = lambda x: len(html.unescape(re.sub(r"<[^>]+>", "", x)))
     try:
         import graphics as teams_banner
@@ -7962,7 +7986,7 @@ async def prompt_bowl(ctx, g: TeamGame):
               f"<i>(The last over's bowler can't bowl again.)</i>{lst}")
 
 
-def new_bowler_text(uid: int, name: str, over: str) -> str:
+def new_bowler_text(uid: int, name: str, over: str = "", call: str = "you're up! Check your DM to bowl.") -> str:
     """'New Bowler' message: jersey, over and a one-line career bowling summary."""
     try:
         r = STORE.get_stats(uid) or {}
@@ -7974,9 +7998,13 @@ def new_bowler_text(uid: int, name: str, over: str) -> str:
     jersey = jersey_of(uid)
     tag = f"#{jersey} " if jersey is not None else ""
     return (f"⚾ <b>{tag}{html.escape(name)} · NEW BOWLER!</b>\n"
-            f"🔢 Over - <b>{over}</b>\n\n"
+            + (f"🔢 Over - <b>{over}</b>\n" if over else "") + "\n" +
             f"🎖 <b>{wkts}</b> Wkts | <b>{eco}</b> Eco | <b>{hats}</b> Hat-trick{'' if hats == 1 else 's'}\n"
-            f"👉 {link(uid, name)}, you're up! Check your DM to bowl.")
+            f"👉 {link(uid, name)}, {call}")
+
+
+def new_bowler_kb(ctx):
+    return Markup([[Btn("🎯 Bowl Delivery", url=f"https://t.me/{ctx.bot.username}")]])
 
 
 async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -7989,7 +8017,7 @@ async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(error, parse_mode=HTML)
         return
     uid, name = target or (u.id, u.full_name)
-    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"))
+    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"), new_bowler_kb(ctx))
 
 
 async def testnewbatter_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -8010,8 +8038,12 @@ async def assign_bowler(ctx, g: TeamGame, uid: int):
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
     await sweep(ctx, g.chat_id)  # the captain's "choose the bowler" call is answered
     g.bowler = uid
-    await say_media_tmp(ctx, g.chat_id, "new_bowler",
-                        new_bowler_text(uid, g.players[uid].name, ov_tag(g)))
+    m = await say_media_tmp(ctx, g.chat_id, "new_bowler",
+                            new_bowler_text(uid, g.players[uid].name, ov_tag(g)),
+                            new_bowler_kb(ctx))
+    if m is not None:
+        CALL_MSG[g.chat_id] = m.message_id  # stands in for the bowling call ('Return to GC' opens it)
+        g.__dict__["skip_call"] = uid
     await advance(ctx, g)
 
 
@@ -8025,12 +8057,13 @@ async def call_tbowl(ctx, g: TeamGame):
     t_schedule(ctx, g)
     bowler, bat = g.players[g.bowler], g.players[g.striker]
     ball = g.balls % 6 + 1
-    await say_media_tmp(ctx, g.chat_id, "bowling_call",
-                    f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
-                    f"<blockquote>⚾ {big_nm(bowler)}\nto {big_nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
-                    + ((" · 🔥 <b>POWER BALL</b> (bowl 1–6)" if test_power_ball(bat) else " · bowl 1–3") if g.test else "")
-                    + f"</blockquote>📩 <i>Send your delivery in DM</i>",
-                    Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
+    if g.__dict__.pop("skip_call", None) != bowler.uid:  # the New Bowler message already made this call
+        await say_media_tmp(ctx, g.chat_id, "bowling_call",
+                        f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
+                        f"<blockquote>⚾ {big_nm(bowler)}\nto {big_nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
+                        + ((" · 🔥 <b>POWER BALL</b> (bowl 1–6)" if test_power_ball(bat) else " · bowl 1–3") if g.test else "")
+                        + f"</blockquote>📩 <i>Send your delivery in DM</i>",
+                        Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     await dm_ready(ctx, bowler.uid,
                    f"📊 <b>LIVE MATCH</b>\n{where}\n"
@@ -8254,13 +8287,7 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         await end_innings(ctx, g)
         return
     if over_done:
-        ov_txt, ov_runs = over_line(g)
-        chase = chase_line(g)
-        await _over_end_post(ctx, g, f"🔔 <b>END OF OVER {g.balls // 6}</b>  ·  {team_label(g, g.bat)}\n{LINE}\n"
-                                     f"🎯 {ov_txt}  =  <b>{ov_runs}</b> run{'s' if ov_runs != 1 else ''}\n"
-                                     f"<i>“{over_quote(ov_runs)}”</i>\n\n"
-                                     f"<blockquote>📊 {score_line(g)}\n📈 {rate_line(g)}{chase}</blockquote>"
-                                     + win_predictor_block(g))
+        await _over_end_post(ctx, g, over_end_text(g))
         if g.real and await real_rain_check(ctx, g):  # rain stopped play: a timer brings the match back
             return
     await advance(ctx, g)
@@ -9440,6 +9467,7 @@ async def duel_begin(ctx, g: Game, choice: str):
               f"🏏 Batting: {nm(first)}\n🎯 Bowling: {nm(second)} (send your numbers in DM)\n\n"
               f"Format: bat until you get out. The winner is decided by runs "
               f"(then wickets if the runs are level).")
+    await solo_new_batter(ctx, g)  # opening batter
     await call_bowl(ctx, g)
 
 
@@ -10055,8 +10083,8 @@ def _worm_png(g):
         raw = unicodedata.normalize("NFKC", names.get(side) or f"Team {side}")
         return "".join(c for c in raw if ord(c) < 0x2000).strip()[:18] or f"Team {side}"
 
-    fig, (ax, bx) = plt.subplots(2, 1, figsize=(7.2, 7.4), dpi=170, sharex=True,
-                                 gridspec_kw={"height_ratios": [2.3, 1], "hspace": 0.16})
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(9.6, 5.4), dpi=150,  # 16:9
+                                 gridspec_kw={"width_ratios": [1.8, 1], "wspace": 0.14})
     fig.patch.set_facecolor(bg)
     if test:  # no fixed overs: the x-axis fits the longest innings
         ov = max([1] + [(len(d["pts"]) + 4) // 6 for d in w.values()])
@@ -10092,7 +10120,9 @@ def _worm_png(g):
     ymax = (int(top * 1.15) // 10 + 1) * 10
     ax.set_xlim(0, ov); ax.set_ylim(low, ymax); bx.set_ylim(0, best_over * 1.2)
     step = 1 if ov <= 12 else 5 if ov > 24 else 2
-    bx.set_xticks(range(0, ov + 1, step))
+    ax.set_xticks(range(0, ov + 1, step))
+    bx.set_xlim(0, ov)
+    bx.set_xticks([k + 0.5 for k in range(0, ov, step)], [str(k + 1) for k in range(0, ov, step)])
     for axis in (ax, bx):
         axis.set_facecolor(panel)
         axis.tick_params(colors=dim, labelsize=9, length=0)
@@ -10109,12 +10139,13 @@ def _worm_png(g):
     if len(w) == 2 and g.target and not test:  # chase: show the target line
         ax.axhline(g.target, color="#facc15", lw=1.4, ls=(0, (5, 4)), zorder=2)
         ax.text(0.15, g.target, f"TARGET {g.target}", color="#facc15", fontsize=8.5, fontweight="bold", va="bottom")
-    fig.text(0.07, 0.965, "MATCH GRAPH", color=fg, fontsize=19, fontweight="bold", va="top")
-    fig.text(0.07, 0.922, "Score worm  •  white dot = wicket", color=dim, fontsize=10, va="top")
-    ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.0), ncol=2, frameon=False, fontsize=11, labelcolor=fg)
-    bx.set_title("RUNS PER OVER", loc="left", color=dim, fontsize=9, fontweight="bold", pad=6)
-    bx.set_xlabel("overs", color=dim, fontsize=9)
-    fig.subplots_adjust(left=0.09, right=0.96, bottom=0.07, top=0.83)
+    fig.text(0.05, 0.955, "MATCH GRAPH", color=fg, fontsize=19, fontweight="bold", va="top")
+    fig.text(0.97, 0.945, "white dot = wicket", color=dim, fontsize=11, va="top", ha="right")
+    ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.0), ncol=2, frameon=False, fontsize=12, labelcolor=fg)
+    bx.set_title("RUNS PER OVER", loc="left", color=dim, fontsize=11, fontweight="bold", pad=10)
+    for axis in (ax, bx):
+        axis.set_xlabel("overs", color=dim, fontsize=10)
+    fig.subplots_adjust(left=0.06, right=0.97, bottom=0.11, top=0.76 if len(order) > 2 else 0.80)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg)
     plt.close(fig)
@@ -10173,7 +10204,7 @@ async def graph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def testgraph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/testgraph [overs] - owner only: draws a sample worm graph from made-up data (no live match needed)."""
+    """/testgraph [overs] - owner only: the real end-of-over post (graph + caption) built from made-up data."""
     if not owner_ok(update, strict=True):
         return
     msg = update.message
@@ -10181,40 +10212,28 @@ async def testgraph_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ov = max(2, min(50, int(ctx.args[0]))) if ctx.args else 10
     except ValueError:
         ov = 10
+    g = TeamGame(msg.chat_id, host_id=update.effective_user.id, host_name="Test")
+    g.teams = {"A": list(range(1, 12)), "B": list(range(12, 23))}
+    g.overs, g.innings, g.bat = ov, 2, "B"
 
     def fake(team, balls, bias):
-        pts, wk = [0], []
+        pts, wk, log = [0], [], []
         for i in range(balls):
-            wicket = random.random() < 0.07
-            pts.append(pts[-1] + (0 if wicket else random.choices([0, 1, 2, 3, 4, 6], bias)[0]))
+            wicket = len(wk) < 9 and random.random() < 0.07
+            run = 0 if wicket else random.choices([0, 1, 2, 3, 4, 6], bias)[0]
+            pts.append(pts[-1] + run)
             if wicket:
                 wk.append(i + 1)
-        return {"team": team, "pts": pts, "wk": wk[:9]}
+            log.append({"i": 2, "ov": f"{i // 6}.{i % 6 + 1}", "k": "W" if wicket else run})
+        return {"team": team, "pts": pts, "wk": wk}, log
 
-    class _Sample:
-        pass
-
-    g = _Sample()
-    g.overs = ov
-    g.worm = {1: fake("A", ov * 6, [20, 30, 12, 3, 22, 13]), 2: fake("B", int(ov * 6 * 0.8), [22, 28, 12, 3, 22, 13])}
-    g.target = g.worm[1]["pts"][-1] + 1
-    try:
-        import asyncio
-        buf = await asyncio.to_thread(_worm_png, g)
-    except ImportError:
-        await msg.reply_text("📈 matplotlib is missing on the server: <code>pip install matplotlib</code>", parse_mode=HTML)
-        return
-    except Exception as e:
-        logging.getLogger("cricket").exception("testgraph failed")
-        await msg.reply_text(f"📈 Graph failed: <code>{html.escape(str(e))}</code>", parse_mode=HTML)
-        return
-    lines = []
-    for inn in (1, 2):
-        d = g.worm[inn]
-        b = len(d["pts"]) - 1
-        lines.append(f"{tname(d['team'])} · <b>{d['pts'][-1]}/{len(d['wk'])}</b> ({b // 6}.{b % 6} ov)")
-    await msg.reply_photo(buf, caption=f"📈 <b>WORM GRAPH</b> · sample\n{LINE}\n" + "\n".join(lines)
-                          + "\n<i>Made-up data, just to test the graph.</i>", parse_mode=HTML)
+    first, _ = fake("A", ov * 6, [20, 30, 12, 3, 22, 13])
+    second, g.log = fake("B", max(1, int(ov * 0.8)) * 6, [22, 28, 12, 3, 22, 13])
+    g.worm = {1: first, 2: second}
+    g.balls, g.score, g.wkts = len(second["pts"]) - 1, second["pts"][-1], len(second["wk"])
+    g.target = first["pts"][-1] + 1
+    g.first = {"score": first["pts"][-1], "balls": ov * 6}
+    await _over_end_post(ctx, g, over_end_text(g) + "\n<i>Test data</i>")
 
 
 async def testscore_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
