@@ -191,6 +191,7 @@ known_users = set(STORE.user_ids())
 known_chats = set(STORE.chat_ids())
 known_unames = STORE.unames()
 pending_bc = {}  # owner id -> (recipient ids, payload)
+bc_wait = {}     # owner id -> "row" / "same": the next DM text is a button for the pending broadcast
 LINE = "━━━━━━━━━━━━━━"
 
 COMMENT = {
@@ -496,9 +497,9 @@ async def say_card(ctx, chat_id, key, text, markup=None):
     return await say_long(ctx, chat_id, rest, markup)
 
 
-def new_batter_text(p, over: str = "") -> str:
-    """'New Batter' message, laid out like the New Bowler one. Solo games pass no over."""
-    over_line_ = f"🔢 Over - <b>{over}</b>\n" if over else ""
+def new_batter_text(p, overs_left: str = "") -> str:
+    """'New Batter' message, laid out like the New Bowler one. Solo and Test games pass no overs left."""
+    over_line_ = f"🔢 Overs Left - <b>{overs_left}</b>\n" if overs_left else ""
     jersey = jersey_of(p.uid)
     tag = f"#{jersey} " if jersey is not None else ""
     return (f"🏏 <b>{tag}{html.escape(p.name)} · NEW BATTER!</b>\n"
@@ -3720,7 +3721,92 @@ BC_USAGE = ("📣 <b>Broadcast</b>\n\n"
             "<code>/broadcast</code> - everyone\n"
             "<code>/broadcast users</code> - DM users only\n"
             "<code>/broadcast groups</code> - groups only\n\n"
-            "Or send plain text: <code>/broadcast groups Hello everyone!</code>")
+            "Or send plain text: <code>/broadcast groups Hello everyone!</code>\n\n"
+            "<b>Buttons:</b> tap <b>➕ Add button</b> on the confirmation, then send "
+            "<code>Name - link</code>.")
+
+BC_BUTTON = re.compile(r"\[([^\[\]\n]+)\|\s*((?:https?://|tg://|t\.me/)[^\s\[\]]+)\s*\]")
+
+
+def bc_split_buttons(text: str):
+    """Take the lines made only of [Label | link] out of `text` -> (remaining text, keyboard or None)."""
+    body, rows = [], []
+    for line in text.split("\n"):
+        found = BC_BUTTON.findall(line)
+        if found and not BC_BUTTON.sub("", line).strip():
+            rows.append([InlineKeyboardButton(label.strip(), url=url) for label, url in found])
+        else:
+            body.append(line)
+    return "\n".join(body).strip(), Markup(rows) if rows else None
+
+
+BC_TYPED = re.compile(r"^\[?\s*(.+?)[\s|:–—-]+((?:https?://|tg://|t\.me/|@)[^\s\]]+)\s*\]?$")
+
+
+def bc_read_buttons(text: str):
+    """One 'Name - link' per line -> list of buttons, or None if any line isn't one."""
+    out = []
+    for line in filter(None, (x.strip() for x in text.split("\n"))):
+        m = BC_TYPED.match(line)
+        if not m:
+            return None
+        label, url = m.group(1).strip(" |:–—-["), m.group(2)
+        if url.startswith("@"):
+            url = "https://t.me/" + url[1:]
+        if not label:
+            return None
+        out.append(InlineKeyboardButton(label, url=url))
+    return out or None
+
+
+def bc_panel(ids, payload):
+    """Confirmation text and keyboard for the pending broadcast."""
+    groups = sum(1 for i in ids if i < 0)
+    rows = payload.get("rows") or []
+    add = [Btn("➕ Add button", callback_data="bc:row")]
+    if rows:
+        add = [Btn("➕ Below", callback_data="bc:row"), Btn("➕ Beside", callback_data="bc:same"),
+               Btn("🗑 Remove all", callback_data="bc:clear")]
+    kb = Markup([add, [Btn("✅ Send", callback_data="bc:yes"), Btn("✖️ Cancel", callback_data="bc:no")]])
+    text = (f"📣 <b>Broadcast preview</b>\nTarget: <b>{payload['target']}</b>\n"
+            f"Recipients: <b>{len(ids)}</b> (👤 {len(ids) - groups} · 💬 {groups})\n"
+            f"Buttons: <b>{sum(len(r) for r in rows)}</b>\n\nSend it now?")
+    return text, kb
+
+
+class BcWaiting(filters.MessageFilter):
+    def filter(self, message):
+        return bool(message.from_user) and message.from_user.id in bc_wait
+
+
+async def bc_button_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """The owner typed the button(s) after tapping ➕."""
+    msg, uid = update.message, update.effective_user.id
+    job = pending_bc.get(uid)
+    if not job or not has_perm(uid, "broadcast"):
+        bc_wait.pop(uid, None)
+        return
+    new = bc_read_buttons(msg.text)
+    if not new:
+        await msg.reply_text("Send it like this:\nJoin channel - t.me/yourchannel\n\nOr tap ✖️ Cancel above.")
+        return
+    ids, payload = job
+    old = payload.get("rows") or []
+    rows = [list(r) for r in old]
+    if bc_wait[uid] == "same" and rows:
+        rows[-1].extend(new)
+    else:
+        rows.extend([b] for b in new)
+    payload["rows"] = rows
+    try:
+        await bc_send(ctx.bot, msg.chat_id, payload)  # preview
+    except TelegramError as e:
+        payload["rows"] = old
+        await msg.reply_text(f"❌ That didn't work: {e}\nCheck the link and send it again.")
+        return
+    bc_wait.pop(uid, None)
+    text, kb = bc_panel(ids, payload)
+    await msg.reply_text(text, reply_markup=kb, parse_mode=HTML)
 
 
 async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3736,7 +3822,12 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     first = rest.split(maxsplit=1)[0].lower() if rest else ""
     if first in ("users", "groups", "all"):
         target, rest = first, rest[len(first):].strip()
+    rest, markup = bc_split_buttons(rest)
     src = msg.reply_to_message
+    if src and rest:  # replying: the replied message is what gets sent
+        await msg.reply_text("When replying, add only button lines after /broadcast.\n"
+                             "Format: [Label | https://link]")
+        return
     if src:
         payload = {"kind": "copy", "chat_id": src.chat_id, "msg_id": src.message_id}
     elif rest:
@@ -3750,12 +3841,18 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ids:
         await msg.reply_text("No recipients saved yet.")
         return
+    payload["rows"] = [list(r) for r in markup.inline_keyboard] if markup else []
+    payload["target"] = target
+    bc_wait.pop(update.effective_user.id, None)
+    if markup:  # show the owner exactly what will go out; a bad link fails here, not for everyone
+        try:
+            await bc_send(ctx.bot, msg.chat_id, payload)
+        except TelegramError as e:
+            await msg.reply_text(f"❌ Couldn't build the message: {e}\nCheck your button links.")
+            return
     pending_bc[update.effective_user.id] = (ids, payload)
-    kb = Markup([[Btn("✅ Send", callback_data="bc:yes"), Btn("✖️ Cancel", callback_data="bc:no")]])
-    await msg.reply_text(
-        f"📣 <b>Broadcast preview</b>\nTarget: <b>{target}</b>\n"
-        f"Recipients: <b>{len(ids)}</b> (👤 {len(users)} · 💬 {len(groups)})\n\nSend it now?",
-        reply_markup=kb, parse_mode=HTML)
+    text, kb = bc_panel(ids, payload)
+    await msg.reply_text(text, reply_markup=kb, parse_mode=HTML)
 
 
 async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3763,7 +3860,22 @@ async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_perm(q.from_user.id, "broadcast"):
         await q.answer("You don't have broadcast access.", show_alert=True)
         return
-    job = pending_bc.pop(q.from_user.id, None)
+    uid, action = q.from_user.id, q.data.split(":")[1]
+    bc_wait.pop(uid, None)
+    if action in ("row", "same", "clear"):
+        await q.answer()
+        job = pending_bc.get(uid)
+        if not job:
+            await edit_any(q.message, "⌛ Nothing pending. Use /broadcast again.")
+        elif action == "clear":
+            job[1]["rows"] = []
+            text, kb = bc_panel(*job)
+            await edit_any(q.message, text, reply_markup=kb)
+        else:
+            bc_wait[uid] = action
+            await q.message.reply_text("Send the button name and link:\n\nJoin channel - t.me/yourchannel")
+        return
+    job = pending_bc.pop(uid, None)
     await q.answer()
     if q.data == "bc:no":
         await edit_any(q.message, "❌ Broadcast cancelled.")
@@ -3776,15 +3888,21 @@ async def bc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.application.create_task(run_broadcast(ctx, q.from_user.id, ids, payload))
 
 
+async def bc_send(bot, cid, payload):
+    """Send one broadcast message, with its buttons if it has any."""
+    markup = Markup(payload["rows"]) if payload.get("rows") else None
+    if payload["kind"] == "copy":
+        await bot.copy_message(cid, payload["chat_id"], payload["msg_id"], reply_markup=markup)
+    else:
+        await bot.send_message(cid, payload["text"], reply_markup=markup)
+
+
 async def run_broadcast(ctx, owner_id, ids, payload):
     ok = failed = removed = 0
     for cid in ids:
         for _ in range(2):  # one retry after a flood-wait
             try:
-                if payload["kind"] == "copy":
-                    await ctx.bot.copy_message(cid, payload["chat_id"], payload["msg_id"])
-                else:
-                    await ctx.bot.send_message(cid, payload["text"])
+                await bc_send(ctx.bot, cid, payload)
                 ok += 1
                 break
             except RetryAfter as e:
@@ -5569,6 +5687,14 @@ def bs_balls(g, p) -> int:
 
 def ov_tag(g) -> str:
     return str(g.balls // 6 + 1) if g.test else f"{g.balls // 6 + 1}/{g.overs}"
+
+
+def overs_left_tag(g) -> str:
+    """Overs still to be bowled in this innings, as overs.balls ('' in Test mode: no over limit)."""
+    if g.test:
+        return ""
+    left = max(g.overs * 6 - g.balls, 0)
+    return f"{left // 6}.{left % 6}"
 
 
 def test_total(g, side: str, live: bool = True) -> int:
@@ -7729,7 +7855,7 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
     who, side = batter_tag(g.players[uid]), team_label(g, g.bat)
     stats = "\n" + batter_stats_line(uid)
     if role == "NEW BATTER":
-        await say_media(ctx, g.chat_id, "new_batter", new_batter_text(g.players[uid], ov_tag(g)))
+        await say_media(ctx, g.chat_id, "new_batter", new_batter_text(g.players[uid], overs_left_tag(g)))
     elif role == "STRIKER":
         await say_media(ctx, g.chat_id, "striker_locked",
                         f"🔒 <b>STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(STRIKER_QUOTES))}"
@@ -7818,7 +7944,7 @@ async def testnewbatter_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(error, parse_mode=HTML)
         return
     uid, name = target or (u.id, u.full_name)
-    text = new_batter_text(Player(uid=uid, name=name), "9/10")
+    text = new_batter_text(Player(uid=uid, name=name), "1.3")
     await say_media(ctx, update.effective_chat.id, "new_batter", text)
 
 
@@ -10073,6 +10199,8 @@ def main():
     app.add_handler(CommandHandler("unlockbot", unlockbot_cmd))
     app.add_handler(TypeHandler(Update, ban_gate), group=-2)  # banned users are stopped before anything else
     app.add_handler(TypeHandler(Update, track), group=-1)
+    app.add_handler(MessageHandler(  # first in group 0, so a typed broadcast button isn't taken by anything else
+        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & BcWaiting(), bc_button_text))
     app.add_handler(CommandHandler("ban", ban_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
     app.add_handler(CommandHandler("banlist", banlist_cmd))
@@ -10135,7 +10263,7 @@ def main():
     app.add_handler(CallbackQueryHandler(duel_opt_cb, pattern=r"^duel:opt:(bat|bowl)$"))
     app.add_handler(CommandHandler("broadcast", broadcast))
     app.add_handler(CallbackQueryHandler(jn_cb, pattern=r"^jn:(yes|no):\d+$"))
-    app.add_handler(CallbackQueryHandler(bc_cb, pattern=r"^bc:(yes|no)$"))
+    app.add_handler(CallbackQueryHandler(bc_cb, pattern=r"^bc:(yes|no|row|same|clear)$"))
     app.add_handler(CommandHandler("joingame", joingame, filters=grp))
     app.add_handler(CommandHandler("forcestart", forcestart, filters=grp))
     app.add_handler(CommandHandler("endgame", endgame, filters=grp))
