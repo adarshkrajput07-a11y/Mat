@@ -457,11 +457,21 @@ def win_predictor_block(g) -> str:
 
 
 def over_end_text(g) -> str:
-    """Caption of the end-of-over post."""
+    """Caption of the end-of-over post: header, this over, match situation, commentary quote."""
     ov_txt, ov_runs = over_line(g)
-    return (f"🔔 <b>OVER {g.balls // 6}</b> · {team_label(g, g.bat)}\n"
-            f"🎯 {ov_txt}  =  <b>{ov_runs}</b>\n"
-            f"📊 {score_line(g)}\n📈 {rate_line(g)}{chase_line(g)}" + win_predictor_block(g))
+    balls = ov_txt.split(" · ")
+    wkts = balls.count("W")
+    total = f"<b>{ov_runs}</b> run{'' if ov_runs == 1 else 's'}"
+    if wkts:
+        total += f" · <b>{wkts}</b> wicket{'' if wkts == 1 else 's'}"
+    quote = over_quote(ov_runs)
+    return (f"🔔 <b>END OF OVER {g.balls // 6}</b>\n"
+            f"{team_label(g, g.bat)}\n{LINE}\n"
+            f"<blockquote>🎯 <b>{'  |  '.join(balls)}</b>\n"
+            f"💥 {total}</blockquote>\n"
+            f"<blockquote>📊 <b>SCORE</b>  {score_line(g)}\n"
+            f"📈 {rate_line(g)}{chase_line(g)}{win_predictor_block(g)}</blockquote>\n"
+            f"<blockquote>🎙 <i>“{quote}”</i></blockquote>")
 
 
 # ---- scorecard image + scorecard text in ONE message ----
