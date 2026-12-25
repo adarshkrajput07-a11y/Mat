@@ -348,13 +348,13 @@ def batter_stats_line(uid: int) -> str:
         r = {}
     runs, balls, fifties, hundreds = (int(r.get(k) or 0) for k in ("runs", "balls", "fifties", "hundreds"))
     sr = f"{runs * 100 / balls:.2f}" if balls else "—"
-    return f"\n\n🎖 <b>{runs:,}</b> Runs | <b>{sr}</b> SR | <b>{fifties}/{hundreds}</b> 50s/100s"
+    return f"\n🎖 <b>{runs:,}</b> Runs | <b>{sr}</b> SR | <b>{fifties}/{hundreds}</b> 50s/100s"
 
 
 async def solo_new_batter(ctx, g):
     """Solo / 1v1: announce the batter who just came in (a special post when a bot owner bats)."""
     p = striker(g)
-    await say_media(ctx, g.chat_id, "new_batter", new_batter_text(batter_tag(p)) + batter_stats_line(p.uid))
+    await say_media(ctx, g.chat_id, "new_batter", new_batter_text(p))
 
 
 # ---- partnerships (team matches): 30 / 50 / 100 / 150 / 200 runs ----
@@ -496,9 +496,15 @@ async def say_card(ctx, chat_id, key, text, markup=None):
     return await say_long(ctx, chat_id, rest, markup)
 
 
-def new_batter_text(who: str) -> str:
-    return (f"🟢 <b>NEW BATTER IN!</b>\n{quote_block(random.choice(NEWBAT_QUOTES))}"
-            f"{who} ne crease par guard le liya. Khel jaari hai!")
+def new_batter_text(p, over: str = "") -> str:
+    """'New Batter' message, laid out like the New Bowler one. Solo games pass no over."""
+    over_line_ = f"🔢 Over - <b>{over}</b>\n" if over else ""
+    jersey = jersey_of(p.uid)
+    tag = f"#{jersey} " if jersey is not None else ""
+    return (f"🏏 <b>{tag}{html.escape(p.name)} · NEW BATTER!</b>\n"
+            f"{over_line_}"
+            f"{batter_stats_line(p.uid)}\n"
+            f"👉 {nm(p)}, you're up! Get ready to bat.")
 
 
 def _sym(k):
@@ -7721,11 +7727,9 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
     g.players[uid].batted = True
     g.players[uid].ov_zeros = 0
     who, side = batter_tag(g.players[uid]), team_label(g, g.bat)
-    stats = batter_stats_line(uid)
+    stats = "\n" + batter_stats_line(uid)
     if role == "NEW BATTER":
-        text = (f"🟢 <b>{role} IN!</b>\n{quote_block(random.choice(NEWBAT_QUOTES))}"
-                f"{who} takes guard at the crease.")
-        await say_media(ctx, g.chat_id, "new_batter", text + stats)
+        await say_media(ctx, g.chat_id, "new_batter", new_batter_text(g.players[uid], ov_tag(g)))
     elif role == "STRIKER":
         await say_media(ctx, g.chat_id, "striker_locked",
                         f"🔒 <b>STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(STRIKER_QUOTES))}"
@@ -7814,7 +7818,7 @@ async def testnewbatter_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(error, parse_mode=HTML)
         return
     uid, name = target or (u.id, u.full_name)
-    text = new_batter_text(batter_tag(Player(uid=uid, name=name))) + batter_stats_line(uid)
+    text = new_batter_text(Player(uid=uid, name=name), "9/10")
     await say_media(ctx, update.effective_chat.id, "new_batter", text)
 
 
