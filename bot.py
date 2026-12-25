@@ -133,6 +133,7 @@ ALIASES.update({
     "bowling": "bowling_call", "bowlingcall": "bowling_call",
     "facetheball": "face_ball", "faceball": "face_ball",
     "newbatter": "new_batter", "newbatterin": "new_batter",
+    "newbowler": "new_bowler", "newbowlerin": "new_bowler",
     "scorecard": "scorecard", "potm": "potm", "playerofthematch": "potm",
     # owner batting (/addfile ownerbat ...) and partnership milestones (/addfile partnership ...)
     "ownerbat": "owner_bat", "ownerbatting": "owner_bat", "ownerbatter": "owner_bat",
@@ -175,7 +176,7 @@ ALIASES.update({
 })
 MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
 KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, welcome_member, "
-            "lobby, arena, bowling, facetheball, newbatter, scorecard, potm, usercard, "
+            "lobby, arena, bowling, facetheball, newbatter, newbowler, scorecard, potm, usercard, "
             "1v1, 2v2, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
             "aucbid, aucsold, aucunsold, auctrophy, auclobby, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
@@ -7749,12 +7750,53 @@ async def prompt_bowl(ctx, g: TeamGame):
               f"<i>(The last over's bowler can't bowl again.)</i>{lst}")
 
 
+def new_bowler_text(uid: int, name: str, over: str) -> str:
+    """'New Bowler' message: the over and the bowler's career bowling figures."""
+    try:
+        r = STORE.get_stats(uid) or {}
+    except Exception as e:
+        print("[store] could not read stats:", e)
+        r = {}
+    balls, wkts, runs = (int(r.get(k) or 0) for k in ("bowl_balls", "wkts", "conceded"))
+    eco = f"{runs * 6 / balls:.2f}" if balls else "—"
+    avg = f"{runs / wkts:.2f}" if wkts else "—"
+    sr = f"{balls / wkts:.1f}" if wkts else "—"
+    best = f"{r['best_w']}/{r.get('best_r') or 0}" if r.get("best_w") else "—"
+    return (f"<b>『 ⚾ NEW BOWLER 』</b>\n{LINE}\n"
+            f"👤 {link(uid, name)}\n"
+            f"🔢 Over - <b>{over}</b>\n\n"
+            f"📊 <b>CAREER BOWLING</b>\n"
+            f"<blockquote>🎮 Matches: <b>{int(r.get('matches') or 0)}</b>\n"
+            f"⏱ Overs: <b>{balls // 6}.{balls % 6}</b>\n"
+            f"🏃 Runs Conceded: <b>{runs}</b>\n"
+            f"🎯 Wickets: <b>{wkts}</b>\n"
+            f"🏆 Best: <b>{best}</b>\n"
+            f"📉 Economy: <b>{eco}</b>\n"
+            f"⚖️ Average: <b>{avg}</b>\n"
+            f"⚡ Strike Rate: <b>{sr}</b>\n"
+            f"🎩 Hat-tricks: <b>{int(r.get('hattricks') or 0)}</b>\n"
+            f"🟣 Purple Caps: <b>{int(r.get('purple') or 0)}</b></blockquote>")
+
+
+async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/testnewbowler @username - preview the New Bowler message (owners / sudo only)."""
+    msg, u = update.message, update.effective_user
+    if not u or not _is_staff(u.id):
+        return
+    target, error = find_target(msg, ctx.args)
+    if error:
+        await msg.reply_text(error, parse_mode=HTML)
+        return
+    uid, name = target or (u.id, u.full_name)
+    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"))
+
+
 async def assign_bowler(ctx, g: TeamGame, uid: int):
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
     await sweep(ctx, g.chat_id)  # the captain's "choose the bowler" call is answered
     g.bowler = uid
-    await say_tmp(ctx, g.chat_id, f"⚾ {nm(g.players[uid])} will bowl "
-                              f"<b>over {ov_tag(g)}</b>.")
+    await say_media_tmp(ctx, g.chat_id, "new_bowler",
+                        new_bowler_text(uid, g.players[uid].name, ov_tag(g)))
     await advance(ctx, g)
 
 
@@ -10115,6 +10157,7 @@ def main():
     app.add_handler(CommandHandler(["user_ranks", "userranks"], user_ranks_cmd))
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))
     app.add_handler(CommandHandler("testscorecard", testscorecard_cmd))
+    app.add_handler(CommandHandler("testnewbowler", testnewbowler_cmd))
     app.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
     app.add_handler(CommandHandler("gleaderboard", gleaderboard_cmd))
     app.add_handler(CommandHandler(["halloffame", "hof"], halloffame_cmd))
