@@ -724,8 +724,11 @@ def round_robin(ids):
     return rounds
 
 
-def build_matches(groups, start_no=0, stage="group"):
+def build_matches(groups, start_no=0, stage="group", legs=1):
+    """legs=2: every pair meets twice, the second leg with the two sides swapped."""
     per_group = {g: round_robin(ids) for g, ids in groups.items()}
+    if legs == 2:
+        per_group = {g: rounds + [[(b, a) for a, b in r] for r in rounds] for g, rounds in per_group.items()}
     matches, no = [], start_no
     for r in range(max((len(x) for x in per_group.values()), default=0)):
         width = max((len(rounds[r]) for rounds in per_group.values() if r < len(rounds)), default=0)
@@ -2306,14 +2309,29 @@ async def tour_cb(update, ctx):
                          quote("Every group is a round robin with its own fresh points table. Teams are spread by their "
                                "group-stage rank. The best teams of the Super stage go to the Playoffs."),
                          kb(rows))
-    elif act == "eqy":
+    elif act in ("eqy", "eqz"):  # eqy: groups chosen, eqz: once / twice chosen
         if not _group_stage_over(t):
             await q.answer("The group stage isn't over (or was already ended).", show_alert=True)
             return
+        n = int(p[3])
+        total = len(_qualifiers(t, n))
+        ng = _valid_ng(total, int(p[4]) if len(p) > 4 else 1)
+        if act == "eqy" and total > 4:  # ask before starting the Super stage
+            await q.answer()
+            sgroups = _split_super(list(range(total)), ng)
+            rows = []
+            for legs, label in ((1, "1️⃣ Once"), (2, "2️⃣ Twice")):
+                count = legs * sum(len(x) * (len(x) - 1) // 2 for x in sgroups.values())
+                rows.append([btn(f"{label} · {count} matches", f"tour:eqz:{i}:{n}:{ng}:{legs}")])
+            rows.append([btn("⬅️ Back", f"tour:esg:{i}:{n}")])
+            await B.edit_any(q.message, head(f"⚡ SUPER {total}" + (f" · {ng} GROUPS" if ng > 1 else "")) +
+                             "Should teams face each other <b>once</b> or <b>twice</b>" +
+                             (" (inside their group)?" if ng > 1 else "?"), kb(rows))
+            return
+        legs = 2 if act == "eqz" and len(p) > 5 and p[5] == "2" else 1
         await q.answer("Done ✅")
-        ng = _valid_ng(len(_qualifiers(t, int(p[3]))), int(p[4]) if len(p) > 4 else 1)
-        await B.edit_any(q.message, head("🏁 GROUP STAGE ENDED") + _qual_text(t, int(p[3]), ng))
-        await _do_qualify(ctx, t, int(p[3]), ng)
+        await B.edit_any(q.message, head("🏁 GROUP STAGE ENDED") + _qual_text(t, n, ng))
+        await _do_qualify(ctx, t, n, ng, legs)
     elif act == "x":
         if t.get("phase") != "done":
             await q.answer("Only an ended tournament can be deleted. End it first with /endtour.", show_alert=True)
@@ -6302,7 +6320,7 @@ def _valid_ng(total, ng):
     return ng if 2 <= ng <= min(4, total // 2) else 1
 
 
-async def _do_qualify(ctx, t, q, ng=1):
+async def _do_qualify(ctx, t, q, ng=1, legs=1):
     ids = _qualifiers(t, q)
     t["qual_per_group"] = q
     if len(ids) == 4:
@@ -6310,10 +6328,10 @@ async def _do_qualify(ctx, t, q, ng=1):
         return
     ng = _valid_ng(len(ids), ng)
     sgroups = _split_super(ids, ng) if ng > 1 else {"S": ids}
-    t["phase"], t["super"] = "super", {"teams": ids, "q": q}
+    t["phase"], t["super"] = "super", {"teams": ids, "q": q, "legs": legs}
     if ng > 1:
         t["super"]["groups"] = sgroups
-    t["matches"] += build_matches(sgroups, start_no=len(t["matches"]), stage="super")
+    t["matches"] += build_matches(sgroups, start_no=len(t["matches"]), stage="super", legs=legs)
     _save()
     n_new = len(t["matches"]) - sum(1 for m in t["matches"] if m.get("stage", "group") == "group")
     await _banner(ctx, t["home"], "tour_super", f"⚡ <b>{fancy('SUPER ' + str(len(ids)))}</b> · {esc(t['name'])}")
@@ -6321,12 +6339,13 @@ async def _do_qualify(ctx, t, q, ng=1):
     def lines(tids):
         return "\n".join(f"{i}. {esc(_tname(t, x))} <code>{esc(t['teams'][x]['code'])}</code>"
                          for i, x in enumerate(tids, 1))
+    times = "twice" if legs == 2 else "once"
     if ng > 1:
         body = "\n\n".join(f"⚡ <b>SUPER GROUP {g.lstrip('S')}</b>\n{lines(tids)}" for g, tids in sgroups.items())
-        what = f"everyone plays everyone in their group, each group has its own fresh points table"
+        what = f"everyone plays everyone in their group {times}, each group has its own fresh points table"
     else:
         body = lines(ids)
-        what = "everyone plays everyone once, fresh points table"
+        what = f"everyone plays everyone {times}, fresh points table"
     await B.say_long(ctx, t["home"], head(f"⚡ SUPER {len(ids)}" + (f" · {ng} GROUPS" if ng > 1 else "")) + body +
                      f"\n{B.LINE}\n📅 <b>{n_new}</b> matches ({what})\n"
                      f"👑 {B.link(t['host_id'], t['host_name'])}: schedule them in /hpanel. "
