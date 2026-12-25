@@ -333,10 +333,28 @@ def owner_bat_text(who: str, role: str = "NEW BATTER", side: str = "") -> str:
             + (f" for {side}." if side else "."))
 
 
+def batter_tag(p) -> str:
+    """Name link with the jersey number in front, for players who have set one."""
+    jersey = jersey_of(p.uid)
+    return (f"#{jersey} " if jersey is not None else "") + nm(p)
+
+
+def batter_stats_line(uid: int) -> str:
+    """One-line career batting summary."""
+    try:
+        r = STORE.get_stats(uid) or {}
+    except Exception as e:
+        print("[store] could not read stats:", e)
+        r = {}
+    runs, balls, fifties, hundreds = (int(r.get(k) or 0) for k in ("runs", "balls", "fifties", "hundreds"))
+    sr = f"{runs * 100 / balls:.2f}" if balls else "—"
+    return f"\n\n🎖 <b>{runs:,}</b> Runs | <b>{sr}</b> SR | <b>{fifties}/{hundreds}</b> 50s/100s"
+
+
 async def solo_new_batter(ctx, g):
     """Solo / 1v1: announce the batter who just came in (a special post when a bot owner bats)."""
     p = striker(g)
-    await say_media(ctx, g.chat_id, "new_batter", new_batter_text(nm(p)))
+    await say_media(ctx, g.chat_id, "new_batter", new_batter_text(batter_tag(p)) + batter_stats_line(p.uid))
 
 
 # ---- partnerships (team matches): 30 / 50 / 100 / 150 / 200 runs ----
@@ -7702,19 +7720,20 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
         g.non_striker, role = uid, ("NON-STRIKER" if opening else "NEW BATTER")
     g.players[uid].batted = True
     g.players[uid].ov_zeros = 0
-    who, side = nm(g.players[uid]), team_label(g, g.bat)
+    who, side = batter_tag(g.players[uid]), team_label(g, g.bat)
+    stats = batter_stats_line(uid)
     if role == "NEW BATTER":
         text = (f"🟢 <b>{role} IN!</b>\n{quote_block(random.choice(NEWBAT_QUOTES))}"
                 f"{who} takes guard at the crease.")
-        await say_media(ctx, g.chat_id, "new_batter", text)
+        await say_media(ctx, g.chat_id, "new_batter", text + stats)
     elif role == "STRIKER":
         await say_media(ctx, g.chat_id, "striker_locked",
                         f"🔒 <b>STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(STRIKER_QUOTES))}"
-                        f"🏏 <b>{who}</b> will face the first ball for {side}.")
+                        f"🏏 <b>{who}</b> will face the first ball for {side}." + stats)
     else:
         await say_media(ctx, g.chat_id, "non_striker_locked",
                         f"🔒 <b>NON-STRIKER LOCKED!</b>\n{LINE}\n{quote_block(random.choice(NONSTRIKER_QUOTES))}"
-                        f"🏃 <b>{who}</b> will back up at the other end for {side}.")
+                        f"🏃 <b>{who}</b> will back up at the other end for {side}." + stats)
     if role == "NON-STRIKER":
         await say_media(ctx, g.chat_id, "both_batter",
                         f"✅ <b>BOTH BATTERS ARE READY!</b>\n{LINE}\n{quote_block(random.choice(READY_QUOTES))}"
@@ -7751,31 +7770,24 @@ async def prompt_bowl(ctx, g: TeamGame):
 
 
 def new_bowler_text(uid: int, name: str, over: str) -> str:
-    """'New Bowler' message: the over and the bowler's career bowling figures."""
+    """'New Bowler' message: jersey, over and a one-line career bowling summary."""
     try:
         r = STORE.get_stats(uid) or {}
     except Exception as e:
         print("[store] could not read stats:", e)
         r = {}
-    balls, wkts, runs = (int(r.get(k) or 0) for k in ("bowl_balls", "wkts", "conceded"))
+    balls, wkts, runs, hats = (int(r.get(k) or 0) for k in ("bowl_balls", "wkts", "conceded", "hattricks"))
     eco = f"{runs * 6 / balls:.2f}" if balls else "—"
-    avg = f"{runs / wkts:.2f}" if wkts else "—"
-    sr = f"{balls / wkts:.1f}" if wkts else "—"
-    best = f"{r['best_w']}/{r.get('best_r') or 0}" if r.get("best_w") else "—"
-    return (f"<b>『 ⚾ NEW BOWLER 』</b>\n{LINE}\n"
-            f"👤 {link(uid, name)}\n"
+    jersey = jersey_of(uid)
+    tag = f"#{jersey} " if jersey is not None else ""
+    return (f"⚾ <b>{tag}{html.escape(name)} · NEW BOWLER!</b>\n"
             f"🔢 Over - <b>{over}</b>\n\n"
-            f"📊 <b>CAREER BOWLING</b>\n"
-            f"<blockquote>🎮 Matches: <b>{int(r.get('matches') or 0)}</b>\n"
-            f"⏱ Overs: <b>{balls // 6}.{balls % 6}</b>\n"
-            f"🏃 Runs Conceded: <b>{runs}</b>\n"
-            f"🎯 Wickets: <b>{wkts}</b>\n"
-            f"🏆 Best: <b>{best}</b>\n"
-            f"📉 Economy: <b>{eco}</b>\n"
-            f"⚖️ Average: <b>{avg}</b>\n"
-            f"⚡ Strike Rate: <b>{sr}</b>\n"
-            f"🎩 Hat-tricks: <b>{int(r.get('hattricks') or 0)}</b>\n"
-            f"🟣 Purple Caps: <b>{int(r.get('purple') or 0)}</b></blockquote>")
+            f"🎖 <b>{wkts}</b> Wkts | <b>{eco}</b> Eco | <b>{hats}</b> Hat-trick{'' if hats == 1 else 's'}\n"
+            f"👉 {link(uid, name)}, you're up! Check your DM to bowl.")
+
+
+def new_bowler_kb(ctx):
+    return Markup([[Btn("🎯 Bowl Delivery", url=f"https://t.me/{ctx.bot.username}")]])
 
 
 async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -7788,7 +7800,22 @@ async def testnewbowler_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(error, parse_mode=HTML)
         return
     uid, name = target or (u.id, u.full_name)
-    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"))
+    await say_media(ctx, update.effective_chat.id, "new_bowler", new_bowler_text(uid, name, "9/10"),
+                    new_bowler_kb(ctx))
+
+
+async def testnewbatter_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/testnewbatter @username - preview the New Batter message (owners / sudo only)."""
+    msg, u = update.message, update.effective_user
+    if not u or not _is_staff(u.id):
+        return
+    target, error = find_target(msg, ctx.args)
+    if error:
+        await msg.reply_text(error, parse_mode=HTML)
+        return
+    uid, name = target or (u.id, u.full_name)
+    text = new_batter_text(batter_tag(Player(uid=uid, name=name))) + batter_stats_line(uid)
+    await say_media(ctx, update.effective_chat.id, "new_batter", text)
 
 
 async def assign_bowler(ctx, g: TeamGame, uid: int):
@@ -7796,7 +7823,8 @@ async def assign_bowler(ctx, g: TeamGame, uid: int):
     await sweep(ctx, g.chat_id)  # the captain's "choose the bowler" call is answered
     g.bowler = uid
     await say_media_tmp(ctx, g.chat_id, "new_bowler",
-                        new_bowler_text(uid, g.players[uid].name, ov_tag(g)))
+                        new_bowler_text(uid, g.players[uid].name, ov_tag(g)),
+                        new_bowler_kb(ctx))
     await advance(ctx, g)
 
 
@@ -10158,6 +10186,7 @@ def main():
     app.add_handler(CommandHandler("cashranking", cashranking_cmd))
     app.add_handler(CommandHandler("testscorecard", testscorecard_cmd))
     app.add_handler(CommandHandler("testnewbowler", testnewbowler_cmd))
+    app.add_handler(CommandHandler("testnewbatter", testnewbatter_cmd))
     app.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
     app.add_handler(CommandHandler("gleaderboard", gleaderboard_cmd))
     app.add_handler(CommandHandler(["halloffame", "hof"], halloffame_cmd))
