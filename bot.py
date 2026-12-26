@@ -5107,10 +5107,10 @@ async def _resolve(ctx, g: Game, shot: int):
             kind, wq = "BOWLED", rq(BOWLED_QUOTES)
         _log(g, ovs, "W", bat, bowl, kind)
         text = (f"💥 <b>WICKET!</b> {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b)\n"
-                f"<i>“{wq}”</i>\n"
+                f"<blockquote><i>“{wq}”</i></blockquote>"
                 f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
         if bat.runs == 0:  # ducks get a short post
-            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bat.balls}b)\n<i>“{rq(DUCK_SHORT)}”</i>\n"
+            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bat.balls}b)\n<blockquote><i>“{rq(DUCK_SHORT)}”</i></blockquote>"
                     f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
         await say_media(ctx, g.chat_id, "duck" if bat.runs == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
@@ -8457,25 +8457,25 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
                 kind, wq = ("GOLDEN DUCK", rq(GOLDEN_QUOTES)) if bb == 1 else ("DUCK", rq(DUCK_QUOTES))
             else:
                 kind, wq = "BOWLED", rq(BOWLED_QUOTES)
-            line = f"<b>{kind}</b> · {nm(bowl)} STRIKES!\n<i>“{wq}”</i>"
+            line = f"<b>{kind}</b> · {nm(bowl)} STRIKES!\n<blockquote><i>“{wq}”</i></blockquote>"
         elif zero_out:
             kind = "TOO MANY DOTS"
             line = (f"<b>TOO MANY ZEROS</b> · {NORMAL_MAX_ZEROS + 1} dots in a row!\n"
-                    "<i>“Dot pe dot, ab pavilion ka rasta pakdo guru!”</i>")
+                    "<blockquote><i>“Dot pe dot, ab pavilion ka rasta pakdo guru!”</i></blockquote>")
         elif lives_out:
             kind = "OUT OF LIVES"
             line = (f"<b>OUT OF LIVES</b> · {hearts(bat)} no hearts left!\n"
-                    "<i>“Dot pe dot, ab pavilion ka rasta pakdo guru!”</i>")
+                    "<blockquote><i>“Dot pe dot, ab pavilion ka rasta pakdo guru!”</i></blockquote>")
         else:
             kind = "TIMED OUT"
-            line = f"<b>TIMED OUT</b> · walked off the field!\n<i>“{rq(TIMED_QUOTES)}”</i>"
+            line = f"<b>TIMED OUT</b> · walked off the field!\n<blockquote><i>“{rq(TIMED_QUOTES)}”</i></blockquote>"
         _log(g, ovs, "W", bat, bowl, kind)
         text = (f"💥 <b>WICKET!</b> {nm(bat)} · <b>{br}</b> ({bb}b)\n"
-                + (f"<i>“{wq}”</i>\n" if kind == "BOWLED" else f"{line}\n")
+                + (f"<blockquote><i>“{wq}”</i></blockquote>" if kind == "BOWLED" else f"{line}\n")
                 + ("" if timed_out or lives_out or zero_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
                 + f"📊 {score_line(g)}")
         if kind in ("DUCK", "GOLDEN DUCK"):  # ducks get a short post
-            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bb}b)\n<i>“{rq(DUCK_SHORT)}”</i>\n"
+            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bb}b)\n<blockquote><i>“{rq(DUCK_SHORT)}”</i></blockquote>"
                     f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n📊 {score_line(g)}")
         await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
@@ -9725,16 +9725,16 @@ async def finish_duel(ctx, g: Game, forfeit_uid=None):
     rows = []
     for p in (p1, p2):
         sr = p.runs / p.balls * 100 if p.balls else 0
-        rows.append(f"🏏 {nm(p)} — <b>{p.runs}</b> runs ({p.balls}b) · 🎯 <b>{p.wickets}</b> "
-                    f"wkt{'s' if p.wickets != 1 else ''}\n   └ 4s {p.fours} · 6s {p.sixes} · SR {sr:.1f}")
+        rows.append(f"<blockquote>🏏 {nm(p)}\n<b>{p.runs}</b> runs ({p.balls}b) · 🎯 <b>{p.wickets}</b> "
+                    f"wkt{'s' if p.wickets != 1 else ''}\n4s {p.fours} · 6s {p.sixes} · SR {sr:.1f}</blockquote>")
     if forfeit_uid is not None:
         dq = DUEL_FORFEIT_QUOTES
     elif winner is None:
         dq = DUEL_TIE_QUOTES
     else:
         dq = DUEL_CLOSE_QUOTES if abs(p1.runs - p2.runs) <= 5 else DUEL_WIN_QUOTES
-    text = (f"<b>『 🏁 1V1 · FINAL RESULT 』</b>\n{LINE}\n" + "\n\n".join(rows) + f"\n{LINE}\n{result}\n"
-            f"<i>“{rq(dq)}”</i>")
+    text = (f"🏁 <b>𝟭𝗩𝟭 · 𝗙𝗜𝗡𝗔𝗟 𝗥𝗘𝗦𝗨𝗟𝗧</b>\n" + "\n".join(rows) + f"\n{result}\n"
+            f"<blockquote><i>“{rq(dq)}”</i></blockquote>")
     cleanup(ctx, g)
     sent = False
     if winner and not (g.ai and winner.uid == g.ai_uid):  # the winner's profile picture with the result as its caption
