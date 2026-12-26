@@ -4738,8 +4738,10 @@ async def call_bowl(ctx, g: Game):
                 CALL_MSG[g.chat_id] = m.message_id
         else:
             await say_media_tmp(ctx, g.chat_id, "bowling_call",
-                      f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n🔥 {big_nm(bowler)}\n"
-                      f"{ball_label(g)}\n" + ("Bowling..." if ai_bowls else "Send your delivery in DM"),
+                      f"🔥 <b>𝗧𝗛𝗘 𝗥𝗨𝗡-𝗨𝗣</b>\n"
+                      f"<blockquote>⚾ {big_nm(bowler)}\n⚔️ charging in at {big_nm(striker(g))}\n🔢 {ball_label(g)}</blockquote>\n"
+                      + ("🤖 <i>Running in to bowl...</i>" if ai_bowls
+                         else f"📩 {nm(bowler)}, send your number in the bot's DM!"),
                       None if ai_bowls else Markup([[Btn("🎯 Deliver Bowl", url=dm_url)]]),
                       tag="bowl")
     except Exception:  # e.g. a flood limit: still start the timer below so the match can't freeze
@@ -4953,8 +4955,9 @@ async def call_bat(ctx, g: Game):
     warn = HATTRICK_WARN if hattrick_ball(g, g.bowler_id) else ""
     try:
         await say_media_tmp(ctx, g.chat_id, "face_ball",
-                  f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{warn}🔥 {big_nm(bt)}\n<b>{bt.runs}[{bt.balls}]</b> · "
-                  f"{ball_label(g)}\nSend your shot (1–6) here", tag="bat")
+                  f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b> 🚨\n{warn}"
+                  f"<blockquote>🏏 {big_nm(bt)}\n📊 <b>{bt.runs}</b> ({bt.balls}) · {ball_label(g)}</blockquote>\n"
+                  f"👉 {nm(bt)}, your shot! Type <b>1–6</b> in the group 🏏", tag="bat")
     except Exception:
         logging.getLogger("cricket").exception("could not post FACE THE BALL in %s", g.chat_id)
     schedule_move(ctx, g)
@@ -5151,6 +5154,27 @@ async def _resolve(ctx, g: Game, shot: int):
     await call_bowl(ctx, g)
 
 
+def solo_table_html(ps, removed, potm, orange, purple, reward_txt) -> str:
+    """Final standings of a solo match as a real table: most runs first, then most wickets."""
+    order = sorted(ps, key=lambda p: (p.uid in removed, -p.runs, -p.wickets, p.balls))
+    rows = ""
+    for i, p in enumerate(order, 1):
+        sr = p.runs * 100 / p.balls if p.balls else 0
+        place = "⛔" if p.uid in removed else {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, str(i))
+        rows += (f"<tr><td>{place}</td><td>{html.escape(_short(p.name))}</td><td><b>{p.runs}</b></td>"
+                 f"<td>{p.balls}</td><td>{sr:.0f}</td><td>{p.fours}/{p.sixes}</td><td>{p.wickets}</td></tr>")
+    top = order[0]
+    rewards = reward_txt.strip().replace("\n", "<br>")
+    return ("<h3>🏁 Solo Final Standings</h3>"
+            "<table bordered striped><tr><th>#</th><th>Player</th><th>R</th><th>B</th><th>SR</th>"
+            f"<th>4s/6s</th><th>W</th></tr>{rows}</table>"
+            f"<p>🏆 <b>Winner:</b> {nm(top)} with <b>{top.runs}</b> runs!</p>"
+            f"<blockquote>🟠 Orange Cap: {nm(orange)} ({orange.runs})<br>"
+            f"🟣 Purple Cap: {nm(purple)} ({purple.wickets} wkts)<br>"
+            f"⭐ Player of the Match: {nm(potm)}</blockquote>"
+            f"<blockquote>🎁 <b>Rewards</b><br>{rewards}</blockquote>")
+
+
 async def finish(ctx, g: Game):
     if g.duel:
         await finish_duel(ctx, g)
@@ -5175,12 +5199,19 @@ async def finish(ctx, g: Game):
             f"🏆 <b>PLAYER OF THE MATCH</b> ➜ {nm(potm)}\n{LINE}\n"
             f"🎁 <b>REWARDS</b>\n<blockquote>{reward_txt}</blockquote>\n"
             f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
-    await send_potm(ctx, g.chat_id, potm)
     again = f"again:{g.spell}:{int(g.spam_free)}"
     cleanup(ctx, g)
-    await say_card(ctx, g.chat_id, "scorecard", text,  # scorecard image + scorecard text together
-                   Markup([[Btn("🔄 Play Again", callback_data=again),
-                            Btn("🎮 More Modes", callback_data="other")]]))
+    kb = Markup([[Btn("🔄 Play Again", callback_data=again), Btn("🎮 More Modes", callback_data="other")]])
+    try:  # table scorecard (Telegram rich message), then the Player of the Match card
+        if MEDIA.get("scorecard"):
+            await say_media(ctx, g.chat_id, "scorecard", "🏁 <b>SOLO MATCH OVER</b>")
+        await ctx.bot.do_api_request("sendRichMessage", api_kwargs={
+            "chat_id": g.chat_id, "reply_markup": kb,
+            "rich_message": {"html": solo_table_html(ps, g.removed, potm, orange, purple, reward_txt)}})
+    except Exception:  # old Bot API / request refused: the normal text scorecard
+        logging.getLogger("cricket").exception("solo table scorecard failed")
+        await say_card(ctx, g.chat_id, "scorecard", text, kb)
+    await send_potm(ctx, g.chat_id, potm)
 
 
 # =====================================================================
@@ -8198,9 +8229,9 @@ def new_bowler_text(uid: int, name: str, over: str = "", call: str = "you're up!
     eco = f"{runs * 6 / balls:.2f}" if balls else "—"
     jersey = jersey_of(uid)
     tag = f"#{jersey} " if jersey is not None else ""
-    return (f"⚾ <b>{tag}{html.escape(name)} · NEW BOWLER!</b>\n"
-            + (f"🔢 Over - <b>{over}</b>\n" if over else "") + "\n" +
-            f"🎖 <b>{wkts}</b> Wkts | <b>{eco}</b> Eco | <b>{hats}</b> Hat-trick{'' if hats == 1 else 's'}\n"
+    return (f"⚾ <b>𝗡𝗘𝗪 𝗕𝗢𝗪𝗟𝗘𝗥</b>\n"
+            f"<blockquote>🔥 <b>{tag}{html.escape(name)}</b>" + (f"\n🔢 Over <b>{over}</b>" if over else "") +
+            f"\n🎖 <b>{wkts}</b> Wkts · <b>{eco}</b> Eco · <b>{hats}</b> Hat-trick{'' if hats == 1 else 's'}</blockquote>\n"
             f"👉 {link(uid, name)}, {call}")
 
 
@@ -8260,10 +8291,10 @@ async def call_tbowl(ctx, g: TeamGame):
     ball = g.balls % 6 + 1
     if g.__dict__.pop("skip_call", None) != bowler.uid:  # the New Bowler message already made this call
         await say_media_tmp(ctx, g.chat_id, "bowling_call",
-                        f"<b>『 ⚾ BOWLING CALL 』</b>\n{LINE}\n"
-                        f"<blockquote>⚾ {big_nm(bowler)}\nto {big_nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
+                        f"🔥 <b>𝗧𝗛𝗘 𝗥𝗨𝗡-𝗨𝗣</b>\n"
+                        f"<blockquote>⚾ {big_nm(bowler)}\n⚔️ charging in at {big_nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
                         + ((" · 🔥 <b>POWER BALL</b> (bowl 1–6)" if test_power_ball(bat) else " · bowl 1–3") if g.test else "")
-                        + f"</blockquote>📩 <i>Send your delivery in DM</i>",
+                        + f"</blockquote>\n📩 {nm(bowler)}, send your number in the bot's DM!",
                         Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     await dm_ready(ctx, bowler.uid,
@@ -8306,17 +8337,18 @@ async def call_tbat(ctx, g: TeamGame):
             rule = (f"Play <b>{'1' if ht else '0'}–3</b> · 0s left this over: "
                     f"<b>{max(TEST_MAX_ZEROS - sp.ov_zeros, 0)}</b>\n🔥 Power ball in <b>{to_pow}</b>")
         await say_media_tmp(ctx, g.chat_id, "face_ball",
-                            f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{HATTRICK_WARN if ht else ''}"
-                            f"🔥 {big_nm(sp)}\n<b>{sp.inn_runs}[{sp.inn_balls}]</b> · Over {ov_tag(g)} · "
-                            f"Ball {g.balls % 6 + 1}/6\n❤️ Lives: {hearts(sp)} <b>({sp.lives})</b>\n"
-                            f"{rule}{chase_line(g)}")
+                            f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b> 🚨\n{HATTRICK_WARN if ht else ''}"
+                            f"<blockquote>🏏 {big_nm(sp)}\n📊 <b>{sp.inn_runs}</b> ({sp.inn_balls}) · Over {ov_tag(g)} · "
+                            f"Ball {g.balls % 6 + 1}/6\n❤️ Lives: {hearts(sp)} <b>({sp.lives})</b></blockquote>\n"
+                            f"👉 {nm(sp)}, your shot!\n{rule}{chase_line(g)}")
         return
     await say_media_tmp(ctx, g.chat_id, "face_ball",
-                    f"<b>『 🏏 FACE THE BALL 』</b>\n{LINE}\n{HATTRICK_WARN if ht else ''}"
-                    f"🔥 {big_nm(g.players[g.striker])}\n"
-                    f"<b>{g.players[g.striker].runs}[{g.players[g.striker].balls}]</b> · Over "
+                    f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b> 🚨\n{HATTRICK_WARN if ht else ''}"
+                    f"<blockquote>🏏 {big_nm(g.players[g.striker])}\n"
+                    f"📊 <b>{g.players[g.striker].runs}</b> ({g.players[g.striker].balls}) · Over "
                     f"{g.balls // 6 + 1}/{g.overs} · Ball {g.balls % 6 + 1}/6"
-                    f"{chase_line(g)}\nSend your shot ({'1' if ht else '0'}–6) here")
+                    f"{chase_line(g)}</blockquote>\n"
+                    f"👉 {nm(g.players[g.striker])}, your shot! Type <b>{'1' if ht else '0'}–6</b> in the group 🏏")
 
 
 async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
