@@ -658,7 +658,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
              "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group\n/halloffame · records, legends, winners</blockquote>"
-             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/today · your stats for today\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
+             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/today · your stats for today\n/teamofthemonth · best XI of the month\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
 def menu_kb(uid: int):
@@ -1835,6 +1835,7 @@ def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
         print("[store] could not save match stats:", e)
     gstats_add(chat_id, updates)
     daily_add(updates)
+    monthly_add(updates)
     return "\n".join(lines)
 
 
@@ -1873,22 +1874,139 @@ async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     left = int((datetime.datetime.combine(now.date() + datetime.timedelta(days=1),
                                           datetime.time(), _IST) - now).total_seconds())
     g = lambda k: r.get(k, 0)
-    head = (f"🌙 <b>DAILY LOG</b>\n📅 {now.day} {now:%b} · resets at midnight IST\n{LINE}\n"
-            f"👤 <b>{html.escape(user.full_name)}</b>\n")
-    foot = f"⏳ Fresh start in <b>{left // 3600}h {left % 3600 // 60}m</b>"
+    head = (f"╭───── ⚡ <b>MATRIX DAY REPORT</b> ⚡ ─────╮\n"
+            f"🧢 <b>{html.escape(user.full_name)}</b>  ·  📅 {now.day} {now:%b}\n")
+    foot = f"╰─ 🕛 New day in <b>{left // 3600}h {left % 3600 // 60}m</b> (IST)"
     if not g("matches"):
-        return await msg.reply_text(head + "😴 No finished matches today. Go play one!\n" + foot, parse_mode=HTML)
+        return await msg.reply_text(head + "<blockquote>🪑 Still on the bench today.\n"
+                                    "Finish one match to open your report!</blockquote>\n" + foot,
+                                    parse_mode=HTML)
+
+    def points(t):  # today's impact points, also used for the day rank
+        return (t.get("runs", 0) + t.get("fours", 0) + t.get("sixes", 0) * 2 + t.get("wkts", 0) * 20
+                + t.get("wins", 0) * 10 + t.get("potm", 0) * 25)
+
+    players = [points(t) for t in _daily_users().values()]
+    mine = points(r)
+    rank = 1 + sum(v > mine for v in players)
+    medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, "🏅")
+    per_game = mine / g("matches")
+    title = ("👑 LEGEND OF THE DAY" if per_game >= 80 else "🔥 MATCH WINNER" if per_game >= 50
+             else "⚔️ FIGHTER" if per_game >= 25 else "🌱 WARMING UP")
+
     sr = g("runs") * 100 / g("balls") if g("balls") else 0
-    eco = g("conceded") * 6 / g("bowl_balls") if g("bowl_balls") else 0
-    await msg.reply_text(
+    eco = f"{g('conceded') * 6 / g('bowl_balls'):.1f}" if g("bowl_balls") else "—"
+    overs = f"{g('bowl_balls') // 6}.{g('bowl_balls') % 6}"
+    rate = g("wins") * 100 // g("matches")
+    bar = "▰" * round(rate / 10) + "▱" * (10 - round(rate / 10))
+
+    notes = []
+    if g("potm"):
+        notes.append(f"🌟 {g('potm')}× Player of the Match")
+    if g("hattricks"):
+        notes.append(f"🎩 {g('hattricks')}× Hat-trick")
+    if g("hundreds"):
+        notes.append(f"💯 {g('hundreds')}× Century")
+    if g("fifties"):
+        notes.append(f"⭐ {g('fifties')}× Fifty")
+    if g("balls") and sr >= 250:
+        notes.append("🚀 Explosive hitting")
+    if g("ducks"):
+        notes.append(f"🦆 {g('ducks')}× Duck... shake it off!")
+
+    text = (
         head +
-        f"🏏 <b>BATTING</b>\n<blockquote>🔷 <b>{g('runs')}</b> runs <i>({g('balls')} balls)</i> · ⚡ SR <b>{sr:.1f}</b>\n"
-        f"4️⃣ <b>{g('fours')}</b> fours  6️⃣ <b>{g('sixes')}</b> sixes  🦆 <b>{g('ducks')}</b> ducks</blockquote>\n"
-        f"🎯 <b>BOWLING</b>\n<blockquote>☝️ <b>{g('wkts')}</b> wickets · 🎳 <b>{g('bowl_balls') // 6}.{g('bowl_balls') % 6}</b> overs\n"
-        f"📉 Economy <b>{eco:.1f}</b> · <b>{g('conceded')}</b> conceded</blockquote>\n"
-        f"🏆 <b>RESULTS</b>\n<blockquote>🎮 <b>{g('matches')}</b> played · 🏅 <b>{g('wins')}</b> won "
-        f"<i>({g('wins') * 100 // g('matches')}%)</i> · ⭐ <b>{g('potm')}</b> MOTM</blockquote>\n" + foot,
-        parse_mode=HTML)
+        f"<blockquote><b>{title}</b>\n"
+        f"{medal} Day rank <b>#{rank}</b> of {len(players)}  ·  💠 <b>{mine}</b> impact pts</blockquote>\n"
+        f"<blockquote>🎮 <b>{g('matches')}</b> played  ·  ✅ <b>{g('wins')}</b> won  ·  "
+        f"❌ <b>{g('matches') - g('wins')}</b> not won\n{bar}  <b>{rate}%</b></blockquote>\n"
+        f"<blockquote>🏏 <b>BATTING</b>\n"
+        f"├ Runs  <b>{g('runs')}</b> ({g('balls')} balls)\n"
+        f"├ Strike rate  <b>{sr:.1f}</b>\n"
+        f"└ 4s <b>{g('fours')}</b>  ·  6s <b>{g('sixes')}</b></blockquote>\n"
+        f"<blockquote>⚾ <b>BOWLING</b>\n"
+        f"├ Wickets  <b>{g('wkts')}</b>\n"
+        f"├ Overs  <b>{overs}</b>  ·  Runs given <b>{g('conceded')}</b>\n"
+        f"└ Economy  <b>{eco}</b></blockquote>\n"
+        + (f"<blockquote>✨ <b>HIGHLIGHTS</b>\n" + "\n".join(notes) + "</blockquote>\n" if notes else "")
+        + foot)
+    await msg.reply_text(text, parse_mode=HTML)
+
+
+# ---------- /teamofthemonth : best playing XI of the month (IST) ----------
+MONTHLY = STORE.load_json("monthly", {})  # {"YYYY-MM": {"<uid>": totals}}
+
+
+def monthly_add(updates):
+    try:
+        month = datetime.datetime.now(_IST).strftime("%Y-%m")
+        users = MONTHLY.setdefault(month, {})
+        for u in updates:
+            r = users.setdefault(str(u["uid"]), {})
+            r["name"] = u["name"]
+            for k, v in u["inc"].items():
+                r[k] = r.get(k, 0) + v
+        for old in sorted(MONTHLY)[:-2]:  # keep this month and the previous one
+            del MONTHLY[old]
+        STORE.save_json("monthly", MONTHLY)
+    except Exception as e:  # never break a finished match because of this
+        print("[monthly] could not save:", e)
+
+
+def pick_xi(users: dict) -> dict:
+    """{'bat': [...], 'all': [...], 'bowl': [...]} of (uid, totals): 5 batters, 2 all-rounders,
+    4 bowlers. Spare places go to the next best players overall."""
+    bat = lambda r: r.get("runs", 0) + r.get("fours", 0) + r.get("sixes", 0) * 2
+    bowl = lambda r: r.get("wkts", 0) * 20
+    total = lambda r: bat(r) + bowl(r) + r.get("wins", 0) * 10 + r.get("potm", 0) * 25
+    left = dict(users)
+    xi = {"all": [], "bat": [], "bowl": []}
+
+    def take(role, n, score):
+        best = sorted((u for u in left if score(left[u]) > 0),
+                      key=lambda u: (-score(left[u]), -total(left[u])))[:n]
+        xi[role] += [(u, left.pop(u)) for u in best]
+
+    take("all", 2, lambda r: min(bat(r), bowl(r)))  # good at both
+    take("bat", 5, bat)
+    take("bowl", 4, bowl)
+    for uid in sorted(left, key=lambda u: -total(left[u]))[:11 - sum(map(len, xi.values()))]:
+        r = left[uid]
+        role = "bowl" if bowl(r) > bat(r) else "bat"
+        xi[role].append((uid, r))
+    return xi
+
+
+async def teamofthemonth_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/teamofthemonth [last] - the best playing XI of this (or the previous) month."""
+    msg = update.effective_message
+    day = datetime.datetime.now(_IST).date()
+    if ctx.args and ctx.args[0].lower() == "last":
+        day = day.replace(day=1) - datetime.timedelta(days=1)
+    users = MONTHLY.get(day.strftime("%Y-%m"), {})
+    if not users:
+        return await msg.reply_text(f"🗓 No finished matches recorded for <b>{day:%B %Y}</b> yet.", parse_mode=HTML)
+    xi = pick_xi(users)
+    picked = [p for role in xi.values() for p in role]
+    value = lambda r: (r.get("runs", 0) + r.get("fours", 0) + r.get("sixes", 0) * 2 + r.get("wkts", 0) * 20
+                       + r.get("wins", 0) * 10 + r.get("potm", 0) * 25)
+    leaders = [u for u, _ in sorted(picked, key=lambda p: -value(p[1]))[:2]]
+    number, blocks = 0, []
+    for role, head in (("bat", "🏏 <b>BATTERS</b>"), ("all", "⚡ <b>ALL-ROUNDERS</b>"),
+                       ("bowl", "⚾ <b>BOWLERS</b>")):
+        rows = []
+        for uid, r in xi[role]:
+            number += 1
+            tag = " 👑 <b>(C)</b>" if uid == leaders[0] else " 🎖 <b>(VC)</b>" if uid in leaders else ""
+            runs, wkts = f"{r.get('runs', 0)} runs", f"{r.get('wkts', 0)} wkts"
+            stat = runs if role == "bat" else wkts if role == "bowl" else f"{runs} · {wkts}"
+            rows.append(f"{number}. <b>{html.escape(str(r.get('name') or 'Player'))}</b>{tag}\n"
+                        f"      └ {stat} · {r.get('matches', 0)} M")
+        if rows:
+            blocks.append(f"{head}\n<blockquote>" + "\n".join(rows) + "</blockquote>")
+    note = "" if number == 11 else f"\n<i>Only {number} players so far. Play more to fill the XI!</i>"
+    await msg.reply_text(f"🏆 <b>TEAM OF THE MONTH</b> 🏆\n📅 {day:%B %Y}\n{LINE}\n"
+                         + "\n".join(blocks) + note, parse_mode=HTML)
 
 
 # ---------- /leaderboard (whole bot) and /gleaderboard (this group) ----------
@@ -10501,6 +10619,7 @@ def main():
     app.add_handler(CommandHandler("skipdrinkbreak", skipdrinkbreak_cmd, filters=grp))
     app.add_handler(CommandHandler("score", score_cmd, filters=grp))
     app.add_handler(CommandHandler("today", today_cmd))
+    app.add_handler(CommandHandler("teamofthemonth", teamofthemonth_cmd))
     app.add_handler(CallbackQueryHandler(board_refresh_cb, pattern=r"^sb:ref$"))
     app.add_handler(CommandHandler("testscore", testscore_cmd))
     app.add_handler(CommandHandler("graph", graph_cmd, filters=grp))
