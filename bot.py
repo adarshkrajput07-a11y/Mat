@@ -697,6 +697,8 @@ def plain(text: str) -> str:
 def fancy_font(text, html_mode=False):
     if not isinstance(text, str):
         return text
+    if html_mode and _BOLD_COMMENT_RE.search(text):  # commentary keeps normal letters, no small caps
+        return "".join(x if i % 2 else fancy_font(x, True) for i, x in enumerate(_BOLD_COMMENT_RE.split(text)))
     out, skip = [], 0
     for i, part in enumerate((_HTML_RE if html_mode else _PLAIN_RE).split(text)):
         if i % 2:  # a protected piece
@@ -713,10 +715,20 @@ _HEAD_RE = re.compile(r"『\s*(.*?)\s*』", re.S)
 _RULE_RE = re.compile(r"\n?^[ \t]*[━─]{6,}[ \t]*$", re.M)
 
 
+_COMMENT_RE = re.compile(r"(<blockquote>(?:🎙 )?)<i>“(.*?)”</i></blockquote>", re.S)
+_BOLD_COMMENT_RE = re.compile(r"(<blockquote>(?:🎙 )?<b>“.*?”</b></blockquote>)", re.S)
+
+
+def commentary_font(text: str) -> str:
+    """Quoted commentary in bold, not italic."""
+    return _COMMENT_RE.sub(lambda m: f"{m.group(1)}<b>“{m.group(2)}”</b></blockquote>", text)
+
+
 def restyle(text: str) -> str:
     """Old '『 TITLE 』 + divider line' posts -> '✦ TITLE' with the details in a quote block, no borders."""
     if not isinstance(text, str) or "<pre>" in text:
         return text
+    text = commentary_font(text)
     headed = "『" in text
     text = _HEAD_RE.sub(lambda m: "✦ " + m.group(1), text)
     text = _RULE_RE.sub("", text).lstrip("\n")
@@ -1005,21 +1017,21 @@ def toss_done_text(who: str, choice: str) -> str:
 
 # (runs, media key, fallback media key, headline)  - highest first
 MILESTONES = [
-    (200, "double_century", "century", "👑 <b>𝗗𝗢𝗨𝗕𝗟𝗘 𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b> 👑\n{q}{who} smashes 200 off {balls} balls!"),
-    (150, "one_fifty", "century", "⚡ <b>𝟭𝟱𝟬 𝗨𝗣</b> ⚡\n{q}{who} reaches 150 off {balls} balls!"),
-    (100, "century", "fifty", "💯 <b>𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b> 💯\n{q}{who} reaches 100 off {balls} balls!"),
-    (50, "fifty", None, "🌟 <b>𝗛𝗔𝗟𝗙 𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b> 🌟\n{q}{who} reaches 50 off {balls} balls!"),
+    (200, "double_century", "century", "👑 <b>𝗗𝗢𝗨𝗕𝗟𝗘 𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b>\n{q}{who} smashes 200 off {balls} balls!"),
+    (150, "one_fifty", "century", "⚡ <b>𝟭𝟱𝟬 𝗨𝗣</b>\n{q}{who} reaches 150 off {balls} balls!"),
+    (100, "century", "fifty", "💯 <b>𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b>\n{q}{who} reaches 100 off {balls} balls!"),
+    (50, "fifty", None, "🌟 <b>𝗛𝗔𝗟𝗙 𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b>\n{q}{who} reaches 50 off {balls} balls!"),
 ]
 
 
-SHOT_HEAD = {0: "⚪ <b>𝗗𝗢𝗧 𝗕𝗔𝗟𝗟</b> ⚪", 1: "🏃 <b>𝗦𝗜𝗡𝗚𝗟𝗘</b>", 2: "🏃💨 <b>𝗧𝗪𝗢 𝗥𝗨𝗡𝗦</b>",
-             3: "⚡ <b>𝗧𝗛𝗥𝗘𝗘 𝗥𝗨𝗡𝗦</b> ⚡", 4: "🔥🔥 <b>𝗙𝗢𝗨𝗥</b> 🔥🔥", 5: "⭐ <b>𝗙𝗜𝗩𝗘 𝗥𝗨𝗡𝗦</b> ⭐",
-             6: "🚀💥 <b>𝗦𝗜𝗫</b> 💥🚀"}
+SHOT_HEAD = {0: "⚪ <b>𝗗𝗢𝗧 𝗕𝗔𝗟𝗟</b>", 1: "🏃 <b>𝗦𝗜𝗡𝗚𝗟𝗘</b>", 2: "🏃 <b>𝗧𝗪𝗢 𝗥𝗨𝗡𝗦</b>",
+             3: "⚡ <b>𝗧𝗛𝗥𝗘𝗘 𝗥𝗨𝗡𝗦</b>", 4: "🔥 <b>𝗙𝗢𝗨𝗥</b>", 5: "⭐ <b>𝗙𝗜𝗩𝗘 𝗥𝗨𝗡𝗦</b>",
+             6: "🚀 <b>𝗦𝗜𝗫</b>"}
 
 
 def shot_text(shot: int, said: str, bat, runs: int, balls: int, bowl, extra: str = "") -> str:
     return (f"{SHOT_HEAD[shot]}\n{quote_block(said)}\n"
-            f"<blockquote>🏏 {nm(bat)}  <b>{runs}</b> ({balls}b){extra}</blockquote>")
+            f"🏏 {nm(bat)}  <b>{runs}</b> ({balls}b){extra}")
 
 
 def out_text(head: str, quote: str, rows: str) -> str:
@@ -3687,7 +3699,7 @@ def _locked_mode(update: Update):
     if "team" in MODES_LOCKED and (data in ("mode:team", "mode:duo", "t:again", "t:again2") or cmd == "2v2"):
         return "team"
     if "solo" in MODES_LOCKED and (data == "mode:solo" or data == "duel:accept"
-                                   or data.startswith(("gm:", "again:")) or cmd in ("1v1", "vsbot")):
+                                   or data.startswith(("gm:", "again:", "lob:join", "lob:start")) or cmd in ("1v1", "vsbot")):
         return "solo"
     if "auction" in MODES_LOCKED:
         chat = update.effective_chat
@@ -4531,24 +4543,63 @@ async def again_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- lobby ----------
-async def open_lobby(ctx, g: Game, msg=None):
-    g.state = "lobby"
+def solo_lobby_text(g: Game) -> str:
     mode = "🛡 Spam-Free" if g.spam_free else "⚔️ Normal"
-    text = (f"<b>『 ⚡ SOLO LOBBY OPEN 』</b>\n{LINE}\n"
+    names = "\n".join(f"{i}. {nm(p)}" for i, p in enumerate(g.players.values(), 1)) or "<i>No players yet</i>"
+    return (f"⚡ <b>SOLO LOBBY OPEN</b>\n"
             f"👑 Host: {link(g.host_id, g.host_name)}\n"
             f"🎯 Spell: {g.spell} balls | {mode}\n\n"
-            f"Join lobby: /joingame\n"
-            f"⏳ Auto-locks in {LOBBY_SECONDS}s (Min: {MIN_PLAYERS} players)\n"
-            f"{LINE}\n🛡 Admins: Use /forcestart to begin immediately")
+            f"👥 <b>Players {len(g.players)}/{MAX_PLAYERS}</b>\n<blockquote>{names}</blockquote>\n"
+            f"⏳ Auto-locks {LOBBY_SECONDS}s after opening (min {MIN_PLAYERS} players)")
+
+
+def solo_lobby_kb():
+    return Markup([[Btn("🏏 Join Solo", callback_data="lob:join")],
+                   [Btn("🚀 Force Start", callback_data="lob:start"),
+                    Btn("❌ Cancel", callback_data="lob:cancel")]])
+
+
+async def update_solo_lobby(ctx, g: Game):
+    """Re-write the lobby message with everyone who has joined."""
+    m = g.__dict__.get("lobby_msg")
+    if not m:
+        return
+    mid, has_caption = m
+    try:
+        if has_caption:
+            await ctx.bot.edit_message_caption(chat_id=g.chat_id, message_id=mid, caption=solo_lobby_text(g),
+                                               parse_mode=HTML, reply_markup=solo_lobby_kb())
+        else:
+            await ctx.bot.edit_message_text(solo_lobby_text(g), chat_id=g.chat_id, message_id=mid,
+                                            parse_mode=HTML, reply_markup=solo_lobby_kb())
+    except TelegramError:
+        logging.getLogger("cricket").warning("could not update the solo lobby in %s", g.chat_id)
+
+
+async def close_lobby_buttons(ctx, g: Game):
+    m = g.__dict__.pop("lobby_msg", None)
+    if m:
+        try:
+            await ctx.bot.edit_message_reply_markup(chat_id=g.chat_id, message_id=m[0], reply_markup=None)
+        except TelegramError:
+            pass
+
+
+async def open_lobby(ctx, g: Game, msg=None):
+    g.state = "lobby"
+    text = solo_lobby_text(g)
     if msg and not MEDIA.get("lobby"):
-        await edit_any(msg, text)
+        await edit_any(msg, text, reply_markup=solo_lobby_kb(), parse_mode=HTML)
+        sent = msg
     else:
         if msg:
             try:
                 await msg.delete()
             except Exception:
                 pass
-        await say_media(ctx, g.chat_id, "lobby", text)
+        sent = await say_media(ctx, g.chat_id, "lobby", text, solo_lobby_kb())
+    if sent is not None:
+        g.__dict__["lobby_msg"] = (sent.message_id, bool(sent.photo or sent.video or sent.animation))
     ctx.job_queue.run_once(lobby_warn, LOBBY_SECONDS - 30, data=g.chat_id,
                            name=f"warn:{g.chat_id}")
     ctx.job_queue.run_once(lobby_lock, LOBBY_SECONDS, data=g.chat_id,
@@ -4566,6 +4617,7 @@ async def lobby_lock(ctx):
     if not g or g.state != "lobby":
         return
     if len(g.players) < MIN_PLAYERS:
+        await close_lobby_buttons(ctx, g)
         cleanup(ctx, g)
         await say(ctx, g.chat_id, "❌ Not enough players. Lobby closed.")
         return
@@ -4593,8 +4645,11 @@ async def joingame(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             user.id, "✅ You're in the Solo lobby. I'll DM you when it's your turn to bowl.")
     except Forbidden:
         dm_ok = False
+    if games.get(chat.id) is not g or g.state != "lobby":
+        return
     g.players[user.id] = Player(user.id, user.full_name, dm_ok=dm_ok)
     ug_add(user.id, chat.id)
+    await update_solo_lobby(ctx, g)
     text = f"✅ {link(user.id, user.full_name)} joined! [{len(g.players)}/{MAX_PLAYERS}]"
     kb = None
     if not dm_ok:
@@ -4603,6 +4658,58 @@ async def joingame(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         kb = Markup([[Btn("💬 Start Bot in DM",
                           url=f"https://t.me/{ctx.bot.username}?start=welcome")]])
     await update.message.reply_text(text, reply_markup=kb, parse_mode=HTML)
+
+
+async def solo_lobby_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """The Join Solo / Force Start / Cancel buttons under the solo lobby."""
+    q = update.callback_query
+    chat_id, user = q.message.chat.id, q.from_user
+    action = q.data.split(":")[1]
+    g = games.get(chat_id)
+    if not g or g.duel or g.state != "lobby":
+        return await q.answer("This lobby is no longer open.", show_alert=True)
+    if action == "join":
+        if user.id in g.players:
+            return await q.answer("You're already in the lobby.")
+        if len(g.players) >= MAX_PLAYERS:
+            return await q.answer("Lobby is full.", show_alert=True)
+        dm_ok = True
+        try:
+            await ctx.bot.send_message(
+                user.id, "✅ You're in the Solo lobby. I'll DM you when it's your turn to bowl.")
+        except Forbidden:
+            dm_ok = False
+        if games.get(chat_id) is not g or g.state != "lobby" or user.id in g.players:
+            return await q.answer()
+        g.players[user.id] = Player(user.id, user.full_name, dm_ok=dm_ok)
+        ug_add(user.id, chat_id)
+        if dm_ok:
+            await q.answer("✅ You joined!")
+        else:  # opens the bot's DM so they can press Start
+            await q.answer(url=f"https://t.me/{ctx.bot.username}?start=welcome")
+            await say(ctx, chat_id, f"⚠️ {link(user.id, user.full_name)}, press <b>Start</b> in my DM "
+                                    "so you can bowl.", _start_dm_kb(ctx))
+        return await update_solo_lobby(ctx, g)
+    if action == "start":
+        if not await is_admin(ctx, g, user.id):
+            return await q.answer("Only the host or an admin can force start.", show_alert=True)
+        if len(g.players) < MIN_PLAYERS:
+            return await q.answer(f"Need at least {MIN_PLAYERS} players.", show_alert=True)
+        if games.get(chat_id) is not g or g.state != "lobby":
+            return await q.answer()
+        g.state = "starting"  # a second tap can't start it twice
+        await q.answer("🚀 Starting...")
+        await close_lobby_buttons(ctx, g)
+        return await start_game(ctx, g)
+    if user.id != g.host_id and not await is_admin(ctx, g, user.id):
+        return await q.answer("Only the host or an admin can cancel.", show_alert=True)
+    if games.get(chat_id) is not g or g.state != "lobby":
+        return await q.answer()
+    g.state = "closed"
+    await q.answer()
+    await close_lobby_buttons(ctx, g)
+    cleanup(ctx, g)
+    await say(ctx, chat_id, f"❌ <b>Solo lobby cancelled</b> by {link(user.id, user.full_name)}.")
 
 
 async def forcestart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4704,6 +4811,7 @@ async def send_solo_arena(ctx, g: Game, text: str):
 
 
 async def start_game(ctx, g: Game):
+    await close_lobby_buttons(ctx, g)
     await sweep(ctx, g.chat_id)
     cancel_jobs(ctx, f"lobby:{g.chat_id}")
     cancel_jobs(ctx, f"warn:{g.chat_id}")
@@ -4993,9 +5101,9 @@ async def call_bat(ctx, g: Game):
     warn = HATTRICK_WARN if hattrick_ball(g, g.bowler_id) else ""
     try:
         await say_media_tmp(ctx, g.chat_id, "face_ball",
-                  f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b> 🚨\n{warn}"
+                  f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b>\n{warn}"
                   f"<blockquote>🏏 {big_nm(bt)}\n📊 <b>{bt.runs}</b> ({bt.balls}) · {ball_label(g)}</blockquote>\n"
-                  f"👉 {nm(bt)}, your shot! Type <b>1–6</b> in the group 🏏", tag="bat")
+                  f"👉 {nm(bt)}, your shot! Type <b>1–6</b> in the group", tag="bat")
     except Exception:
         logging.getLogger("cricket").exception("could not post FACE THE BALL in %s", g.chat_id)
     schedule_move(ctx, g)
@@ -5145,14 +5253,14 @@ async def _resolve(ctx, g: Game, shot: int):
             kind, wq = "BOWLED", rq(BOWLED_QUOTES)
         _log(g, ovs, "W", bat, bowl, kind)
         figs = f"🎯 {nm(bowl)}  <b>{bowl.wickets}/{bowl.runs_conceded}</b>"
-        text = out_text("☝️ <b>𝗢𝗨𝗧!</b> 💥", wq, f"🏏 {nm(bat)}  <b>{bat.runs}</b> ({bat.balls}b)\n{figs}")
+        text = out_text("☝️ <b>𝗢𝗨𝗧!</b>", wq, f"🏏 {nm(bat)}  <b>{bat.runs}</b> ({bat.balls}b)\n{figs}")
         if bat.runs == 0:  # ducks get a short post
-            text = out_text(f"🦆 <b>{kind}!</b> 🦆", rq(DUCK_SHORT), f"🏏 {nm(bat)}  <b>0</b> ({bat.balls}b)\n{figs}")
+            text = out_text(f"🦆 <b>{kind}!</b>", rq(DUCK_SHORT), f"🏏 {nm(bat)}  <b>0</b> ({bat.balls}b)\n{figs}")
         await say_media(ctx, g.chat_id, "duck" if bat.runs == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
-                            f"🎩✨ <b>𝗛𝗔𝗧-𝗧𝗥𝗜𝗖𝗞</b> ✨🎩\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
+                            f"🎩 <b>𝗛𝗔𝗧-𝗧𝗥𝗜𝗖𝗞</b>\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
         g.bat_idx += 1
         g.form = []
         if g.bat_idx >= len(g.order):
@@ -5254,7 +5362,11 @@ async def finish(ctx, g: Game):
     again = f"again:{g.spell}:{int(g.spam_free)}"
     cleanup(ctx, g)
     kb = Markup([[Btn("🔄 Play Again", callback_data=again), Btn("🎮 More Modes", callback_data="other")]])
-    try:  # table scorecard (Telegram rich message), then the Player of the Match card
+    try:  # Player of the Match first, then the standings
+        await send_potm(ctx, g.chat_id, potm)
+    except Exception:
+        logging.getLogger("cricket").exception("could not send the Player of the Match")
+    try:  # table scorecard (Telegram rich message)
         if MEDIA.get("scorecard"):
             await say_media(ctx, g.chat_id, "scorecard", "🏁 <b>SOLO MATCH OVER</b>")
         await ctx.bot.do_api_request("sendRichMessage", api_kwargs={
@@ -5263,7 +5375,6 @@ async def finish(ctx, g: Game):
     except Exception:  # old Bot API / request refused: the normal text scorecard
         logging.getLogger("cricket").exception("solo table scorecard failed")
         await say_card(ctx, g.chat_id, "scorecard", text, kb)
-    await send_potm(ctx, g.chat_id, potm)
 
 
 # =====================================================================
@@ -8523,18 +8634,18 @@ async def call_tbat(ctx, g: TeamGame):
             rule = (f"Play <b>{'1' if ht else '0'}–3</b> · 0s left this over: "
                     f"<b>{max(TEST_MAX_ZEROS - sp.ov_zeros, 0)}</b>\n🔥 Power ball in <b>{to_pow}</b>")
         await say_media_tmp(ctx, g.chat_id, "face_ball",
-                            f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b> 🚨\n{HATTRICK_WARN if ht else ''}"
+                            f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b>\n{HATTRICK_WARN if ht else ''}"
                             f"<blockquote>🏏 {big_nm(sp)}\n📊 <b>{sp.inn_runs}</b> ({sp.inn_balls}) · Over {ov_tag(g)} · "
                             f"Ball {g.balls % 6 + 1}/6\n❤️ Lives: {hearts(sp)} <b>({sp.lives})</b></blockquote>\n"
                             f"👉 {nm(sp)}, your shot!\n{rule}{chase_line(g)}")
         return
     await say_media_tmp(ctx, g.chat_id, "face_ball",
-                    f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b> 🚨\n{HATTRICK_WARN if ht else ''}"
+                    f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b>\n{HATTRICK_WARN if ht else ''}"
                     f"<blockquote>🏏 {big_nm(g.players[g.striker])}\n"
                     f"📊 <b>{g.players[g.striker].runs}</b> ({g.players[g.striker].balls}) · Over "
                     f"{g.balls // 6 + 1}/{g.overs} · Ball {g.balls % 6 + 1}/6"
                     f"{chase_line(g)}</blockquote>\n"
-                    f"👉 {nm(g.players[g.striker])}, your shot! Type <b>{'1' if ht else '0'}–6</b> in the group 🏏")
+                    f"👉 {nm(g.players[g.striker])}, your shot! Type <b>{'1' if ht else '0'}–6</b> in the group")
 
 
 async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -8659,16 +8770,16 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         figs = "" if timed_out or lives_out or zero_out else f"\n🎯 {nm(bowl)}  <b>{bowl.wickets}/{bowl.runs_conceded}</b>"
         rows = f"🏏 {nm(bat)}  <b>{br}</b> ({bb}b){figs}\n📊 {score_line(g)}"
         if kind in ("DUCK", "GOLDEN DUCK"):  # ducks get a short post
-            text = out_text(f"🦆 <b>{kind}!</b> 🦆", rq(DUCK_SHORT), rows)
+            text = out_text(f"🦆 <b>{kind}!</b>", rq(DUCK_SHORT), rows)
         elif kind == "BOWLED":
-            text = out_text("☝️ <b>𝗢𝗨𝗧!</b> 💥", wq, rows)
+            text = out_text("☝️ <b>𝗢𝗨𝗧!</b>", wq, rows)
         else:  # timed out / out of lives / too many dots: `line` explains it
-            text = f"☝️ <b>𝗢𝗨𝗧!</b> 💥\n{line}\n<blockquote>{rows}</blockquote>"
+            text = f"☝️ <b>𝗢𝗨𝗧!</b>\n{line}\n<blockquote>{rows}</blockquote>"
         await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
-                            f"🎩✨ <b>𝗛𝗔𝗧-𝗧𝗥𝗜𝗖𝗞</b> ✨🎩\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
+                            f"🎩 <b>𝗛𝗔𝗧-𝗧𝗥𝗜𝗖𝗞</b>\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
     else:
         before = bs_runs(g, bat)
         bowl.wkt_streak = 0
@@ -10852,6 +10963,7 @@ def main():
     app.add_handler(CommandHandler("startlog", startlog_cmd))
     app.add_handler(CommandHandler("stoplog", stoplog_cmd))
     app.add_handler(CallbackQueryHandler(duel_cb, pattern=r"^duel:accept$"))
+    app.add_handler(CallbackQueryHandler(solo_lobby_cb, pattern=r"^lob:(join|start|cancel)$"))
     app.add_handler(CallbackQueryHandler(duel_overs_cb, pattern=r"^duel:(overs|ov:(0|2|5|10))$"))
     app.add_handler(CallbackQueryHandler(duel_toss_cb, pattern=r"^duel:toss:[HT]$"))
     app.add_handler(CallbackQueryHandler(duel_opt_cb, pattern=r"^duel:opt:(bat|bowl)$"))
