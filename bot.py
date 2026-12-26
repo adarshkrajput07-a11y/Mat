@@ -4,6 +4,7 @@ Install:  pip install "python-telegram-bot[job-queue]>=21"
 Run:      BOT_TOKEN=123:abc python bot.py
 """
 import asyncio
+import datetime
 import html
 import json
 import logging
@@ -657,7 +658,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
              "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group\n/halloffame · records, legends, winners</blockquote>"
-             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
+             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/today · your stats for today\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
 def menu_kb(uid: int):
@@ -1833,7 +1834,61 @@ def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
     except Exception as e:  # never break the game because the database hiccuped
         print("[store] could not save match stats:", e)
     gstats_add(chat_id, updates)
+    daily_add(updates)
     return "\n".join(lines)
+
+
+# ---------- /today : daily log (resets at midnight IST) ----------
+_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+DAILY = STORE.load_json("daily", {})  # {"date": "YYYY-MM-DD", "users": {"<uid>": totals}}
+
+
+def _daily_users() -> dict:
+    today = datetime.datetime.now(_IST).date().isoformat()
+    if DAILY.get("date") != today:
+        DAILY.clear()
+        DAILY.update(date=today, users={})
+    return DAILY["users"]
+
+
+def daily_add(updates):
+    try:
+        users = _daily_users()
+        for u in updates:
+            r = users.setdefault(str(u["uid"]), {})
+            for k, v in u["inc"].items():
+                r[k] = r.get(k, 0) + v
+        STORE.save_json("daily", DAILY)
+    except Exception as e:  # never break a finished match because of this
+        print("[daily] could not save:", e)
+
+
+async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/today - your stats for today (reply to someone to see theirs)."""
+    msg = update.effective_message
+    reply = msg.reply_to_message
+    user = reply.from_user if reply and reply.from_user and not reply.from_user.is_bot else update.effective_user
+    r = _daily_users().get(str(user.id), {})
+    now = datetime.datetime.now(_IST)
+    left = int((datetime.datetime.combine(now.date() + datetime.timedelta(days=1),
+                                          datetime.time(), _IST) - now).total_seconds())
+    g = lambda k: r.get(k, 0)
+    head = (f"🌙 <b>DAILY LOG</b>\n📅 {now.day} {now:%b} · resets at midnight IST\n{LINE}\n"
+            f"👤 <b>{html.escape(user.full_name)}</b>\n")
+    foot = f"⏳ Fresh start in <b>{left // 3600}h {left % 3600 // 60}m</b>"
+    if not g("matches"):
+        return await msg.reply_text(head + "😴 No finished matches today. Go play one!\n" + foot, parse_mode=HTML)
+    sr = g("runs") * 100 / g("balls") if g("balls") else 0
+    eco = g("conceded") * 6 / g("bowl_balls") if g("bowl_balls") else 0
+    await msg.reply_text(
+        head +
+        f"🏏 <b>BATTING</b>\n<blockquote>🔷 <b>{g('runs')}</b> runs <i>({g('balls')} balls)</i> · ⚡ SR <b>{sr:.1f}</b>\n"
+        f"4️⃣ <b>{g('fours')}</b> fours  6️⃣ <b>{g('sixes')}</b> sixes  🦆 <b>{g('ducks')}</b> ducks</blockquote>\n"
+        f"🎯 <b>BOWLING</b>\n<blockquote>☝️ <b>{g('wkts')}</b> wickets · 🎳 <b>{g('bowl_balls') // 6}.{g('bowl_balls') % 6}</b> overs\n"
+        f"📉 Economy <b>{eco:.1f}</b> · <b>{g('conceded')}</b> conceded</blockquote>\n"
+        f"🏆 <b>RESULTS</b>\n<blockquote>🎮 <b>{g('matches')}</b> played · 🏅 <b>{g('wins')}</b> won "
+        f"<i>({g('wins') * 100 // g('matches')}%)</i> · ⭐ <b>{g('potm')}</b> MOTM</blockquote>\n" + foot,
+        parse_mode=HTML)
 
 
 # ---------- /leaderboard (whole bot) and /gleaderboard (this group) ----------
@@ -7738,6 +7793,12 @@ async def begin_match(ctx, g: TeamGame):
     if g.real and g.rain_on and g.overs < 3:
         g.rain_on = False
         await say(ctx, g.chat_id, "🌧 Rain + DLS needs at least <b>3 overs</b>, so it is switched off for this match.")
+    try:  # post + pin the live scoreboard before the first ball
+        await _post_board(ctx, "team", g)
+    except Exception:
+        logging.getLogger("cricket").exception("could not post the opening scoreboard")
+    if tgames.get(g.chat_id) is not g:  # match was ended meanwhile
+        return
     await prompt_bat(ctx, g)
 
 
@@ -9856,23 +9917,37 @@ def _log(g, ov, k, bat, bowl, txt):
 
 
 def _board_kb(ctx, chat_id, live=True):
-    """'Open Mini App' button under the /score message (full live scoreboard). None when the mini app is off."""
+    """Buttons under the /score message: Refresh (+ Open Mini App when it is on). None once the match is over."""
     if not live:
         return None
+    rows = [[InlineKeyboardButton("🔄 Refresh", callback_data="sb:ref")]]
     try:
         import miniapp
         kb = miniapp.live_markup(ctx.bot.username, chat_id)
+        if kb:
+            rows += [[InlineKeyboardButton("📱 Open Mini App", url=b.url, web_app=b.web_app,
+                                           callback_data=b.callback_data) for b in row]
+                     for row in kb.inline_keyboard]
     except Exception:
-        return None
-    if not kb:
-        return None
-    try:  # same button(s), labelled "Open Mini App"
-        rows = [[InlineKeyboardButton("📱 Open Mini App", url=b.url, web_app=b.web_app,
-                                      callback_data=b.callback_data) for b in row]
-                for row in kb.inline_keyboard]
-        return InlineKeyboardMarkup(rows)
-    except Exception:
-        return kb
+        pass
+    return InlineKeyboardMarkup(rows)
+
+
+_REFRESHED = {}  # chat id -> time of the last Refresh tap
+
+
+async def board_refresh_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    chat_id = q.message.chat.id
+    key = next((k for k, rec in live_boards.items()
+                if k[1] == chat_id and rec["msg_id"] == q.message.message_id), None)
+    if not key:
+        return await q.answer("This scoreboard is old. Send /score for a new one.", show_alert=True)
+    if time.time() - _REFRESHED.get(chat_id, 0) < 5:
+        return await q.answer("Just refreshed, wait a few seconds.")
+    _REFRESHED[chat_id] = time.time()
+    await q.answer("🔄 Refreshing...")
+    await _refresh_board(ctx, key, force=True)
 
 
 async def _drop_board(ctx, rec):
@@ -10425,6 +10500,8 @@ def main():
     app.add_handler(CommandHandler("changeover", changeover_cmd, filters=grp))
     app.add_handler(CommandHandler("skipdrinkbreak", skipdrinkbreak_cmd, filters=grp))
     app.add_handler(CommandHandler("score", score_cmd, filters=grp))
+    app.add_handler(CommandHandler("today", today_cmd))
+    app.add_handler(CallbackQueryHandler(board_refresh_cb, pattern=r"^sb:ref$"))
     app.add_handler(CommandHandler("testscore", testscore_cmd))
     app.add_handler(CommandHandler("graph", graph_cmd, filters=grp))
     app.add_handler(CommandHandler("testgraph", testgraph_cmd))
