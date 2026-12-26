@@ -610,6 +610,7 @@ class Game:
     join_requests: dict = field(default_factory=dict)
     duel: bool = False       # True for a /1v1 challenge (two players, each bats until out)
     duel_msg: object = None  # the challenge message (edited when it is accepted / expires)
+    duel_overs: int = 0      # 1v1: overs per innings, 0 = unlimited
     duel_caller: Optional[int] = None  # 1v1: the challenger who calls the toss
     bowl_hist: list = field(default_factory=list)  # [(bowler_id, number), ...] locked deliveries
     ai: bool = False         # True for /vsbot: the second player is the bot itself
@@ -708,6 +709,26 @@ def fancy_font(text, html_mode=False):
     return "".join(out)
 
 
+_HEAD_RE = re.compile(r"『\s*(.*?)\s*』", re.S)
+_RULE_RE = re.compile(r"\n?^[ \t]*[━─]{6,}[ \t]*$", re.M)
+
+
+def restyle(text: str) -> str:
+    """Old '『 TITLE 』 + divider line' posts -> '✦ TITLE' with the details in a quote block, no borders."""
+    if not isinstance(text, str) or "<pre>" in text:
+        return text
+    headed = "『" in text
+    text = _HEAD_RE.sub(lambda m: "✦ " + m.group(1), text)
+    text = _RULE_RE.sub("", text).lstrip("\n")
+    if headed and "<blockquote" not in text:
+        head, sep, body = text.partition("\n")
+        body = body.strip("\n")
+        # only wrap when the header line closes all of its own tags
+        if sep and body and _html_balanced(head) and _html_balanced(body):
+            text = f"{head}\n<blockquote>{body}</blockquote>"
+    return text
+
+
 def _fancy_data(endpoint: str, data: dict) -> dict:
     if not endpoint.startswith(("send", "edit", "answerCallbackQuery")):
         return data
@@ -716,7 +737,7 @@ def _fancy_data(endpoint: str, data: dict) -> dict:
         mode = data.get("parse_mode")
         mode = mode.upper() if isinstance(mode, str) else ""
         if key in data and not data.get(ents) and mode in ("", "HTML"):
-            data[key] = fancy_font(data[key], mode == "HTML")
+            data[key] = fancy_font(restyle(data[key]) if mode == "HTML" else data[key], mode == "HTML")
     markup = data.get("reply_markup")
     if getattr(markup, "inline_keyboard", None):
         markup = markup.to_dict()
@@ -729,7 +750,8 @@ def _fancy_data(endpoint: str, data: dict) -> dict:
         media = copy.copy(media)
         mode = media.parse_mode if isinstance(media.parse_mode, str) else ""
         with media._unfrozen():
-            media.caption = fancy_font(media.caption, mode.upper() == "HTML")
+            html_mode = mode.upper() == "HTML"
+            media.caption = fancy_font(restyle(media.caption) if html_mode else media.caption, html_mode)
         data["media"] = media
     return data
 
@@ -983,11 +1005,26 @@ def toss_done_text(who: str, choice: str) -> str:
 
 # (runs, media key, fallback media key, headline)  - highest first
 MILESTONES = [
-    (200, "double_century", "century", "🏆 <b>DOUBLE CENTURY!</b> 👑\n{q}{who} smashes 200 off {balls} balls!"),
-    (150, "one_fifty", "century", "⚡ <b>150 UP!</b> 🔥\n{q}{who} reaches 150 off {balls} balls!"),
-    (100, "century", "fifty", "💯 <b>CENTURY!</b>\n{q}{who} reaches 100 off {balls} balls!"),
-    (50, "fifty", None, "🔥 <b>HALF-CENTURY!</b>\n{q}{who} reaches 50 off {balls} balls!"),
+    (200, "double_century", "century", "👑 <b>𝗗𝗢𝗨𝗕𝗟𝗘 𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b> 👑\n{q}{who} smashes 200 off {balls} balls!"),
+    (150, "one_fifty", "century", "⚡ <b>𝟭𝟱𝟬 𝗨𝗣</b> ⚡\n{q}{who} reaches 150 off {balls} balls!"),
+    (100, "century", "fifty", "💯 <b>𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b> 💯\n{q}{who} reaches 100 off {balls} balls!"),
+    (50, "fifty", None, "🌟 <b>𝗛𝗔𝗟𝗙 𝗖𝗘𝗡𝗧𝗨𝗥𝗬</b> 🌟\n{q}{who} reaches 50 off {balls} balls!"),
 ]
+
+
+SHOT_HEAD = {0: "⚪ <b>𝗗𝗢𝗧 𝗕𝗔𝗟𝗟</b> ⚪", 1: "🏃 <b>𝗦𝗜𝗡𝗚𝗟𝗘</b>", 2: "🏃💨 <b>𝗧𝗪𝗢 𝗥𝗨𝗡𝗦</b>",
+             3: "⚡ <b>𝗧𝗛𝗥𝗘𝗘 𝗥𝗨𝗡𝗦</b> ⚡", 4: "🔥🔥 <b>𝗙𝗢𝗨𝗥</b> 🔥🔥", 5: "⭐ <b>𝗙𝗜𝗩𝗘 𝗥𝗨𝗡𝗦</b> ⭐",
+             6: "🚀💥 <b>𝗦𝗜𝗫</b> 💥🚀"}
+
+
+def shot_text(shot: int, said: str, bat, runs: int, balls: int, bowl, extra: str = "") -> str:
+    return (f"{SHOT_HEAD[shot]}\n{quote_block(said)}\n"
+            f"<blockquote>🏏 {nm(bat)}  <b>{runs}</b> ({balls}b){extra}</blockquote>")
+
+
+def out_text(head: str, quote: str, rows: str) -> str:
+    """Wicket / duck post. `quote` is already HTML-safe."""
+    return f"{head}\n<blockquote><i>“{quote}”</i></blockquote>\n<blockquote>{rows}</blockquote>"
 
 
 async def celebrate(ctx, g, bat, before: int):
@@ -1416,6 +1453,7 @@ async def _final_flush(app):
         pass
     try:
         persist_live_team_matches(force=True)
+        persist_matches()
         import tournament_mode
         tournament_mode.flush()
     except Exception:
@@ -5106,17 +5144,15 @@ async def _resolve(ctx, g: Game, shot: int):
         else:
             kind, wq = "BOWLED", rq(BOWLED_QUOTES)
         _log(g, ovs, "W", bat, bowl, kind)
-        text = (f"💥 <b>WICKET!</b> {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b)\n"
-                f"<blockquote><i>“{wq}”</i></blockquote>"
-                f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
+        figs = f"🎯 {nm(bowl)}  <b>{bowl.wickets}/{bowl.runs_conceded}</b>"
+        text = out_text("☝️ <b>𝗢𝗨𝗧!</b> 💥", wq, f"🏏 {nm(bat)}  <b>{bat.runs}</b> ({bat.balls}b)\n{figs}")
         if bat.runs == 0:  # ducks get a short post
-            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bat.balls}b)\n<blockquote><i>“{rq(DUCK_SHORT)}”</i></blockquote>"
-                    f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>")
+            text = out_text(f"🦆 <b>{kind}!</b> 🦆", rq(DUCK_SHORT), f"🏏 {nm(bat)}  <b>0</b> ({bat.balls}b)\n{figs}")
         await say_media(ctx, g.chat_id, "duck" if bat.runs == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
-                            f"🎩 <b>HAT-TRICK!</b>\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
+                            f"🎩✨ <b>𝗛𝗔𝗧-𝗧𝗥𝗜𝗖𝗞</b> ✨🎩\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
         g.bat_idx += 1
         g.form = []
         if g.bat_idx >= len(g.order):
@@ -5138,8 +5174,7 @@ async def _resolve(ctx, g: Game, shot: int):
         said = random.choice(RUN_QUOTES[shot])
         _log(g, ovs, shot, bat, bowl, said)
         await say_media(ctx, g.chat_id, f"run_{shot}",
-                        f"{RUN_ICON[shot]} <b>{RUN_TAG[shot]}</b>\n{quote_block(said)}"
-                        f"👤 {nm(bat)} · <b>{bat.runs}</b> ({bat.balls}b)\n⚾ {nm(bowl)}")
+                        shot_text(shot, said, bat, bat.runs, bat.balls, bowl))
         bat.fifties += before < 50 <= bat.runs
         bat.hundreds += before < 100 <= bat.runs
         await celebrate(ctx, g, bat, before)
@@ -5147,11 +5182,28 @@ async def _resolve(ctx, g: Game, shot: int):
     if g.duel and g.bat_idx == 1 and bat.runs > g.players[g.order[0]].runs:
         await finish_duel(ctx, g)  # the chaser has passed the target
         return
+    # 1v1 over limit: the innings ends once the batter has faced all the balls (and was not just out)
+    if g.duel and g.duel_overs and striker_is(g, bat) and bat.balls >= g.duel_overs * 6:
+        await say(ctx, g.chat_id, f"🔔 <b>INNINGS OVER</b>\n<blockquote>{nm(bat)} · <b>{bat.runs}</b> "
+                                  f"({bat.balls}b) · {g.duel_overs} overs done</blockquote>")
+        g.bat_idx += 1
+        g.form = []
+        if g.bat_idx >= len(g.order):
+            await finish(ctx, g)
+            return
+        if g.bowler_id == g.order[g.bat_idx]:
+            pick_bowler(g)
+        await solo_new_batter(ctx, g)
+        await say(ctx, g.chat_id, f"🎯 {nm(striker(g))} needs <b>{g.players[g.order[0]].runs + 1}</b> to win!")
     if g.spell_balls >= g.spell:
         pick_bowler(g)
         await say(ctx, g.chat_id, f"🔔 <b>OVER COMPLETE</b>\n{quote_block(random.choice(NEXT_BOWLER_QUOTES))}"
                                   f"⚾ Next bowler: {nm(g.players[g.bowler_id])}")
     await call_bowl(ctx, g)
+
+
+def striker_is(g, p) -> bool:
+    return g.bat_idx < len(g.order) and g.order[g.bat_idx] == p.uid
 
 
 def solo_table_html(ps, removed, potm, orange, purple, reward_txt) -> str:
@@ -5642,6 +5694,10 @@ async def _recover_live_team_matches(ctx):
         if not g.tour:
             continue
         try:
+            await say(ctx, g.chat_id, RESTART_NOTE)
+        except Exception:
+            logging.getLogger("cricket").exception("could not announce the restore in %s", g.chat_id)
+        try:
             await _rearm_team_match(ctx, g)
             recovered += 1
         except Exception:
@@ -5650,6 +5706,136 @@ async def _recover_live_team_matches(ctx):
     persist_live_team_matches()
     if recovered:
         logging.getLogger("cricket").warning("Restored %s live tournament match(es) after restart", recovered)
+
+
+# ---------- restart recovery for every running match (tournament matches use the snapshots above) ----------
+MATCH_SNAP_KEY = "live_matches_all"
+_SNAP = {"matches": {}, "blob": None}  # last saved snapshot of each running match
+SOLO_STABLE_STATES = ("await_bowl", "await_bat", "toss", "toss_choice")
+RESTART_NOTE = ("🔄 <b>Bot restarted!</b>\n<blockquote>✅ Match restored. "
+                "Carry on from where you left off.</blockquote>")
+
+
+def _enc(v):
+    """Match state -> JSON, keeping sets, tuples, number keys and players."""
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    if isinstance(v, Player):
+        return {"$p": dict(v.__dict__)}
+    if isinstance(v, dict):
+        return {"$d": [[_enc(k), _enc(x)] for k, x in v.items()]}
+    if isinstance(v, (set, tuple)):
+        return {"$s" if isinstance(v, set) else "$t": [_enc(x) for x in v]}
+    if isinstance(v, list):
+        return [_enc(x) for x in v]
+    raise TypeError(type(v).__name__)
+
+
+def _dec(v):
+    if isinstance(v, list):
+        return [_dec(x) for x in v]
+    if not isinstance(v, dict):
+        return v
+    if "$p" in v:
+        return Player(**v["$p"])
+    if "$d" in v:
+        return {_dec(k): _dec(x) for k, x in v["$d"]}
+    if "$s" in v:
+        return {_dec(x) for x in v["$s"]}
+    return tuple(_dec(x) for x in v["$t"])
+
+
+def _snap_state(g) -> dict:
+    out = {}
+    for k, v in g.__dict__.items():
+        try:
+            out[k] = _enc(v)
+        except TypeError:  # Telegram message objects and the like are not needed after a restart
+            pass
+    return out
+
+
+def persist_matches():
+    """Save solo, 1v1, /vsbot and friendly team matches. A ball in progress keeps the previous snapshot."""
+    try:
+        old, new = _SNAP["matches"], {}
+        running = [("solo", g, g.state in SOLO_STABLE_STATES) for g in list(games.values())]
+        running += [("team", g, g.state in LIVE_TEAM_MATCH_STABLE_STATES and not g.resolving)
+                    for g in list(tgames.values()) if not g.tour]
+        for kind, g, stable in running:
+            key = f"{kind}:{g.chat_id}"
+            if stable:
+                new[key] = _snap_state(g)
+            elif g.state == "busy" and key in old:
+                new[key] = old[key]
+        blob = json.dumps(new, sort_keys=True)
+        if blob != _SNAP["blob"]:
+            STORE.save_json(MATCH_SNAP_KEY, {"matches": new})
+            _SNAP["matches"], _SNAP["blob"] = new, blob
+    except Exception:
+        logging.getLogger("cricket").exception("could not save the running matches")
+
+
+async def _persist_matches_job(ctx):
+    persist_matches()
+
+
+def restore_matches() -> list:
+    """Rebuild the saved matches in memory. -> the restored match objects."""
+    done = []
+    try:
+        saved = (STORE.load_json(MATCH_SNAP_KEY, {}) or {}).get("matches") or {}
+    except Exception:
+        logging.getLogger("cricket").exception("could not load the saved matches")
+        return done
+    _SNAP["matches"] = saved
+    for key, raw in saved.items():
+        try:
+            kind = key.split(":")[0]
+            cls = Game if kind == "solo" else TeamGame
+            state = {k: _dec(v) for k, v in raw.items()}
+            chat_id = state["chat_id"]
+            if chat_id in games or chat_id in tgames:
+                continue
+            g = cls(**{k: v for k, v in state.items() if k in cls.__dataclass_fields__})
+            g.__dict__.update({k: v for k, v in state.items() if k not in cls.__dataclass_fields__})
+            g.__dict__.pop("busy_since", None)
+            g.__dict__.pop("busy_phase", None)
+            (games if kind == "solo" else tgames)[chat_id] = g
+            for uid in g.players:
+                if uid > 0 and uid != getattr(g, "ai_uid", 0):
+                    ug_add(uid, chat_id)
+            done.append(g)
+        except Exception:
+            logging.getLogger("cricket").exception("could not restore match %s", key)
+    return done
+
+
+async def _recover_matches(ctx):
+    """Tell each group, then send the prompt the match was waiting for. No ball is replayed."""
+    for g in ctx.job.data:
+        if (games.get(g.chat_id) is not g) and (tgames.get(g.chat_id) is not g):
+            continue  # ended in the meantime
+        try:
+            await say(ctx, g.chat_id, RESTART_NOTE)
+        except Exception:
+            logging.getLogger("cricket").exception("could not announce the restore in %s", g.chat_id)
+        try:
+            if isinstance(g, TeamGame):
+                if is_paused(g):
+                    await say(ctx, g.chat_id, PAUSE_MSG)
+                else:
+                    await _rearm_team_match(ctx, g)
+            elif g.state == "await_bowl":
+                await call_bowl(ctx, g)
+            elif g.state == "await_bat":
+                await call_bat(ctx, g)
+            elif g.state == "toss":
+                await start_duel(ctx, g)
+            elif g.state == "toss_choice":
+                ctx.application.create_task(_duel_ask(ctx, g, g.players[g.order[0]]))
+        except Exception:
+            logging.getLogger("cricket").exception("could not resume the match in %s", g.chat_id)
 
 
 async def _persist_live_team_matches_job(ctx):
@@ -8470,18 +8656,19 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
             kind = "TIMED OUT"
             line = f"<b>TIMED OUT</b> · walked off the field!\n<blockquote><i>“{rq(TIMED_QUOTES)}”</i></blockquote>"
         _log(g, ovs, "W", bat, bowl, kind)
-        text = (f"💥 <b>WICKET!</b> {nm(bat)} · <b>{br}</b> ({bb}b)\n"
-                + (f"<blockquote><i>“{wq}”</i></blockquote>" if kind == "BOWLED" else f"{line}\n")
-                + ("" if timed_out or lives_out or zero_out else f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n")
-                + f"📊 {score_line(g)}")
+        figs = "" if timed_out or lives_out or zero_out else f"\n🎯 {nm(bowl)}  <b>{bowl.wickets}/{bowl.runs_conceded}</b>"
+        rows = f"🏏 {nm(bat)}  <b>{br}</b> ({bb}b){figs}\n📊 {score_line(g)}"
         if kind in ("DUCK", "GOLDEN DUCK"):  # ducks get a short post
-            text = (f"🦆 <b>{kind}!</b> {nm(bat)} · <b>0</b> ({bb}b)\n<blockquote><i>“{rq(DUCK_SHORT)}”</i></blockquote>"
-                    f"⚾ {nm(bowl)} · <b>{bowl.wickets}/{bowl.runs_conceded}</b>\n📊 {score_line(g)}")
+            text = out_text(f"🦆 <b>{kind}!</b> 🦆", rq(DUCK_SHORT), rows)
+        elif kind == "BOWLED":
+            text = out_text("☝️ <b>𝗢𝗨𝗧!</b> 💥", wq, rows)
+        else:  # timed out / out of lives / too many dots: `line` explains it
+            text = f"☝️ <b>𝗢𝗨𝗧!</b> 💥\n{line}\n<blockquote>{rows}</blockquote>"
         await say_media(ctx, g.chat_id, "duck" if br == 0 else "wicket", text)
         if bowl.wkt_streak == 3:
             bowl.hattricks += 1
             await say_media(ctx, g.chat_id, "hattrick",
-                            f"🎩 <b>HAT-TRICK!</b>\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
+                            f"🎩✨ <b>𝗛𝗔𝗧-𝗧𝗥𝗜𝗖𝗞</b> ✨🎩\n{quote_block(random.choice(HATTRICK_QUOTES))}{nm(bowl)} takes three in three balls!")
     else:
         before = bs_runs(g, bat)
         bowl.wkt_streak = 0
@@ -8496,9 +8683,8 @@ async def _t_resolve_impl(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         said = random.choice(RUN_QUOTES[shot])
         _log(g, ovs, shot, bat, bowl, said)
         await say_media(ctx, g.chat_id, f"run_{shot}",
-                        f"{RUN_ICON[shot]} <b>{RUN_TAG[shot]}</b>\n{quote_block(said)}"
-                        f"👤 {nm(bat)} · <b>{bs_runs(g, bat)}</b> ({bs_balls(g, bat)}b)\n⚾ {nm(bowl)}\n"
-                        f"📊 {score_line(g)}{life_msg}")
+                        shot_text(shot, said, bat, bs_runs(g, bat), bs_balls(g, bat), bowl,
+                                  f"\n📊 {score_line(g)}{life_msg}"))
         await celebrate(ctx, g, bat, before)
         ps_before = pship_add(g, bat, shot)
         if shot % 2:  # odd runs: batters cross
@@ -9467,10 +9653,49 @@ async def t_finish(ctx, g: TeamGame):
 DUEL_SECONDS = 120
 
 
+def duel_format(g: Game) -> str:
+    return f"{g.duel_overs} overs each (or until you get out)" if g.duel_overs else "Unlimited: bat until you get out"
+
+
+def duel_kb(g: Game):
+    label = g.duel_overs or "Unlimited"
+    return Markup([[Btn("⚔️ Accept Challenge", callback_data="duel:accept")],
+                   [Btn(f"🔢 Overs: {label}", callback_data="duel:overs")]])
+
+
+async def duel_overs_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """The Overs button under a 1v1 challenge: only the challenger can change it."""
+    q = update.callback_query
+    g = games.get(q.message.chat_id)
+    if not g or not g.duel or g.state != "lobby":
+        return await q.answer("This challenge is no longer open.", show_alert=True)
+    if q.from_user.id != g.host_id:
+        return await q.answer("Only the challenger can set the overs.", show_alert=True)
+    await q.answer()
+    part = q.data.split(":")
+    if part[1] == "overs":  # show the choices
+        kb = Markup([[Btn("2", callback_data="duel:ov:2"), Btn("5", callback_data="duel:ov:5"),
+                      Btn("10", callback_data="duel:ov:10")],
+                     [Btn("♾ Unlimited", callback_data="duel:ov:0")]])
+        try:
+            await q.edit_message_reply_markup(reply_markup=kb)
+        except TelegramError:
+            pass
+        return
+    g.duel_overs = int(part[2])
+    try:
+        if q.message.caption is not None:
+            await q.edit_message_caption(caption=duel_text(g), parse_mode=HTML, reply_markup=duel_kb(g))
+        else:
+            await q.edit_message_text(duel_text(g), parse_mode=HTML, reply_markup=duel_kb(g))
+    except TelegramError:
+        pass
+
+
 def duel_text(g: Game) -> str:
     return (f"<b>『 ⚔️ 1V1 CHALLENGE 』</b>\n{LINE}\n"
             f"👤 Challenger : {nm(g.players[g.host_id])}\n"
-            f"🏏 Format - Bat until you get out\n\n"
+            f"🏏 Format - {duel_format(g)}\n\n"
             f"⏳ Challenge auto closes in <b>{DUEL_SECONDS} seconds</b>.\n"
             f"Tap the button below to accept the challenge 👇")
 
@@ -9523,8 +9748,7 @@ async def duel_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     g.players[user.id] = Player(user.id, user.full_name)
     ug_add(user.id, chat.id)
     games[chat.id] = g
-    g.duel_msg = await say_media(ctx, chat.id, "duel", duel_text(g),
-                                 Markup([[Btn("⚔️ Accept Challenge", callback_data="duel:accept")]]))
+    g.duel_msg = await say_media(ctx, chat.id, "duel", duel_text(g), duel_kb(g))
     ctx.job_queue.run_once(duel_expire, DUEL_SECONDS, data=chat.id, name=f"duel:{chat.id}")
 
 
@@ -9698,7 +9922,7 @@ async def duel_begin(ctx, g: Game, choice: str):
     await say(ctx, g.chat_id,
               f"<b>『 ⚔️ 1V1 ARENA: LIVE 』</b>\n{LINE}\n"
               f"🏏 Batting: {nm(first)}\n🎯 Bowling: {nm(second)} (send your numbers in DM)\n\n"
-              f"Format: bat until you get out. The winner is decided by runs "
+              f"Format: {duel_format(g)}. The winner is decided by runs "
               f"(then wickets if the runs are level).")
     await solo_new_batter(ctx, g)  # opening batter
     await call_bowl(ctx, g)
@@ -10592,6 +10816,10 @@ def main():
                                     name="persist-live-team-matches")
     except Exception as e:  # pragma: no cover - the rest of the bot still runs without it
         logging.getLogger("cricket").warning("Tournament mode not loaded: %s", e)
+    restored = restore_matches()  # solo, 1v1, /vsbot and friendly team matches
+    if restored:
+        app.job_queue.run_once(_recover_matches, 3, data=restored, name="restore-matches")
+    app.job_queue.run_repeating(_persist_matches_job, interval=2, first=5, name="persist-matches")
     try:  # Club mode (club_mode.py) - 10 clubs, owners, squads, league table; shown in the mini app too
         import club_mode
         club_mode.setup(sys.modules[__name__])
@@ -10624,6 +10852,7 @@ def main():
     app.add_handler(CommandHandler("startlog", startlog_cmd))
     app.add_handler(CommandHandler("stoplog", stoplog_cmd))
     app.add_handler(CallbackQueryHandler(duel_cb, pattern=r"^duel:accept$"))
+    app.add_handler(CallbackQueryHandler(duel_overs_cb, pattern=r"^duel:(overs|ov:(0|2|5|10))$"))
     app.add_handler(CallbackQueryHandler(duel_toss_cb, pattern=r"^duel:toss:[HT]$"))
     app.add_handler(CallbackQueryHandler(duel_opt_cb, pattern=r"^duel:opt:(bat|bowl)$"))
     app.add_handler(CommandHandler(["broadcast", "dummybroadcast"], broadcast))
