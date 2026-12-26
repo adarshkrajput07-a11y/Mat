@@ -8562,10 +8562,10 @@ def new_bowler_text(uid: int, name: str, over: str = "", call: str = "you're up!
     eco = f"{runs * 6 / balls:.2f}" if balls else "—"
     jersey = jersey_of(uid)
     tag = f"#{jersey} " if jersey is not None else ""
-    return (f"⚾ <b>𝗡𝗘𝗪 𝗕𝗢𝗪𝗟𝗘𝗥</b>\n"
-            f"<blockquote>🔥 <b>{tag}{html.escape(name)}</b>" + (f"\n🔢 Over <b>{over}</b>" if over else "") +
-            f"\n🎖 <b>{wkts}</b> Wkts · <b>{eco}</b> Eco · <b>{hats}</b> Hat-trick{'' if hats == 1 else 's'}</blockquote>\n"
-            f"👉 {link(uid, name)}, {call}")
+    return (f"🎳 <b>𝗡𝗘𝗪 𝗕𝗢𝗪𝗟𝗘𝗥</b>" + (f"  ·  Over <b>{over}</b>" if over else "") + "\n"
+            f"<blockquote>⚾ <b>{tag}{html.escape(name)}</b> takes the ball\n"
+            f"Wickets <b>{wkts}</b>  |  Economy <b>{eco}</b>  |  Hat-tricks <b>{hats}</b></blockquote>\n"
+            f"📩 {link(uid, name)}, {call}")
 
 
 def new_bowler_kb(ctx):
