@@ -1984,8 +1984,17 @@ async def teamofthemonth_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if ctx.args and ctx.args[0].lower() == "last":
         day = day.replace(day=1) - datetime.timedelta(days=1)
     users = MONTHLY.get(day.strftime("%Y-%m"), {})
+    all_time = False
+    if len(users) < 11:  # not enough monthly data yet: use career stats
+        career = {}
+        for r in STORE.all_stats():
+            if r.get("matches"):
+                uid = r.get("uid", r.get("id"))
+                career[str(uid if uid is not None else r.get("name"))] = {k: v for k, v in r.items() if v is not None}
+        if len(career) > len(users):
+            users, all_time = career, True
     if not users:
-        return await msg.reply_text(f"🗓 No finished matches recorded for <b>{day:%B %Y}</b> yet.", parse_mode=HTML)
+        return await msg.reply_text("🗓 No finished matches recorded yet.", parse_mode=HTML)
     xi = pick_xi(users)
     picked = [p for role in xi.values() for p in role]
     value = lambda r: (r.get("runs", 0) + r.get("fours", 0) + r.get("sixes", 0) * 2 + r.get("wkts", 0) * 20
@@ -2005,7 +2014,9 @@ async def teamofthemonth_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if rows:
             blocks.append(f"{head}\n<blockquote>" + "\n".join(rows) + "</blockquote>")
     note = "" if number == 11 else f"\n<i>Only {number} players so far. Play more to fill the XI!</i>"
-    await msg.reply_text(f"🏆 <b>TEAM OF THE MONTH</b> 🏆\n📅 {day:%B %Y}\n{LINE}\n"
+    title, period = (("ALL-TIME XI", f"Career stats · {day:%B} XI needs 11 players first") if all_time
+                     else ("TEAM OF THE MONTH", f"{day:%B %Y}"))
+    await msg.reply_text(f"🏆 <b>{title}</b> 🏆\n📅 {period}\n{LINE}\n"
                          + "\n".join(blocks) + note, parse_mode=HTML)
 
 
