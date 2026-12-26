@@ -659,7 +659,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
              "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group\n/halloffame · records, legends, winners</blockquote>"
-             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/today · your stats for today\n/teamofthemonth · best XI of the month\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
+             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/today · your stats for today\n/target · runs needed in the chase\n/teamofthemonth · best XI of the month\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
 def menu_kb(uid: int):
@@ -1912,6 +1912,37 @@ def daily_add(updates):
         STORE.save_json("daily", DAILY)
     except Exception as e:  # never break a finished match because of this
         print("[daily] could not save:", e)
+
+
+async def target_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/target - runs needed in the chase that is on right now."""
+    msg, chat_id = update.effective_message, update.effective_chat.id
+    tg, g = tgames.get(chat_id), games.get(chat_id)
+    if tg:
+        if tg.innings == (4 if tg.test else 2) and tg.target:
+            need = max(tg.target - tg.score, 0)
+            text = f"🎯 <b>TARGET {tg.target}</b>\n{team_label(tg, tg.bat)}: <b>{tg.score}</b>\nNeed <b>{need}</b>"
+            if not tg.test:
+                left = max(tg.overs * 6 - tg.balls, 0)
+                text += f" from <b>{left}</b> balls"
+                if left:
+                    text += f"\nRequired run rate <b>{need * 6 / left:.2f}</b>"
+        else:
+            text = "⏳ No target yet. It is set when the chase starts."
+    elif g and g.duel and g.state not in ("lobby", "setup"):
+        if g.bat_idx == 1:
+            first, chaser = g.players[g.order[0]], g.players[g.order[1]]
+            need = max(first.runs + 1 - chaser.runs, 0)
+            text = f"🎯 <b>TARGET {first.runs + 1}</b>\n{nm(chaser)}: <b>{chaser.runs}</b>\nNeed <b>{need}</b>"
+            if g.duel_overs:
+                text += f" from <b>{max(g.duel_overs * 6 - chaser.balls, 0)}</b> balls"
+        else:
+            text = "⏳ No target yet. It is set when the second innings starts."
+    elif g:
+        text = "Solo matches have no target."
+    else:
+        text = "No match is running here."
+    await msg.reply_text(text, parse_mode=HTML)
 
 
 async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4885,9 +4916,8 @@ async def call_bowl(ctx, g: Game):
         else:
             await say_media_tmp(ctx, g.chat_id, "bowling_call",
                       f"🔥 <b>𝗧𝗛𝗘 𝗥𝗨𝗡-𝗨𝗣</b>\n"
-                      f"<blockquote>⚾ {big_nm(bowler)}\n⚔️ charging in at {big_nm(striker(g))}\n🔢 {ball_label(g)}</blockquote>\n"
-                      + ("🤖 <i>Running in to bowl...</i>" if ai_bowls
-                         else f"📩 {nm(bowler)}, send your number in the bot's DM!"),
+                      f"<blockquote>⚾ {nm(bowler)} is bowling to {nm(striker(g))}</blockquote>\n"
+                      + ("🤖 <i>Running in to bowl...</i>" if ai_bowls else f"📩 {nm(bowler)}, check your DM to bowl"),
                       None if ai_bowls else Markup([[Btn("🎯 Deliver Bowl", url=dm_url)]]),
                       tag="bowl")
     except Exception:  # e.g. a flood limit: still start the timer below so the match can't freeze
@@ -5094,6 +5124,12 @@ def hattrick_ball(g, bowler_id) -> bool:
     return bool(p and p.wkt_streak == 2)
 
 
+def spell_line(ball: int, total: int) -> str:
+    """'Spell Ball 3/6' with a small tracker (long spells show the numbers only)."""
+    dots = "  " + "●" * ball + "○" * (total - ball) if 0 < ball <= total <= 12 else ""
+    return f"<blockquote>Spell Ball  <b>{ball}/{total}</b>{dots}</blockquote>"
+
+
 async def call_bat(ctx, g: Game):
     await sweep(ctx, g.chat_id)  # the bowling call is no longer needed
     g.state = "await_bat"
@@ -5102,8 +5138,8 @@ async def call_bat(ctx, g: Game):
     try:
         await say_media_tmp(ctx, g.chat_id, "face_ball",
                   f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b>\n{warn}"
-                  f"<blockquote>🏏 {big_nm(bt)}\n📊 <b>{bt.runs}</b> ({bt.balls}) · {ball_label(g)}</blockquote>\n"
-                  f"👉 {nm(bt)}, your shot! Type <b>1–6</b> in the group", tag="bat")
+                  f"{spell_line((g.players[g.bowler_id].balls_bowled % 6 if g.duel else g.spell_balls) + 1, 6 if g.duel else g.spell)}\n"
+                  f"🏏 Batter {nm(bt)}, send your shot here! <b>[1-6]</b>", tag="bat")
     except Exception:
         logging.getLogger("cricket").exception("could not post FACE THE BALL in %s", g.chat_id)
     schedule_move(ctx, g)
@@ -8589,9 +8625,9 @@ async def call_tbowl(ctx, g: TeamGame):
     if g.__dict__.pop("skip_call", None) != bowler.uid:  # the New Bowler message already made this call
         await say_media_tmp(ctx, g.chat_id, "bowling_call",
                         f"🔥 <b>𝗧𝗛𝗘 𝗥𝗨𝗡-𝗨𝗣</b>\n"
-                        f"<blockquote>⚾ {big_nm(bowler)}\n⚔️ charging in at {big_nm(bat)}\n🔢 Over {ov_tag(g)} · Ball {ball}/6"
-                        + ((" · 🔥 <b>POWER BALL</b> (bowl 1–6)" if test_power_ball(bat) else " · bowl 1–3") if g.test else "")
-                        + f"</blockquote>\n📩 {nm(bowler)}, send your number in the bot's DM!",
+                        f"<blockquote>⚾ {nm(bowler)} is bowling to {nm(bat)}</blockquote>\n"
+                        + (("🔥 <b>POWER BALL</b> (bowl 1–6)\n" if test_power_ball(bat) else "Bowl 1–3\n") if g.test else "")
+                        + f"📩 {nm(bowler)}, check your DM to bowl",
                         Markup([[Btn("🎯 Deliver Bowl", url=f"https://t.me/{ctx.bot.username}")]]))
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     await dm_ready(ctx, bowler.uid,
@@ -8635,17 +8671,13 @@ async def call_tbat(ctx, g: TeamGame):
                     f"<b>{max(TEST_MAX_ZEROS - sp.ov_zeros, 0)}</b>\n🔥 Power ball in <b>{to_pow}</b>")
         await say_media_tmp(ctx, g.chat_id, "face_ball",
                             f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b>\n{HATTRICK_WARN if ht else ''}"
-                            f"<blockquote>🏏 {big_nm(sp)}\n📊 <b>{sp.inn_runs}</b> ({sp.inn_balls}) · Over {ov_tag(g)} · "
-                            f"Ball {g.balls % 6 + 1}/6\n❤️ Lives: {hearts(sp)} <b>({sp.lives})</b></blockquote>\n"
-                            f"👉 {nm(sp)}, your shot!\n{rule}{chase_line(g)}")
+                            f"{spell_line(g.balls % 6 + 1, 6)}\n"
+                            f"🏏 Batter {nm(sp)}, send your shot here!  {hearts(sp)}\n{rule}")
         return
     await say_media_tmp(ctx, g.chat_id, "face_ball",
                     f"🚨 <b>𝗕𝗔𝗟𝗟 𝗗𝗘𝗟𝗜𝗩𝗘𝗥𝗘𝗗!</b>\n{HATTRICK_WARN if ht else ''}"
-                    f"<blockquote>🏏 {big_nm(g.players[g.striker])}\n"
-                    f"📊 <b>{g.players[g.striker].runs}</b> ({g.players[g.striker].balls}) · Over "
-                    f"{g.balls // 6 + 1}/{g.overs} · Ball {g.balls % 6 + 1}/6"
-                    f"{chase_line(g)}</blockquote>\n"
-                    f"👉 {nm(g.players[g.striker])}, your shot! Type <b>{'1' if ht else '0'}–6</b> in the group")
+                    f"{spell_line(g.balls % 6 + 1, 6)}\n"
+                    f"🏏 Batter {nm(g.players[g.striker])}, send your shot here! <b>[{'1' if ht else '0'}-6]</b>")
 
 
 async def team_shot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -11003,6 +11035,7 @@ def main():
     app.add_handler(CommandHandler("skipdrinkbreak", skipdrinkbreak_cmd, filters=grp))
     app.add_handler(CommandHandler("score", score_cmd, filters=grp))
     app.add_handler(CommandHandler("today", today_cmd))
+    app.add_handler(CommandHandler("target", target_cmd, filters=grp))
     app.add_handler(CommandHandler("teamofthemonth", teamofthemonth_cmd))
     app.add_handler(CallbackQueryHandler(board_refresh_cb, pattern=r"^sb:ref$"))
     app.add_handler(CommandHandler("testscore", testscore_cmd))
