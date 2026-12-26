@@ -9910,8 +9910,11 @@ DUEL_TOSS_SECONDS = 30
 
 
 async def start_duel(ctx, g: Game):
-    """One of the two challengers (picked at random) calls the toss: Heads or Tails."""
+    """1v1 has no toss: who bats first is random and play starts at once. /vsbot keeps its toss."""
     g.order = list(g.players)
+    if not g.ai:
+        random.shuffle(g.order)
+        return await duel_begin(ctx, g, "bat")
     g.duel_caller = g.host_id if g.ai else random.choice(g.order)
     g.state = "toss"
     caller = g.players[g.duel_caller]
@@ -10020,16 +10023,12 @@ async def duel_opt_timeout(ctx):
 async def duel_begin(ctx, g: Game, choice: str):
     cancel_jobs(ctx, f"duel:{g.chat_id}")
     g.state = "starting"
-    winner_id = g.order[0]
     if choice == "bowl":
         g.order.reverse()  # the toss winner bowls, the other player bats first
     g.bat_idx, g.bowl_ptr = 0, 0
     pick_bowler(g)           # the other player bowls
     first, second = g.players[g.order[0]], g.players[g.order[1]]
     await sweep(ctx, g.chat_id)  # the bat/bowl question is answered
-    if not g.ai:  # /vsbot has no toss to report
-        await say(ctx, g.chat_id, toss_done_text(nm(g.players[winner_id]), choice))
-        await asyncio.sleep(1)
     await say(ctx, g.chat_id,
               f"<b>『 ⚔️ 1V1 ARENA: LIVE 』</b>\n{LINE}\n"
               f"🏏 Batting: {nm(first)}\n🎯 Bowling: {nm(second)} (send your numbers in DM)\n\n"
