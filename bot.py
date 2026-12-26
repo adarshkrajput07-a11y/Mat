@@ -1874,9 +1874,9 @@ async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     left = int((datetime.datetime.combine(now.date() + datetime.timedelta(days=1),
                                           datetime.time(), _IST) - now).total_seconds())
     g = lambda k: r.get(k, 0)
-    head = (f"╭───── ⚡ <b>MATRIX DAY REPORT</b> ⚡ ─────╮\n"
-            f"🧢 <b>{html.escape(user.full_name)}</b>  ·  📅 {now.day} {now:%b}\n")
-    foot = f"╰─ 🕛 New day in <b>{left // 3600}h {left % 3600 // 60}m</b> (IST)"
+    head = (f"✨ <b>𝗠𝗔𝗧𝗥𝗜𝗫 𝗗𝗔𝗬 𝗥𝗘𝗣𝗢𝗥𝗧</b> ✨\n\n"
+            f"<blockquote>👤 <b>{html.escape(user.full_name)}</b>\n🗓 {now.day} {now:%B %Y}</blockquote>\n")
+    foot = f"⏳ <i>Fresh report in {left // 3600}h {left % 3600 // 60}m (IST)</i>"
     if not g("matches"):
         return await msg.reply_text(head + "<blockquote>🪑 Still on the bench today.\n"
                                     "Finish one match to open your report!</blockquote>\n" + foot,
@@ -1898,7 +1898,6 @@ async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     eco = f"{g('conceded') * 6 / g('bowl_balls'):.1f}" if g("bowl_balls") else "—"
     overs = f"{g('bowl_balls') // 6}.{g('bowl_balls') % 6}"
     rate = g("wins") * 100 // g("matches")
-    bar = "▰" * round(rate / 10) + "▱" * (10 - round(rate / 10))
 
     notes = []
     if g("potm"):
@@ -1917,18 +1916,20 @@ async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (
         head +
         f"<blockquote><b>{title}</b>\n"
-        f"{medal} Day rank <b>#{rank}</b> of {len(players)}  ·  💠 <b>{mine}</b> impact pts</blockquote>\n"
-        f"<blockquote>🎮 <b>{g('matches')}</b> played  ·  ✅ <b>{g('wins')}</b> won  ·  "
-        f"❌ <b>{g('matches') - g('wins')}</b> not won\n{bar}  <b>{rate}%</b></blockquote>\n"
-        f"<blockquote>🏏 <b>BATTING</b>\n"
-        f"├ Runs  <b>{g('runs')}</b> ({g('balls')} balls)\n"
-        f"├ Strike rate  <b>{sr:.1f}</b>\n"
-        f"└ 4s <b>{g('fours')}</b>  ·  6s <b>{g('sixes')}</b></blockquote>\n"
-        f"<blockquote>⚾ <b>BOWLING</b>\n"
-        f"├ Wickets  <b>{g('wkts')}</b>\n"
-        f"├ Overs  <b>{overs}</b>  ·  Runs given <b>{g('conceded')}</b>\n"
-        f"└ Economy  <b>{eco}</b></blockquote>\n"
-        + (f"<blockquote>✨ <b>HIGHLIGHTS</b>\n" + "\n".join(notes) + "</blockquote>\n" if notes else "")
+        f"{medal} Day Rank  <b>#{rank}</b> of {len(players)}\n"
+        f"💎 Impact  <b>{mine}</b> pts</blockquote>\n"
+        f"<blockquote>🏏 <b>𝗕𝗔𝗧𝗧𝗜𝗡𝗚</b>\n"
+        f"Runs  <b>{g('runs')}</b> <i>({g('balls')} balls)</i>\n"
+        f"Strike Rate  <b>{sr:.1f}</b>\n"
+        f"Fours  <b>{g('fours')}</b>   •   Sixes  <b>{g('sixes')}</b></blockquote>\n"
+        f"<blockquote>🎯 <b>𝗕𝗢𝗪𝗟𝗜𝗡𝗚</b>\n"
+        f"Wickets  <b>{g('wkts')}</b>\n"
+        f"Overs  <b>{overs}</b>   •   Runs Given  <b>{g('conceded')}</b>\n"
+        f"Economy  <b>{eco}</b></blockquote>\n"
+        f"<blockquote>🏆 <b>𝗥𝗘𝗦𝗨𝗟𝗧𝗦</b>\n"
+        f"Played  <b>{g('matches')}</b>   •   Won  <b>{g('wins')}</b>\n"
+        f"Win Rate  <b>{rate}%</b></blockquote>\n"
+        + (f"<blockquote>🌟 <b>𝗛𝗜𝗚𝗛𝗟𝗜𝗚𝗛𝗧𝗦</b>\n" + "\n".join(notes) + "</blockquote>\n" if notes else "")
         + foot)
     await msg.reply_text(text, parse_mode=HTML)
 
