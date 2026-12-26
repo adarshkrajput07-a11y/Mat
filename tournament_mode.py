@@ -3131,7 +3131,14 @@ async def _begin_presence(ctx, t, m):
         return
     pk["stage"], pk["here"] = "presence", {"a": False, "b": False}
     text, markup = _presence_view(t, m, pk)
-    sent = await B.say(ctx, m["venue"], text, markup)
+    sent = None
+    if getattr(B, "MEDIA", {}).get("tour_presence") and _vis_len(text) <= 1024:
+        try:  # /addfile presence : picture / GIF / video above the buttons
+            sent = await B.say_media(ctx, m["venue"], "tour_presence", text, markup)
+        except TelegramError:
+            logging.getLogger("cricket").exception("could not send the presence picture")
+    if sent is None:
+        sent = await B.say(ctx, m["venue"], text, markup)
     pk["pmsg"] = sent
     pk.setdefault("msgs", []).append(sent.message_id)
     ctx.job_queue.run_once(_presence_timeout, PRESENCE_SECS, data=(t["id"], m["no"]), name=_pc_job(t["id"], m["no"]))

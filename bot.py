@@ -160,7 +160,7 @@ ALIASES.update({
     # Tournament mode media (/addfile tourwelcome ...)
     "tourwelcome": "tour_welcome", "tourtable": "tour_table", "tourlineup": "tour_lineup",
     "tourstart": "tour_start", "tourresult": "tour_result", "toursuper": "tour_super",
-    "tourplayoffs": "tour_playoffs", "tourfinal": "tour_final", "tourchampion": "tour_champion",
+    "tourplayoffs": "tour_playoffs", "tourfinal": "tour_final", "presence": "tour_presence", "tourpresence": "tour_presence", "tourchampion": "tour_champion",
     "tourorange": "tour_orange", "tourpurple": "tour_purple", "tourmvp": "tour_mvp",
     "tourrecords": "tour_records",
     # Team-match media: /addfile bowlingsquad (banner of the /bowling list), battingsquad (/batting list),
@@ -181,7 +181,7 @@ KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, gro
             "lobby, arena, bowling, facetheball, newbatter, newbowler, scorecard, potm, usercard, "
             "1v1, 2v2, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
             "aucbid, aucsold, aucunsold, auctrophy, auclobby, aucplayer, tourwelcome, tourtable, tourlineup, "
-            "tourstart, tourresult, toursuper, tourplayoffs, tourfinal, tourchampion, tourorange, "
+            "tourstart, tourresult, toursuper, tourplayoffs, presence, tourfinal, tourchampion, tourorange, "
             "tourpurple, tourmvp, tourrecords, bowlingsquad, battingsquad, striker, nonstriker, "
             "both_batter, toss, squad, teams, ownerbat, partnership, drs, drsout, drsnotout, drsumpire, rain, drinkbreak")
 MEDIA = STORE.load_json("media", {})  # {"run_4": ["video:<file_id>", "photo:<file_id>"], ...}
