@@ -556,7 +556,11 @@ function render(){
   document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.tab===S.tab));
   const d=S.d;$("#title").textContent=S.tab==="auction"?"Live Auction":S.tab==="clubs"?"Matrix Clubs":S.tab==="matches"?(S.view?"Live match":"Matches"):S.tab==="home"||S.tab==="me"||!d?"Matrix Cricket":d.name;
   $("#sub").textContent=S.tab==="auction"?`${S.auc.filter(a=>a.status==="running").length} live now`:S.tab==="clubs"?(CL()?`${CL().clubs.filter(c=>c.owner).length} owned · ${CL().clubs.filter(c=>!c.owner).length} available`:"Club league"):S.tab==="matches"?`${S.live.filter(x=>x.status==="live").length} live now`:d&&S.tab!=="me"?`${d.rules.overs} overs · ${d.rules.playing} a side`+(d.phase==="done"?" · ended":""):"Live scores, squads and your career";
-  const y=window.scrollY;$("#main").innerHTML=S.view?vLive():VIEWS[S.tab]();window.scrollTo(0,y)}
+  const y=window.scrollY;$("#main").innerHTML=S.view?vLive():S.tab==="tour"&&(!S.picked||!d)?'<div class="sk"></div>':VIEWS[S.tab]();window.scrollTo(0,y);
+  if(S.tab==="tour"&&!S.view){
+    if(!S.picked){$("#title").textContent="Tournaments";$("#sub").textContent="Choose a tournament";
+      $("#main").innerHTML=S.tours.length?[...S.tours].reverse().map(t=>`<div class="card tap" role="button" tabindex="0" data-tour="${t.id}"><b>${esc(t.name)}</b><div class="mu">${t.teams} teams · ${t.done}/${t.total} matches played${t.phase==="done"?" · ended":""}</div></div>`).join(""):empty("No tournaments yet","They show up here once one is created.")}
+    else $("#main").insertAdjacentHTML("afterbegin",S.d&&String(S.d.id)===String(S.cur)?'<div class="tap" data-tour="" style="color:var(--gold);font-weight:700;margin:0 2px 12px">‹ All tournaments</div>':"")}}
 
 function scoreSheet(c){
   const inn=t=>{const bt=t.bat.length?`<table class="sc"><tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr>${t.bat.map(p=>`<tr><td><span class="tap" data-pl="${p.uid}" data-nm="${esc(p.name)}">${esc(p.name)}</span></td><td><b>${p.r}</b></td><td>${p.b}</td><td>${p.f}</td><td>${p.s}</td><td>${p.sr}</td></tr>`).join("")}</table>`:`<div class="mu" style="padding:6px 0">No batting details</div>`;
@@ -579,10 +583,12 @@ async function sheet(uid,name,back){
   catch(e){$("#sp").innerHTML=`<div class="grab"></div>${bk}`+empty("Couldn't load profile",esc(e.message))}}
 
 document.addEventListener("click",e=>{
-  const c=e.target.closest("[data-tab],[data-seg],[data-team],[data-pl],[data-lb],[data-theme],[data-view],[data-back],[data-lt],[data-ateam],[data-club],[data-cseg],[data-copy],[data-sc]");
+  const c=e.target.closest("[data-tab],[data-seg],[data-team],[data-pl],[data-lb],[data-theme],[data-view],[data-back],[data-lt],[data-ateam],[data-club],[data-cseg],[data-copy],[data-sc],[data-tour]");
   if(e.target.id==="sheet"){$("#sheet").classList.remove("on");return}
   if(!c)return;const D=c.dataset;
   if(D.sc){openScore(D.sc);return}
+  if(D.tour!==undefined){S.picked=!!D.tour;S.open=null;window.scrollTo(0,0);
+    if(D.tour&&Number(D.tour)!==S.cur){S.cur=Number(D.tour);S.d=null;$("#main").innerHTML='<div class="sk"></div><div class="sk"></div>';loadTour(false)}else render();return}
   if(D.copy){copyCmd(c,D.copy);return}
   if(D.club){clubSheet(D.club);return}
   if(D.cseg){S.seg.c=D.cseg;render();return}
@@ -591,7 +597,7 @@ document.addEventListener("click",e=>{
   if(D.back){S.view=null;window.scrollTo(0,0);render();return}
   if(D.lt){S.lt=D.lt;render();return}
   if(D.theme){setTheme(D.theme==="next"?nextTheme():D.theme);render();return}
-  if(D.tab){S.view=null;S.tab=D.tab;if(D.seg)S.seg.m=D.seg;window.scrollTo(0,0);if(D.tab==="me")loadMe();if(D.tab==="clubs")loadClubs()}
+  if(D.tab){S.view=null;S.picked=false;S.tab=D.tab;if(D.seg)S.seg.m=D.seg;window.scrollTo(0,0);if(D.tab==="me")loadMe();if(D.tab==="clubs")loadClubs()}
   else if(D.seg){S.seg[S.tab==="tour"?"t":"m"]=D.seg}
   else if(D.team){S.open=S.open===D.team?null:D.team}
   else if(D.lb){S.seg.lb=D.lb}
@@ -607,7 +613,7 @@ async function loadTour(first){
     if(first){S.tours=await api("/api/tours");
       const w=/^tour(\d+)$/.exec(tg&&tg.initDataUnsafe&&tg.initDataUnsafe.start_param||"");
       S.cur=w&&S.tours.find(t=>String(t.id)===w[1])?Number(w[1]):(S.tours.length?S.tours[S.tours.length-1].id:null);
-      const sel=$("#pick");if(S.tours.length>1){sel.hidden=false;sel.innerHTML=S.tours.map(t=>`<option value="${t.id}" ${t.id===S.cur?"selected":""}>${esc(t.name)}</option>`).join("");sel.onchange=()=>{S.cur=Number(sel.value);S.open=null;loadTour(false)}}}
+      if(w&&S.tours.find(t=>String(t.id)===w[1])){S.picked=true;S.tab="tour"}}
     if(S.cur!=null)S.d=await api("/api/tour/"+S.cur);
     render()}
   catch(e){if(first)$("#main").innerHTML=empty("Couldn't load",esc(e.message)+"<br>Open this app from the bot in Telegram.")}}
