@@ -660,7 +660,7 @@ def register(app, bot_module):
         log.warning("MINIAPP_URL is not set - the mini app is disabled.")
         return
     app.add_handler(CommandHandler(["linkgoogle", "linkstumps"], link_cmd), group=7)
-    app.add_handler(CommandHandler(["stumpslist", "stumpsok", "stumpsremove"], _lk_stumps_cmd), group=7)
+    app.add_handler(CommandHandler(["stumpslist", "stumpsremove"], _lk_stumps_cmd), group=7)
     app.add_handler(CommandHandler(["unlinkgoogle", "unlinkstumps"], unlink_cmd), group=7)
     if not CFG["url"].startswith("https://"):
         log.warning("MINIAPP_URL must start with https:// - Telegram refuses anything else.")
@@ -1834,14 +1834,8 @@ def _lk_route(h, path):
                 if any(u != uid and str(x.get("stumps", "")).lower() == v.lower() for u, x in _lk_rows()):
                     err = "This STUMPS ID is already linked to another player. If it is yours, contact the owner."
                 else:
-                    d.update(stumps=v, ok=False)
+                    d.update(stumps=v, ok=True)
                     _lk_save(uid, d)
-                    for owner in CFG["B"].OWNER_IDS:
-                        try:
-                            _api(CFG["token"], "sendMessage", {"chat_id": owner,
-                                 "text": f"🏏 STUMPS request\nPlayer: {uid}\nID: {v}\nApprove: /stumpsok {uid}\nReject: /stumpsremove {uid}"})
-                        except Exception:
-                            log.warning("Could not tell owner %s", owner, exc_info=True)
     if err:
         h._send(400, {"error": err})
     else:
@@ -1853,16 +1847,10 @@ async def _lk_stumps_cmd(update, ctx):
     if update.effective_user.id not in CFG["B"].OWNER_IDS:
         return
     if m.text.split()[0].lower().startswith("/stumpslist"):
-        got = [f"{u}: {d['stumps']} {'✅' if d.get('ok') else '⏳'}" for u, d in _lk_rows() if d.get("stumps")]
+        got = [f"{u}: {d['stumps']}" for u, d in _lk_rows() if d.get("stumps")]
         return await m.reply_text(f"🏏 Linked STUMPS IDs ({len(got)})\n" + "\n".join(got[-50:]))
     uid = int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 0
     d = _lk_load(uid)
-    if m.text.split()[0].lower().startswith("/stumpsok"):
-        if not d.get("stumps"):
-            return await m.reply_text("Use: /stumpsok <telegram_id> (see /stumpslist)")
-        d["ok"] = True
-        _lk_save(uid, d)
-        return await m.reply_text(f"✅ Approved {d['stumps']} for {uid}.")
     if not d.get("stumps"):
         return await m.reply_text("Use: /stumpsremove <telegram_id> (see /stumpslist)")
     old = d.pop("stumps")
@@ -1912,7 +1900,7 @@ async function call(p){
 function show(d){
   $("gs").textContent=d.email?"✅ "+d.email:"Not linked. Sign-in opens in your browser.";
   $("gl").hidden=!!d.email;$("gu").hidden=!d.email;
-  $("ss").textContent=d.stumps?(d.ok?"✅ ":"⏳ Waiting for owner approval: ")+d.stumps:"Not linked. Enter your profile ID.";
+  $("ss").textContent=d.stumps?"✅ "+d.stumps:"Not linked. Enter your profile ID.";
   $("sf").hidden=!!d.stumps;$("su").hidden=!d.stumps}
 $("gl").onclick=()=>call("/google");
 $("sl").onclick=()=>call("/stumps?v="+encodeURIComponent($("sid").value.trim()));
