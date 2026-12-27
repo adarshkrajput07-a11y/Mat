@@ -31,6 +31,7 @@ bot.py calls setup(<bot module>) and register(app) once, and on_finish() after e
 import asyncio
 import html
 import logging
+import os
 import random
 import re
 import base64
