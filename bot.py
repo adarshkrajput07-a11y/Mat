@@ -4056,7 +4056,7 @@ def _locked_mode(update: Update):
     if "team" in MODES_LOCKED and (data in ("mode:team", "mode:duo", "t:again", "t:again2") or cmd == "2v2"):
         return "team"
     if "solo" in MODES_LOCKED and (data == "mode:solo" or data == "duel:accept"
-                                   or data.startswith(("gm:", "again:", "lob:join", "lob:start")) or cmd in ("1v1", "vsbot")):
+                                   or data.startswith(("vsb:yes", "gm:", "again:", "lob:join", "lob:start")) or cmd in ("1v1", "vsbot")):
         return "solo"
     if "auction" in MODES_LOCKED:
         chat = update.effective_chat
@@ -10515,12 +10515,36 @@ async def ai_bat(ctx, g: Game):
 
 
 async def aimode_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/vsbot - a 1v1 against the bot (starts straight away, nobody has to accept)."""
+    """/vsbot - asks the player to confirm before a 1v1 against the bot starts."""
     chat, user, msg = update.effective_chat, update.effective_user, update.message
     if chat.type == ChatType.PRIVATE:
         await msg.reply_text("🤖 Use /vsbot in a group where I'm added.")
         return
     blockers = running_blockers(chat.id, update)
+    if blockers:
+        await msg.reply_text(busy_text(blockers))
+        return
+    kb = Markup([[Btn("✅ Confirm", callback_data=f"vsb:yes:{user.id}"),
+                  Btn("✖️ Cancel", callback_data=f"vsb:no:{user.id}")]])
+    await msg.reply_text(f"🤖 Are you sure you want to play against {AI_NAME}?", reply_markup=kb)
+
+
+async def aimode_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """The Confirm / Cancel buttons under /vsbot."""
+    q, chat, user = update.callback_query, update.effective_chat, update.effective_user
+    _, choice, uid = q.data.split(":")
+    if user.id != int(uid):
+        await q.answer("Only the player who sent /vsbot can use these buttons.", show_alert=True)
+        return
+    await q.answer()
+    msg = q.message
+    try:  # removes the buttons; a second tap fails here, so only one match can start
+        await q.edit_message_text("✅ Confirmed" if choice == "yes" else "✖️ AI match cancelled.")
+    except TelegramError:
+        return
+    if choice == "no":
+        return
+    blockers = running_blockers(chat.id, update)  # something may have started meanwhile
     if blockers:
         await msg.reply_text(busy_text(blockers))
         return
@@ -11317,6 +11341,7 @@ def main():
     app.add_handler(CommandHandler("1v1", duel_cmd, filters=grp))
     app.add_handler(CommandHandler("2v2", duo_cmd, filters=grp))
     app.add_handler(CommandHandler("vsbot", aimode_cmd))
+    app.add_handler(CallbackQueryHandler(aimode_cb, pattern=r"^vsb:(yes|no):\d+$"))
     app.add_handler(CommandHandler("startlog", startlog_cmd))
     app.add_handler(CommandHandler("stoplog", stoplog_cmd))
     app.add_handler(CallbackQueryHandler(duel_cb, pattern=r"^duel:accept$"))
