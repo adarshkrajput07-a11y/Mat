@@ -5212,6 +5212,10 @@ def repeat_blocked(g, uid: int, val: int) -> bool:
 
 
 async def call_bowl(ctx, g: Game):
+    # A passed target always ends a 1v1 / vsbot match, even if posting the last ball failed
+    if g.duel and g.bat_idx == 1 and striker(g).runs > g.players[g.order[0]].runs:
+        await finish_duel(ctx, g)
+        return
     await sweep(ctx, g.chat_id)
     if not g.duel and g.spell_balls >= g.spell:
         # Safety net: the spell is over but the bowler was never changed (e.g. _resolve failed half-way
