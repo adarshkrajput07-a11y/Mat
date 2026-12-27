@@ -225,6 +225,117 @@ def _renumber(t):
     return True
 
 
+# ------------------------------------------------------------------ /testtourposter
+TEST_POSTER = {}  # (chat id, user id) -> {"names": [...], "logos": [...], "step": 0 or 1, "ts": ...}
+TEST_POSTER_SECS = 300
+
+
+def _test_names(raw):
+    """'A vs B', 'A | B', 'A, B' or two single words -> [A, B], else None."""
+    parts = re.split(r"\s*[|,]\s*|\s+v/?s\.?\s+", raw.strip(), flags=re.I)
+    if len(parts) == 1:
+        parts = raw.split()
+    parts = [x.replace("_", " ").strip() for x in parts]
+    return parts if len(parts) == 2 and all(parts) else None
+
+
+def _test_pending(chat_id, uid):
+    st = TEST_POSTER.get((chat_id, uid))
+    if st and time.time() - st["ts"] > TEST_POSTER_SECS:
+        TEST_POSTER.pop((chat_id, uid), None)
+        return None
+    return st
+
+
+class _TestLogoWait(filters.MessageFilter):
+    """True only for a picture from someone whose test poster is waiting for a logo."""
+
+    def filter(self, message):
+        return bool(message.from_user and _test_pending(message.chat_id, message.from_user.id))
+
+
+async def _test_poster_send(msg, st, caption):
+    from telegram import ForceReply
+    try:
+        png = await asyncio.to_thread(_match_poster_png, st["names"][0], st["logos"][0],
+                                      st["names"][1], st["logos"][1])
+        step = st["step"]
+        ask = None
+        if step < 2:
+            ask = ForceReply(selective=True, input_field_placeholder="Send the team logo")
+            caption += (f"\n\n🖼 Now send the logo of <b>Team {step + 1}: {esc(st['names'][step])}</b> "
+                        "as a photo, replying to this message.\n"
+                        "<code>/testtourposter skip</code> · <code>/testtourposter cancel</code>")
+        await B._retry(msg.reply_photo, png, caption=caption, parse_mode=B.HTML, reply_markup=ask, **UPLOAD_WAIT)
+        return True
+    except Exception:
+        logging.getLogger("cricket").exception("test poster failed")
+        await msg.reply_text("Could not make the poster. Add " + POSTER_BG + " with /addpng (send it as a file).")
+        return False
+
+
+async def testtourposter_cmd(update, ctx):
+    """/testtourposter [Team1] vs [Team2] - a dummy poster, then asks for each logo. Nothing is saved."""
+    msg, user = update.message, update.effective_user
+    if not (B.owner_ok(update) or any(_can_edit(t, user.id) for t in DB["items"].values())):
+        await msg.reply_text("Only the owner, a sudo user or a tournament host can use this.")
+        return
+    key = (msg.chat_id, user.id)
+    raw = " ".join(ctx.args).strip()
+    st = _test_pending(*key)
+    if raw.lower() == "cancel":
+        TEST_POSTER.pop(key, None)
+        await msg.reply_text("Test poster cancelled.")
+        return
+    if raw.lower() == "skip":
+        if not st:
+            await msg.reply_text("There is no test poster waiting for a logo.")
+            return
+        await _test_next(msg, key, st, None)
+        return
+    names = _test_names(raw)
+    if not names:
+        await _reply(msg, "Usage: <code>/testtourposter Team1 vs Team2</code>\n"
+                          "Example: <code>/testtourposter Midnight Lords vs Shadow Army</code>")
+        return
+    st = {"names": [n[:40] for n in names], "logos": [None, None], "step": 0, "ts": time.time()}
+    TEST_POSTER[key] = st
+    if not await _test_poster_send(msg, st, "🧪 <b>Dummy poster</b>"):
+        TEST_POSTER.pop(key, None)
+
+
+async def _test_next(msg, key, st, logo):
+    """Stores the logo (None = skipped) and asks for the next one, or sends the final poster."""
+    step = st["step"]
+    if step > 1:
+        return
+    st["logos"][step], st["step"], st["ts"] = logo, step + 1, time.time()
+    if st["step"] == 2:
+        TEST_POSTER.pop(key, None)
+        await _test_poster_send(msg, st, "✅ <b>Test poster ready</b>")
+    else:
+        await _test_poster_send(msg, st, f"✅ Team 1 {'logo added' if logo else 'skipped'}")
+
+
+async def testtourposter_logo(update, ctx):
+    msg, user = update.message, update.effective_user
+    key = (msg.chat_id, user.id)
+    st = _test_pending(*key)
+    if not st:
+        return
+    pic = msg.photo[-1] if msg.photo else msg.document
+    step = st["step"]
+    try:
+        f = await ctx.bot.get_file(pic.file_id)
+        data = bytes(await f.download_as_bytearray())
+    except Exception:
+        logging.getLogger("cricket").exception("test logo download failed")
+        await msg.reply_text("I couldn't download that picture, send it again.")
+        return
+    if TEST_POSTER.get(key) is st and st["step"] == step:  # not cancelled or answered meanwhile
+        await _test_next(msg, key, st, data)
+
+
 def register(app):
     _before = {id(h) for hs in app.handlers.values() for h in hs}
     _patch_bot_api()
@@ -249,6 +360,9 @@ def register(app):
                      ("endgroupstage", endgroupstage_cmd), ("startplayoffs", startplayoffs_cmd),
                      ("resetsuperstage", resetsuperstage_cmd)):
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CommandHandler("testtourposter", testtourposter_cmd))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & ~filters.CaptionRegex(r"^/")
+                                   & _TestLogoWait(), testtourposter_logo), group=7)
     # match-time lock: runs before every other handler (group -1)
     app.add_handler(CommandHandler("squadsize", _squadsize_hook, filters=filters.ChatType.GROUPS), group=-100)
     app.add_handler(CommandHandler(["start", "1v1", "vsbot"], _lock_cmd, filters=filters.ChatType.GROUPS), group=-1)
@@ -291,7 +405,8 @@ def register(app):
     # tournament commands work in a group only if it is a venue of a tournament (DMs are unchanged)
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
             _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd,
-            deltour_cmd, restoredeltour_cmd, endtour_cmd, checktag_cmd}
+            deltour_cmd, restoredeltour_cmd, endtour_cmd, checktag_cmd,
+            testtourposter_cmd, testtourposter_logo}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -3045,6 +3160,136 @@ async def _final_hype(ctx, t, m, chat, a, b):
         await B.say_long(ctx, chat, cap)
 
 
+# ------------------------------------------------------------------ match poster (first message of a tour match)
+POSTER_BG = "match_poster_bg.jpg"  # added with /addpng
+
+
+async def _poster_logo(ctx, tm):
+    """The team's logo as bytes, or None (no logo, a GIF/video logo, or the download failed)."""
+    kind, _, fid = (tm.get("logo") or "").partition(":")
+    if kind != "photo" or not fid:
+        return None
+
+    async def fetch():
+        f = await ctx.bot.get_file(fid)
+        return bytes(await f.download_as_bytearray())
+
+    try:
+        return await asyncio.wait_for(fetch(), 10)
+    except Exception:
+        logging.getLogger("cricket").exception("logo download failed")
+        return None
+
+
+def _poster_lines(name, count=2):
+    """A team name on up to `count` lines, split where the longest line is shortest."""
+    words = name.split()
+    if count < 2 or len(words) < 2:
+        return [name]
+    cuts = [[" ".join(words[:i])] + _poster_lines(" ".join(words[i:]), count - 1) for i in range(1, len(words))]
+    return min(cuts, key=lambda c: (max(map(len, c)), len(c)))
+
+
+def _poster_name(img, cx, cy, name, size, maxw, maxh, accent, count=2):
+    """Slanted two-colour team name, as large as fits in maxw x maxh, centred on (cx, cy)."""
+    from PIL import Image
+    lines = _poster_lines(" ".join(str(name).split()) or "TEAM", count)
+    lines = [x.upper() for x in lines]
+    while size > 24 and (max(B._mixed_width(x, size) for x in lines) > maxw or len(lines) * size * 1.15 > maxh):
+        size -= 2
+    for i, x in enumerate(lines):  # a very long single word: cut it rather than overflow
+        while len(x) > 3 and B._mixed_width(x, size) > maxw:
+            x = x[:-1]
+        lines[i] = x
+    w, h = maxw + size * 2, int(len(lines) * size * 1.15) + size
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    for i, x in enumerate(lines):
+        y = h // 2 + int((i - (len(lines) - 1) / 2) * size * 1.15)
+        fill = accent if i else (255, 255, 255)
+        B._draw_mixed(layer, (w // 2 + 4, y + 5), x, size, True, (0, 0, 0), "m")
+        B._draw_mixed(layer, (w // 2, y), x, size, True, fill, "m")
+    layer = layer.transform((w, h), Image.Transform.AFFINE, (1, 0.18, -0.09 * h, 0, 1, 0),
+                            resample=Image.Resampling.BICUBIC)
+    img.paste(layer, (cx - w // 2, cy - h // 2), layer)
+
+
+def _poster_glow(img, pts, colour, width=8, fill=None):
+    """A closed shape with a neon edge in the team colour (drawn smooth, with a soft glow around it)."""
+    from PIL import Image, ImageDraw, ImageFilter
+    halo = Image.new("L", img.size, 0)
+    ImageDraw.Draw(halo).line(pts + pts[:2], fill=255, width=width * 4, joint="curve")
+    img.paste(colour, (0, 0), halo.filter(ImageFilter.GaussianBlur(width * 2)))
+    big = Image.new("RGBA", (img.width * 2, img.height * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    double = [(x * 2, y * 2) for x, y in pts]
+    if fill:
+        d.polygon(double, fill=fill)
+    d.line(double + double[:2], fill=colour, width=width * 2, joint="curve")
+    d.line(double + double[:2], fill=(255, 255, 255), width=4, joint="curve")
+    small = big.resize(img.size, Image.Resampling.LANCZOS)
+    img.paste(small, (0, 0), small)
+
+
+def _poster_banner(img, cx, cy, half_h, colour):
+    """The pointed name plate under a team logo, with a small star at the bottom."""
+    w, h = 292, half_h
+    shape = [(-w + 45, -h), (w - 45, -h), (w + 12, -h - 14), (w - 14, -10), (w + 8, 4), (w - 85, h - 16),
+             (60, h), (0, h + 14), (-60, h), (-w + 85, h - 16), (-w - 8, 4), (-w + 14, -10), (-w - 12, -h - 14)]
+    _poster_glow(img, [(cx + x, cy + y) for x, y in shape], colour, 7, fill=(9, 10, 20))
+    star = [(0, -26), (7, -8), (27, -8), (11, 4), (17, 23), (0, 11), (-17, 23), (-11, 4), (-27, -8), (-7, -8)]
+    _poster_glow(img, [(cx + x, cy + h + 14 + y) for x, y in star], colour, 3, fill=(225, 232, 245))
+
+
+def _match_poster_png(name_a, logo_a, name_b, logo_b) -> bytes:
+    """Logo ring + name banner for each team; a team without a logo gets its name banner only."""
+    import io
+    import math
+    from PIL import Image, ImageDraw, ImageOps
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(d, POSTER_BG) for d in (B.ASSET_DIR, here, os.path.join(here, "assets"))]
+    img = Image.open(next((p for p in paths if os.path.isfile(p)), paths[1])).convert("RGB")
+    for cx, name, raw, colour, accent in ((328, name_a, logo_a, (30, 140, 255), (90, 200, 255)),
+                                          (1352, name_b, logo_b, (255, 35, 50), (255, 65, 65))):
+        logo = None
+        if raw:
+            try:
+                logo = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+            except Exception:
+                logging.getLogger("cricket").exception("bad logo picture")
+        if logo is None:
+            _poster_banner(img, cx, 545, 135, colour)
+            _poster_name(img, cx, 540, name, 104, 480, 220, accent)
+            continue
+        cy, r = 450, 212
+        ring = [(cx + r * math.cos(i / 90 * math.pi), cy + r * math.sin(i / 90 * math.pi)) for i in range(180)]
+        _poster_glow(img, ring, colour, 11, fill=(9, 10, 20))
+        size = (2 * r - 20, 2 * r - 20)
+        mask = Image.new("L", (size[0] * 3, size[1] * 3), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, size[0] * 3 - 1, size[1] * 3 - 1), fill=255)
+        img.paste(ImageOps.fit(logo, size), (cx - r + 10, cy - r + 10), mask.resize(size, Image.Resampling.LANCZOS))
+        _poster_banner(img, cx, 738, 98, colour)
+        _poster_name(img, cx, 736, name, 80, 470, 180, accent)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=93)
+    return out.getvalue()
+
+
+async def _send_match_intro(ctx, chat, a, b, text, poster_only=False):
+    """Sends the poster with `text` under it; plain text if the poster cannot be made or sent."""
+    try:
+        logo_a, logo_b = await asyncio.gather(_poster_logo(ctx, a), _poster_logo(ctx, b))
+        png = await asyncio.to_thread(_match_poster_png, a["name"], logo_a, b["name"], logo_b)
+        fits = _plain_len(text) <= 1000 and not poster_only
+        await B._retry(ctx.bot.send_photo, chat, png, caption=text if fits else None,
+                       parse_mode=B.HTML, **UPLOAD_WAIT)
+        if fits:
+            return
+    except Exception:
+        logging.getLogger("cricket").exception("match poster failed")
+    if not poster_only:
+        await B.say(ctx, chat, text)
+
+
 async def _begin_lineup(ctx, t, m):
     m["status"] = "lineup"
     _auto_sync(t)  # the squads the captains pick from match the saved auction squads
@@ -3070,17 +3315,22 @@ async def _begin_lineup(ctx, t, m):
     mins, secs = divmod(r["pick_secs"], 60)
     wait = f"{mins} min{f' {secs}s' if secs else ''}"
     if m.get("stage") == "playoff" and m.get("key") == "final":  # the big one: a hype post before the XI picker opens
+        await _send_match_intro(ctx, chat, a, b, "", poster_only=True)  # the final: poster comes before the hype
         try:
             await _final_hype(ctx, t, m, chat, a, b)
         except Exception:
             logging.getLogger("cricket").exception("final hype post failed")
-    await B.say(ctx, chat, head(f"🏆 {esc(t['name']).upper()}") + f"<b>MATCH {no} · {mtitle(m)}</b>\n"
+    intro = (head(f"🏆 {esc(t['name']).upper()}") + f"<b>MATCH {no} · {mtitle(m)}</b>\n"
                 f"🔴 {esc(a['name'])}  vs  🔵 {esc(b['name'])}\n{B.LINE}\n"
                 f"🏏 {_ov_txt(r)} · 👥 {r['playing']} playing{late_note}\n"
                 + quote(f"✅ 1) Captain / VC of both teams confirm presence (5 min)\n"
                         f"🪙 2) Toss between the captains (Team A calls, the winner chooses bat / bowl)\n"
                         f"📝 3) Playing XI — {esc(a['name'])} first, then {esc(b['name'])} ({wait} each).\n"
                         f"🧢 The captain must play. A team that doesn't show up loses by walkover."))
+    if m.get("stage") == "playoff" and m.get("key") == "final":  # poster already sent above
+        await B.say(ctx, chat, intro)
+    else:
+        await _send_match_intro(ctx, chat, a, b, intro)
     for side in ("a", "b"):
         tm = t["teams"][m[side]]
         # Every registered squad member is eligible for the Playing XI.

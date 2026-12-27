@@ -1280,7 +1280,8 @@ ASSET_NAMES = ("summary_template.png", "score_template.png", "teams_banner.png",
                "potm_template.png", "solo_arena_full.png", "solo_arena_small.png", "usercard_template.png",
                "usercard_jersey.png", "award_purple_cap.png", "award_orange_cap.png", "award_mvp.png",
                "Poppins-Bold.ttf", "Poppins-BoldItalic.ttf", "Montserrat-Italic.ttf",
-               "card_common.png", "card_uncommon.png", "card_rare.png", "card_epic.png", "card_legendary.png")
+               "card_common.png", "card_uncommon.png", "card_rare.png", "card_epic.png", "card_legendary.png",
+               "match_poster_bg.jpg")
 
 
 def _asset_ids() -> dict:
