@@ -660,7 +660,7 @@ def register(app, bot_module):
         log.warning("MINIAPP_URL is not set - the mini app is disabled.")
         return
     app.add_handler(CommandHandler(["linkgoogle", "linkstumps"], link_cmd), group=7)
-    app.add_handler(CommandHandler(["stumpslist", "stumpsremove"], _lk_stumps_cmd), group=7)
+    app.add_handler(CommandHandler(["stumpslist", "stumpsok", "stumpsremove"], _lk_stumps_cmd), group=7)
     app.add_handler(CommandHandler(["unlinkgoogle", "unlinkstumps"], unlink_cmd), group=7)
     if not CFG["url"].startswith("https://"):
         log.warning("MINIAPP_URL must start with https:// - Telegram refuses anything else.")
@@ -1834,8 +1834,14 @@ def _lk_route(h, path):
                 if any(u != uid and str(x.get("stumps", "")).lower() == v.lower() for u, x in _lk_rows()):
                     err = "This STUMPS ID is already linked to another player. If it is yours, contact the owner."
                 else:
-                    d.update(stumps=v, ok=True)
+                    d.update(stumps=v, ok=False)
                     _lk_save(uid, d)
+                    for owner in CFG["B"].OWNER_IDS:
+                        try:
+                            _api(CFG["token"], "sendMessage", {"chat_id": owner,
+                                 "text": f"🏏 STUMPS request\nPlayer: {uid}\nID: {v}\nApprove: /stumpsok {uid}\nReject: /stumpsremove {uid}"})
+                        except Exception:
+                            log.warning("Could not tell owner %s", owner, exc_info=True)
     if err:
         h._send(400, {"error": err})
     else:
@@ -1847,10 +1853,16 @@ async def _lk_stumps_cmd(update, ctx):
     if update.effective_user.id not in CFG["B"].OWNER_IDS:
         return
     if m.text.split()[0].lower().startswith("/stumpslist"):
-        got = [f"{u}: {d['stumps']}" for u, d in _lk_rows() if d.get("stumps")]
+        got = [f"{u}: {d['stumps']} {'✅' if d.get('ok') else '⏳'}" for u, d in _lk_rows() if d.get("stumps")]
         return await m.reply_text(f"🏏 Linked STUMPS IDs ({len(got)})\n" + "\n".join(got[-50:]))
     uid = int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 0
     d = _lk_load(uid)
+    if m.text.split()[0].lower().startswith("/stumpsok"):
+        if not d.get("stumps"):
+            return await m.reply_text("Use: /stumpsok <telegram_id> (see /stumpslist)")
+        d["ok"] = True
+        _lk_save(uid, d)
+        return await m.reply_text(f"✅ Approved {d['stumps']} for {uid}.")
     if not d.get("stumps"):
         return await m.reply_text("Use: /stumpsremove <telegram_id> (see /stumpslist)")
     old = d.pop("stumps")
@@ -1871,13 +1883,22 @@ async def unlink_cmd(update, ctx):
 
 _LK_APP = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Linked accounts</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>:root{color-scheme:dark}body{margin:0;padding:18px;background:radial-gradient(circle at 50% 0,#17603a,#04120a 65%) fixed #04120a;color:#eefff3;font:16px/1.45 system-ui,sans-serif}
-h1{font-size:24px;text-align:center}section{margin:14px 0;padding:18px;border:1px solid #2f8f55;border-radius:20px;background:#0d2819}
-h2{font-size:18px;margin:0}p{margin:6px 0 12px;color:#9cc7ac;overflow-wrap:anywhere}
-input,button{box-sizing:border-box;width:100%;padding:14px;border-radius:14px;font:700 15px system-ui}
-input{margin-bottom:10px;border:1px solid #2f8f55;background:#061a0f;color:#eefff3}
-button{border:0;background:#46f07a;color:#052010}button.x{background:transparent;border:1px solid #c65b5b;color:#ff9c9c}
-[hidden]{display:none}#msg{text-align:center;color:#ffd77a}</style>
+<style>:root{color-scheme:dark;--g:#3bff88;--m:#8fbda2}*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;min-height:100vh;padding:22px 16px calc(28px + env(safe-area-inset-bottom,0px));color:#ecfff3;font:500 15px/1.5 system-ui,sans-serif;background:#020d08;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:-40%;z-index:-1;background:radial-gradient(circle at 35% 30%,#127a44 0,transparent 30%),radial-gradient(circle at 70% 70%,#0b5c4a 0,transparent 32%);animation:au 12s ease-in-out infinite alternate}
+@keyframes au{to{transform:translate(8%,6%) rotate(14deg)}}
+h1{margin:6px 0 4px;text-align:center;font-size:30px;font-weight:800;letter-spacing:-.5px;background:linear-gradient(100deg,#fff 35%,var(--g) 50%,#fff 65%) 0 0/250% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:sh 5s linear infinite}
+@keyframes sh{to{background-position:-250% 0}}
+section{margin:16px 0;padding:22px;border-radius:26px;background:linear-gradient(160deg,rgba(40,130,80,.3),rgba(3,22,13,.85));border:1px solid rgba(59,255,136,.25);box-shadow:inset 0 1px 0 rgba(220,255,235,.14),0 22px 40px -22px #000;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+h2{margin:0;font-size:19px}p{margin:6px 0 16px;color:var(--m);overflow-wrap:anywhere}
+input,button{width:100%;padding:16px;border-radius:18px;font:700 15px system-ui}
+input{margin-bottom:12px;border:1px solid rgba(59,255,136,.3);background:rgba(0,10,5,.7);color:#ecfff3;outline:none}
+input:focus{border-color:var(--g);box-shadow:0 0 0 4px rgba(59,255,136,.18)}
+button{border:0;background:linear-gradient(100deg,var(--g),#c8ff6a);color:#032010;box-shadow:0 12px 26px -12px var(--g);transition:transform .15s}
+button:active{transform:scale(.97)}button:focus-visible{outline:2px solid #fff}
+button.x{background:transparent;box-shadow:none;border:1px solid rgba(255,120,120,.5);color:#ff9c9c}
+[hidden]{display:none}#msg{min-height:22px;margin:0;text-align:center;color:#ffd77a}
+@media (prefers-reduced-motion:reduce){body::before,h1{animation:none}}</style>
 <h1>🔗 Linked accounts</h1><p id=msg>Loading…</p>
 <section><h2>📧 Google</h2><p id=gs></p><button id=gl hidden>Sign in with Google</button><button id=gu class=x hidden>Unlink Google</button></section>
 <section><h2>🏏 STUMPS</h2><p id=ss></p><div id=sf hidden><input id=sid placeholder="Your profile ID, e.g. abcd1234" maxlength=40><button id=sl>Link STUMPS</button></div><button id=su class=x hidden>Unlink STUMPS</button></section>
@@ -1891,7 +1912,7 @@ async function call(p){
 function show(d){
   $("gs").textContent=d.email?"✅ "+d.email:"Not linked. Sign-in opens in your browser.";
   $("gl").hidden=!!d.email;$("gu").hidden=!d.email;
-  $("ss").textContent=d.stumps?"✅ "+d.stumps:"Not linked. Enter your profile ID.";
+  $("ss").textContent=d.stumps?(d.ok?"✅ ":"⏳ Waiting for owner approval: ")+d.stumps:"Not linked. Enter your profile ID.";
   $("sf").hidden=!!d.stumps;$("su").hidden=!d.stumps}
 $("gl").onclick=()=>call("/google");
 $("sl").onclick=()=>call("/stumps?v="+encodeURIComponent($("sid").value.trim()));
