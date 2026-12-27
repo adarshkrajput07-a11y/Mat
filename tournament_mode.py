@@ -3191,27 +3191,76 @@ def _poster_lines(name, count=2):
     return min(cuts, key=lambda c: (max(map(len, c)), len(c)))
 
 
+def _poster_font(size, text):
+    """Poppins Bold Italic (added with /addpng) if it can draw every letter of `text`, else None."""
+    from PIL import ImageFont
+    here = os.path.dirname(os.path.abspath(__file__))
+    name = "Poppins-BoldItalic.ttf"
+    for d in (B.ASSET_DIR, os.path.join(here, "assets"), here, "/usr/share/fonts/truetype/google-fonts"):
+        path = os.path.join(d, name)
+        if os.path.isfile(path):
+            font = ImageFont.truetype(path, size)
+            return font if all(c.isspace() or B._has_glyph(font, c) for c in text) else None
+    return None
+
+
 def _poster_name(img, cx, cy, name, size, maxw, maxh, accent, count=2):
-    """Slanted two-colour team name, as large as fits in maxw x maxh, centred on (cx, cy)."""
-    from PIL import Image
-    lines = _poster_lines(" ".join(str(name).split()) or "TEAM", count)
-    lines = [x.upper() for x in lines]
-    while size > 24 and (max(B._mixed_width(x, size) for x in lines) > maxw or len(lines) * size * 1.15 > maxh):
+    """Heavy outlined team name (white first line, bigger team-colour last line), centred on (cx, cy)."""
+    from PIL import Image, ImageDraw, ImageFilter
+    clean = " ".join(unicodedata.normalize("NFKC", str(name)).split()).upper() or "TEAM"  # fancy letters -> plain
+    if _poster_font(40, clean) is None:  # leave out emoji / symbols so the name keeps the heavy font
+        words = " ".join("".join(c for c in clean if _poster_font(40, c) is not None).split())
+        if words and not any(c.isalnum() and _poster_font(40, c) is None for c in clean):
+            clean = words
+    lines = _poster_lines(clean, count)
+    scale = [1.0] * len(lines)
+    if len(lines) > 1:
+        scale[-1] = 1.18
+    special = _poster_font(40, clean) is None  # emoji / other scripts: the fallback-font drawer handles them
+
+    def width(text, px):
+        return B._mixed_width(text, px) if special else _poster_font(px, clean).getlength(text)
+
+    def sizes(px):
+        return [int(px * k) for k in scale]
+
+    while size > 24 and (max(width(x, s) for x, s in zip(lines, sizes(size))) > maxw
+                         or sum(sizes(size)) * 0.98 > maxh):
         size -= 2
+    px = sizes(size)
     for i, x in enumerate(lines):  # a very long single word: cut it rather than overflow
-        while len(x) > 3 and B._mixed_width(x, size) > maxw:
+        while len(x) > 3 and width(x, px[i]) > maxw:
             x = x[:-1]
         lines[i] = x
-    w, h = maxw + size * 2, int(len(lines) * size * 1.15) + size
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    for i, x in enumerate(lines):
-        y = h // 2 + int((i - (len(lines) - 1) / 2) * size * 1.15)
-        fill = accent if i else (255, 255, 255)
-        B._draw_mixed(layer, (w // 2 + 4, y + 5), x, size, True, (0, 0, 0), "m")
-        B._draw_mixed(layer, (w // 2, y), x, size, True, fill, "m")
-    layer = layer.transform((w, h), Image.Transform.AFFINE, (1, 0.18, -0.09 * h, 0, 1, 0),
-                            resample=Image.Resampling.BICUBIC)
-    img.paste(layer, (cx - w // 2, cy - h // 2), layer)
+
+    y = cy - sum(px) * 0.98 / 2
+    for i, (text, s) in enumerate(zip(lines, px)):
+        mid = int(y + s * 0.49)
+        y += s * 0.98
+        edge = max(3, s // 14)
+        colour = accent if i and i == len(lines) - 1 else (255, 255, 255)
+        if special:
+            B._draw_mixed(img, (cx, mid), text, s, True, colour, "m", stroke=(edge, (0, 0, 0)))
+            continue
+        font = _poster_font(s, clean)
+        shadow = Image.new("L", img.size, 0)
+        ImageDraw.Draw(shadow).text((cx + 5, mid + 7), text, font=font, fill=230, anchor="mm",
+                                    stroke_width=edge, stroke_fill=230)
+        img.paste((0, 0, 0), (0, 0), shadow.filter(ImageFilter.GaussianBlur(4)))
+        ImageDraw.Draw(img).text((cx, mid), text, font=font, fill=(3, 5, 14), anchor="mm",
+                                 stroke_width=edge + 1, stroke_fill=(3, 5, 14))
+        # letters filled top-to-bottom: white -> silver, or light -> deep team colour
+        mask = Image.new("L", img.size, 0)
+        ImageDraw.Draw(mask).text((cx, mid), text, font=font, fill=255, anchor="mm",
+                                  stroke_width=1, stroke_fill=255)
+        box = mask.getbbox()
+        if not box:
+            continue
+        low = (185, 200, 225) if colour == (255, 255, 255) else tuple(int(c * 0.72) for c in colour)
+        h = box[3] - box[1]
+        ramp = Image.linear_gradient("L").resize((box[2] - box[0], h))
+        fill = Image.composite(Image.new("RGB", ramp.size, low), Image.new("RGB", ramp.size, colour), ramp)
+        img.paste(fill, box[:2], mask.crop(box))
 
 
 def _poster_glow(img, pts, colour, width=8, fill=None):
@@ -3259,7 +3308,7 @@ def _match_poster_png(name_a, logo_a, name_b, logo_b) -> bytes:
                 logging.getLogger("cricket").exception("bad logo picture")
         if logo is None:
             _poster_banner(img, cx, 545, 135, colour)
-            _poster_name(img, cx, 540, name, 104, 480, 220, accent)
+            _poster_name(img, cx, 545, name, 112, 500, 235, accent)
             continue
         cy, r = 450, 212
         ring = [(cx + r * math.cos(i / 90 * math.pi), cy + r * math.sin(i / 90 * math.pi)) for i in range(180)]
@@ -3269,7 +3318,7 @@ def _match_poster_png(name_a, logo_a, name_b, logo_b) -> bytes:
         ImageDraw.Draw(mask).ellipse((0, 0, size[0] * 3 - 1, size[1] * 3 - 1), fill=255)
         img.paste(ImageOps.fit(logo, size), (cx - r + 10, cy - r + 10), mask.resize(size, Image.Resampling.LANCZOS))
         _poster_banner(img, cx, 738, 98, colour)
-        _poster_name(img, cx, 736, name, 80, 470, 180, accent)
+        _poster_name(img, cx, 738, name, 86, 490, 188, accent)
     out = io.BytesIO()
     img.save(out, "JPEG", quality=93)
     return out.getvalue()
