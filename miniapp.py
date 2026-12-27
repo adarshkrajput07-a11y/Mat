@@ -659,9 +659,9 @@ def register(app, bot_module):
     if not CFG["url"]:
         log.warning("MINIAPP_URL is not set - the mini app is disabled.")
         return
-    app.add_handler(CommandHandler("linkgoogle", linkgoogle_cmd), group=-2)
-    app.add_handler(CommandHandler("linkstumps", linkstumps_cmd), group=-2)
-    app.add_handler(CommandHandler(["stumpslist", "stumpsok", "stumpsno"], _lk_stumps_cmd), group=-2)
+    app.add_handler(CommandHandler("linkgoogle", linkgoogle_cmd), group=7)
+    app.add_handler(CommandHandler("linkstumps", linkstumps_cmd), group=7)
+    app.add_handler(CommandHandler(["stumpslist", "stumpsok", "stumpsno"], _lk_stumps_cmd), group=7)
     if not CFG["url"].startswith("https://"):
         log.warning("MINIAPP_URL must start with https:// - Telegram refuses anything else.")
         return
