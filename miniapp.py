@@ -572,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, got[0], got[1], "public, max-age=3600")
             else:
                 self._send(404, {"error": "no avatar"})
+        elif _lk_route(self, path):
+            pass
         elif path.startswith("/api/"):
             user = self._user()
             if user is None:
@@ -657,6 +659,9 @@ def register(app, bot_module):
     if not CFG["url"]:
         log.warning("MINIAPP_URL is not set - the mini app is disabled.")
         return
+    app.add_handler(CommandHandler("linkgoogle", linkgoogle_cmd), group=-2)
+    app.add_handler(CommandHandler("linkstumps", linkstumps_cmd), group=-2)
+    app.add_handler(CommandHandler(["stumpslist", "stumpsok", "stumpsno"], _lk_stumps_cmd), group=-2)
     if not CFG["url"].startswith("https://"):
         log.warning("MINIAPP_URL must start with https:// - Telegram refuses anything else.")
         return
@@ -1662,3 +1667,182 @@ def profile_register(app, bot_module):
     app.add_handler(CommandHandler("country", country_cmd))
     app.add_handler(CommandHandler("mytimezone", mytimezone_cmd))
     app.add_handler(CallbackQueryHandler(profile_cb, pattern=r"^pf:"))
+
+
+# ------------------------------------------------------------------ Google / STUMPS linking
+import base64, secrets
+
+_LK_LOCK, _LK_PENDING, _LK_NAMES, _LK = threading.RLock(), {}, {}, {}
+
+def _lk_db():
+    """Opened on first use, so .env is already loaded."""
+    if not _LK:
+        if os.getenv("MONGO_URI"):
+            from pymongo import MongoClient
+            _LK["mongo"] = MongoClient(os.getenv("MONGO_URI"))["matrix_links"]["links"]
+        else:
+            _LK["sql"] = sqlite3.connect(os.path.join(os.getenv("DATA_DIR", "."), "links.db"), check_same_thread=False)
+            _LK["sql"].execute("CREATE TABLE IF NOT EXISTS links(uid INTEGER PRIMARY KEY, d TEXT)")
+    return _LK
+
+def _lk_rows():
+    with _LK_LOCK:
+        db = _lk_db()
+        if "mongo" in db:
+            return [(x["_id"], x["d"]) for x in db["mongo"].find()]
+        return [(u, json.loads(d)) for u, d in db["sql"].execute("SELECT uid,d FROM links")]
+
+def _lk_load(uid):
+    return dict(_lk_rows()).get(uid, {})
+
+def _lk_save(uid, d):
+    with _LK_LOCK:
+        db = _lk_db()
+        if "mongo" in db:
+            db["mongo"].replace_one({"_id": uid}, {"_id": uid, "d": d}, upsert=True)
+        else:
+            with db["sql"]:
+                db["sql"].execute("REPLACE INTO links VALUES(?,?)", (uid, json.dumps(d)))
+
+def _lk_sign(text):
+    return hmac.new(CFG["token"].encode(), b"link:" + text.encode(), hashlib.sha256).hexdigest()[:32]
+
+def _lk_redirect_uri(): return CFG["url"] + "/oauth/google"
+
+def _lk_page(h, msg):
+    h._send(200, f"<meta name=viewport content='width=device-width'><body style='font:18px sans-serif;padding:24px'>{msg}", "text/html; charset=utf-8")
+
+def _lk_callback(h, q):
+    try:
+        uid, ts, sig = q["state"].split(".")
+        if not hmac.compare_digest(sig, _lk_sign(uid + "." + ts)) or time.time() - int(ts) > 600:
+            raise ValueError
+        body = urllib.parse.urlencode({"code": q["code"], "client_id": os.environ["GOOGLE_CLIENT_ID"],
+            "client_secret": os.environ["GOOGLE_CLIENT_SECRET"], "redirect_uri": _lk_redirect_uri(),
+            "grant_type": "authorization_code"}).encode()
+        with urllib.request.urlopen("https://oauth2.googleapis.com/token", body, timeout=15) as r:
+            part = json.load(r)["id_token"].split(".")[1]
+        info = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        if not info.get("email_verified"):
+            raise ValueError
+    except Exception:
+        return _lk_page(h, "Sign-in failed. Go back to Telegram and try again.")
+    key = secrets.token_urlsafe(24)
+    _LK_PENDING[key] = (int(uid), info["sub"], info["email"], time.time())
+    who = html.escape(_LK_NAMES.get(int(uid), "")) + f" (ID {int(uid)})"
+    _lk_page(h, f"Link <b>{html.escape(info['email'])}</b> to Telegram account <b>{who}</b>?"
+                f"<p>Not your account? Close this page.<p><a href='/oauth/confirm?t={key}'>Confirm link</a>")
+
+def _lk_confirm(h, q):
+    p = _LK_PENDING.pop(q.get("t", ""), None)
+    if not p or time.time() - p[3] > 600:
+        return _lk_page(h, "Expired. Tap Link Google again.")
+    uid, sub, email = p[:3]
+    with _LK_LOCK:
+        if any(u != uid and x.get("sub") == sub for u, x in _lk_rows()):
+            return _lk_page(h, "This Google account is linked to another player.")
+        d = _lk_load(uid)
+        d.update(sub=sub, email=email)
+        _lk_save(uid, d)
+    _lk_page(h, "Google linked. Go back to Telegram.")
+
+def _lk_route(h, path):
+    """Returns True when the request was one of ours."""
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(h.path).query))
+    if path == "/oauth/google":
+        _lk_callback(h, q)
+        return True
+    if path == "/oauth/confirm":
+        _lk_confirm(h, q)
+        return True
+    if not path.startswith("/api/link"):
+        return False
+    user = h._user()
+    if not user or not user.get("id"):
+        h._send(401, {"error": "Open this from Telegram."})
+        return True
+    uid, out, err = user["id"], {}, None
+    with _LK_LOCK:
+        d = _lk_load(uid)
+        if path == "/api/link/google":
+            if not os.getenv("GOOGLE_CLIENT_ID"):
+                err = "Google linking is not set up yet."
+            else:
+                ts = str(int(time.time()))
+                _LK_NAMES[uid] = user.get("first_name") or _LK_NAMES.get(uid, "")
+                out["url"] = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+                    "client_id": os.environ["GOOGLE_CLIENT_ID"], "redirect_uri": _lk_redirect_uri(),
+                    "response_type": "code", "scope": "openid email", "prompt": "select_account",
+                    "state": f"{uid}.{ts}.{_lk_sign(f'{uid}.{ts}')}"})
+        elif path == "/api/link/stumps":
+            v = q.get("v", "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", v):
+                err = "Enter a valid STUMPS profile ID."
+            else:
+                d.update(stumps=v, ok=False)
+                _lk_save(uid, d)
+    if err:
+        h._send(400, {"error": err})
+    else:
+        h._send(200, out or {"email": d.get("email"), "stumps": d.get("stumps"), "ok": d.get("ok", False)})
+    return True
+
+async def _lk_stumps_cmd(update, ctx):
+    m = update.effective_message
+    if str(update.effective_user.id) != os.getenv("OWNER_ID", ""):
+        return
+    cmd = m.text.split()[0][1:].split("@")[0].lower()
+    if cmd == "stumpslist":
+        wait = [f"{u}: {d['stumps']}" for u, d in _lk_rows() if d.get("stumps") and not d.get("ok")]
+        return await m.reply_text("\n".join(wait[:50]) or "No pending requests.")
+    if len(ctx.args) != 2:
+        return await m.reply_text(f"Use: /{cmd} <telegram_id> <stumps_id>")
+    with _LK_LOCK:
+        uid = int(ctx.args[0]) if ctx.args[0].isdigit() else 0
+        d = _lk_load(uid)
+        if d.get("stumps") != ctx.args[1]:
+            return await m.reply_text("No matching request. Check /stumpslist")
+        if cmd == "stumpsok":
+            if any(u != uid and x.get("ok") and x.get("stumps") == d["stumps"] for u, x in _lk_rows()):
+                return await m.reply_text("That STUMPS ID already belongs to another player.")
+            d["ok"] = True
+        else:
+            d.pop("stumps")
+            d["ok"] = False
+        _lk_save(uid, d)
+    await m.reply_text("Done.")
+
+class _LkCall:
+    """Lets the bot commands run the same checks as the mini app."""
+    def __init__(self, uid, path):
+        self.uid, self.path, self.out = uid, path, {}
+    def _user(self):
+        return {"id": self.uid}
+    def _send(self, code, body, *a):
+        self.out = body
+
+def _lk_call(uid, path, value=""):
+    c = _LkCall(uid, path + "?" + urllib.parse.urlencode({"v": value}))
+    _lk_route(c, path)
+    return c.out
+
+async def linkgoogle_cmd(update, ctx):
+    m, uid = update.effective_message, update.effective_user.id
+    if update.effective_chat.type != "private":
+        return await m.reply_text("Send /linkgoogle to me in DM.")
+    email = _lk_load(uid).get("email")
+    if email:
+        return await m.reply_text(f"Google already linked: {email}")
+    _LK_NAMES[uid] = update.effective_user.first_name
+    out = _lk_call(uid, "/api/link/google")
+    if "error" in out:
+        return await m.reply_text(out["error"])
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Sign in with Google", url=out["url"])]])
+    await m.reply_text("Tap below, sign in and confirm.", reply_markup=kb)
+
+async def linkstumps_cmd(update, ctx):
+    m, uid = update.effective_message, update.effective_user.id
+    if not ctx.args:
+        return await m.reply_text("Use: /linkstumps <your STUMPS profile ID>")
+    out = _lk_call(uid, "/api/link/stumps", ctx.args[0])
+    await m.reply_text(out.get("error") or "Request sent. Waiting for owner approval.")

@@ -488,9 +488,24 @@ function vMe(){
   const L=S.lead;if(L){const k=S.seg.lb,lab={runs:"runs",wkts:"wickets",sixes:"sixes",hs:"high score"};
     h+=`<div class="sec"><h2>All-time leaders</h2><span class="mu">${L.players} players</span></div><div class="seg">${[["runs","Runs"],["wkts","Wickets"],["sixes","Sixes"],["hs","Best"]].map(([a,b])=>`<button data-lb="${a}" class="${k===a?"on":""}">${b}</button>`).join("")}</div>
     <div class="card">${L[k].map((r,i)=>`<div class="row ${r.uid&&me&&r.uid===me.uid?"mine":""} ${r.uid?"tap":""}" ${r.uid?`data-pl="${r.uid}" data-nm="${esc(r.name)}"`:""}><div class="pos ${i<3?"q":""}">${i+1}</div>${av(r.uid,r.name,"s")}<div class="grow nm">${esc(r.name)}</div><div class="pts">${r.v}</div></div>`).join("")||'<div class="mu">No data yet</div>'}</div>`}
+  h+=linkCard();
   h+=`<div class="sec"><h2>Theme</h2></div><div class="card"><div class="themes">${themeList().map(([k,l])=>`<button data-theme="${k}" class="${S.theme===k?"on":""}">${l}</button>`).join("")}</div>${S.hasBg?"":'<div class="mu" style="margin-top:10px">Add a bg.jpg next to miniapp.py to unlock your own background.</div>'}</div>`;
   return h}
 
+function linkCard(){
+  const l=S.link;if(!l){if(!S.linkBusy){S.linkBusy=1;api("/api/link").then(d=>{S.link=d;render()}).catch(()=>{})}return""}
+  const inp=(id,ph)=>`<input id="${id}" placeholder="${ph}" style="width:100%;box-sizing:border-box;padding:12px;margin:8px 0;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--tx)">`;
+  const btn=(k,t)=>`<div class="themes"><button data-ln="${k}">${t}</button></div>`;
+  return`<div class="sec"><h2>Linked accounts</h2></div><div class="card"><b>Google</b><div class="mu">${l.email?esc(l.email):"Not linked"}</div>${l.email?"":btn("google","Link Google")}</div>
+  <div class="card"><b>STUMPS</b><div class="mu">${l.stumps?esc(l.stumps)+(l.ok?" · Linked":" · Waiting for approval"):"Not linked"}</div>${inp("lnst","Your STUMPS profile ID")}${btn("stumps","Connect STUMPS")}</div>`}
+document.addEventListener("click",async e=>{
+  const b=e.target.closest("[data-ln]");if(!b)return;
+  const k=b.dataset.ln,v=(document.getElementById("lnst")||{}).value||"";
+  try{const d=await api("/api/link/"+k+"?v="+encodeURIComponent(v.trim()));
+    if(d.url){tg.openLink(d.url)}else{S.link=d;render()}
+  }catch(x){alert(x.message)}
+});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S.link){api("/api/link").then(d=>{S.link=d;render()}).catch(()=>{})}});
 const VIEWS={home:vHome,auction:vAuction,matches:vMatches,tour:vTour,clubs:vClubs,squads:vSquads,me:vMe};
 function render(){
   document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.tab===S.tab));
