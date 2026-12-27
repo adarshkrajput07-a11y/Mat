@@ -31,7 +31,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ParseMode
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -659,9 +659,9 @@ def register(app, bot_module):
     if not CFG["url"]:
         log.warning("MINIAPP_URL is not set - the mini app is disabled.")
         return
-    app.add_handler(CommandHandler("linkgoogle", linkgoogle_cmd), group=7)
-    app.add_handler(CommandHandler("linkstumps", linkstumps_cmd), group=7)
-    app.add_handler(CommandHandler(["stumpslist", "stumpsok", "stumpsno"], _lk_stumps_cmd), group=7)
+    app.add_handler(CommandHandler(["linkgoogle", "linkstumps"], link_cmd), group=7)
+    app.add_handler(CommandHandler(["stumpslist", "stumpsremove"], _lk_stumps_cmd), group=7)
+    app.add_handler(CommandHandler(["unlinkgoogle", "unlinkstumps"], unlink_cmd), group=7)
     if not CFG["url"].startswith("https://"):
         log.warning("MINIAPP_URL must start with https:// - Telegram refuses anything else.")
         return
@@ -1709,8 +1709,17 @@ def _lk_sign(text):
 
 def _lk_redirect_uri(): return CFG["url"] + "/oauth/google"
 
-def _lk_page(h, msg):
-    h._send(200, f"<meta name=viewport content='width=device-width'><body style='font:18px sans-serif;padding:24px'>{msg}", "text/html; charset=utf-8")
+_LK_CSS = """:root{color-scheme:dark}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 0,#17603a,#04120a 65%);color:#eefff3;font:16px/1.5 system-ui,sans-serif;text-align:center}
+main{width:100%;max-width:340px;margin:16px;padding:28px 22px;border:1px solid #2f8f55;border-radius:22px;background:#0d2819;box-shadow:0 18px 50px #0009;overflow-wrap:anywhere}
+.i{font-size:46px}h1{font-size:22px;margin:8px 0}a{display:block;margin-top:18px;padding:15px;border-radius:14px;background:#46f07a;color:#052010;font-weight:700;text-decoration:none}small{color:#9cc7ac}"""
+
+def _lk_page(h, msg, icon="⚠️", title="Couldn't link", button=None):
+    if not button and CFG.get("uname"):
+        button = ("Back to Telegram", "https://t.me/" + CFG["uname"])
+    link = f"<a href='{html.escape(button[1])}'>{button[0]}</a>" if button else ""
+    h._send(200, "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                 f"<title>Matrix Cricket</title><style>{_LK_CSS}</style><main><div class=i>{icon}</div><h1>{title}</h1><p>{msg}</p>{link}"
+                 "<p><small>Matrix Cricket</small></p></main>", "text/html; charset=utf-8")
 
 def _lk_callback(h, q):
     try:
@@ -1730,8 +1739,9 @@ def _lk_callback(h, q):
     key = secrets.token_urlsafe(24)
     _LK_PENDING[key] = (int(uid), info["sub"], info["email"], time.time())
     who = html.escape(_LK_NAMES.get(int(uid), "")) + f" (ID {int(uid)})"
-    _lk_page(h, f"Link <b>{html.escape(info['email'])}</b> to Telegram account <b>{who}</b>?"
-                f"<p>Not your account? Close this page.<p><a href='/oauth/confirm?t={key}'>Confirm link</a>")
+    _lk_page(h, f"<b>{html.escape(info['email'])}</b><br>will be linked to<br><b>{who}</b>"
+                "<br><br><small>Not your account? Close this page.</small>",
+             "🔗", "Confirm your link", ("Confirm link", "/oauth/confirm?t=" + key))
 
 def _lk_confirm(h, q):
     p = _LK_PENDING.pop(q.get("t", ""), None)
@@ -1744,13 +1754,51 @@ def _lk_confirm(h, q):
         d = _lk_load(uid)
         d.update(sub=sub, email=email)
         _lk_save(uid, d)
-    _lk_page(h, "Google linked. Go back to Telegram.")
+    try:
+        _api(CFG["token"], "sendMessage", {"chat_id": uid, "parse_mode": "HTML",
+             "text": f"✅ <b>Google linked!</b>\n📧 <code>{html.escape(email)}</code>\n\nRemove anytime with /unlinkgoogle"})
+    except Exception:
+        log.warning("Could not send the Google linked message", exc_info=True)
+    _lk_page(h, f"<b>{html.escape(email)}</b><br>is now connected. A message was sent to your Telegram.", "✅", "Google linked")
+
+def _send_video(h, fp):
+    """Serves your own video, with byte ranges so phones can stream and loop it."""
+    if not os.path.isfile(fp):
+        return h._send(404, {"error": "no video"})
+    size = os.path.getsize(fp)
+    r = re.match(r"bytes=(\d+)-(\d*)", h.headers.get("Range", ""))
+    a = int(r[1]) if r else 0
+    b = min(int(r[2]), size - 1) if r and r[2] else size - 1
+    if a >= size or b < a:
+        return h._send(416, {"error": "bad range"})
+    h.send_response(206 if r else 200)
+    h.send_header("Content-Type", "video/mp4")
+    h.send_header("Accept-Ranges", "bytes")
+    h.send_header("Content-Length", str(b - a + 1))
+    if r:
+        h.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+    h.end_headers()
+    with open(fp, "rb") as f:
+        f.seek(a)
+        left = b - a + 1
+        while left > 0:
+            chunk = f.read(min(65536, left))
+            if not chunk:
+                break
+            h.wfile.write(chunk)
+            left -= len(chunk)
 
 def _lk_route(h, path):
     """Returns True when the request was one of ours."""
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(h.path).query))
     if path == "/oauth/google":
         _lk_callback(h, q)
+        return True
+    if path in ("/bg.mp4", "/intro.mp4", "/dhoni.mp4"):
+        _send_video(h, os.path.join(HERE, path[1:]))
+        return True
+    if path == "/link":
+        h._send(200, _LK_APP, "text/html; charset=utf-8")
         return True
     if path == "/oauth/confirm":
         _lk_confirm(h, q)
@@ -1774,13 +1822,20 @@ def _lk_route(h, path):
                     "client_id": os.environ["GOOGLE_CLIENT_ID"], "redirect_uri": _lk_redirect_uri(),
                     "response_type": "code", "scope": "openid email", "prompt": "select_account",
                     "state": f"{uid}.{ts}.{_lk_sign(f'{uid}.{ts}')}"})
+        elif path == "/api/link/unlink":
+            for k in {"google": ("email", "sub"), "stumps": ("stumps", "ok")}.get(q.get("v"), ()):
+                d.pop(k, None)
+            _lk_save(uid, d)
         elif path == "/api/link/stumps":
             v = q.get("v", "").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", v):
                 err = "Enter a valid STUMPS profile ID."
             else:
-                d.update(stumps=v, ok=False)
-                _lk_save(uid, d)
+                if any(u != uid and str(x.get("stumps", "")).lower() == v.lower() for u, x in _lk_rows()):
+                    err = "This STUMPS ID is already linked to another player. If it is yours, contact the owner."
+                else:
+                    d.update(stumps=v, ok=True)
+                    _lk_save(uid, d)
     if err:
         h._send(400, {"error": err})
     else:
@@ -1789,60 +1844,68 @@ def _lk_route(h, path):
 
 async def _lk_stumps_cmd(update, ctx):
     m = update.effective_message
-    if str(update.effective_user.id) != os.getenv("OWNER_ID", ""):
+    if update.effective_user.id not in CFG["B"].OWNER_IDS:
         return
-    cmd = m.text.split()[0][1:].split("@")[0].lower()
-    if cmd == "stumpslist":
-        wait = [f"{u}: {d['stumps']}" for u, d in _lk_rows() if d.get("stumps") and not d.get("ok")]
-        return await m.reply_text("\n".join(wait[:50]) or "No pending requests.")
-    if len(ctx.args) != 2:
-        return await m.reply_text(f"Use: /{cmd} <telegram_id> <stumps_id>")
-    with _LK_LOCK:
-        uid = int(ctx.args[0]) if ctx.args[0].isdigit() else 0
-        d = _lk_load(uid)
-        if d.get("stumps") != ctx.args[1]:
-            return await m.reply_text("No matching request. Check /stumpslist")
-        if cmd == "stumpsok":
-            if any(u != uid and x.get("ok") and x.get("stumps") == d["stumps"] for u, x in _lk_rows()):
-                return await m.reply_text("That STUMPS ID already belongs to another player.")
-            d["ok"] = True
-        else:
-            d.pop("stumps")
-            d["ok"] = False
-        _lk_save(uid, d)
-    await m.reply_text("Done.")
+    if m.text.split()[0].lower().startswith("/stumpslist"):
+        got = [f"{u}: {d['stumps']}" for u, d in _lk_rows() if d.get("stumps")]
+        return await m.reply_text(f"🏏 Linked STUMPS IDs ({len(got)})\n" + "\n".join(got[-50:]))
+    uid = int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 0
+    d = _lk_load(uid)
+    if not d.get("stumps"):
+        return await m.reply_text("Use: /stumpsremove <telegram_id> (see /stumpslist)")
+    old = d.pop("stumps")
+    d["ok"] = False
+    _lk_save(uid, d)
+    await m.reply_text(f"🗑 Removed {old} from {uid}.")
 
-class _LkCall:
-    """Lets the bot commands run the same checks as the mini app."""
-    def __init__(self, uid, path):
-        self.uid, self.path, self.out = uid, path, {}
-    def _user(self):
-        return {"id": self.uid}
-    def _send(self, code, body, *a):
-        self.out = body
-
-def _lk_call(uid, path, value=""):
-    c = _LkCall(uid, path + "?" + urllib.parse.urlencode({"v": value}))
-    _lk_route(c, path)
-    return c.out
-
-async def linkgoogle_cmd(update, ctx):
+async def unlink_cmd(update, ctx):
     m, uid = update.effective_message, update.effective_user.id
+    google = m.text.lower().startswith("/unlinkgoogle")
+    d = _lk_load(uid)
+    if not d.get("email" if google else "stumps"):
+        return await m.reply_text("Nothing is linked yet.")
+    for k in (("email", "sub") if google else ("stumps", "ok")):
+        d.pop(k, None)
+    _lk_save(uid, d)
+    await m.reply_text(("Google" if google else "STUMPS") + " unlinked ✅")
+
+_LK_APP = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Linked accounts</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>:root{color-scheme:dark}body{margin:0;padding:18px;background:radial-gradient(circle at 50% 0,#17603a,#04120a 65%) fixed #04120a;color:#eefff3;font:16px/1.45 system-ui,sans-serif}
+h1{font-size:24px;text-align:center}section{margin:14px 0;padding:18px;border:1px solid #2f8f55;border-radius:20px;background:#0d2819}
+h2{font-size:18px;margin:0}p{margin:6px 0 12px;color:#9cc7ac;overflow-wrap:anywhere}
+input,button{box-sizing:border-box;width:100%;padding:14px;border-radius:14px;font:700 15px system-ui}
+input{margin-bottom:10px;border:1px solid #2f8f55;background:#061a0f;color:#eefff3}
+button{border:0;background:#46f07a;color:#052010}button.x{background:transparent;border:1px solid #c65b5b;color:#ff9c9c}
+[hidden]{display:none}#msg{text-align:center;color:#ffd77a}</style>
+<h1>🔗 Linked accounts</h1><p id=msg>Loading…</p>
+<section><h2>📧 Google</h2><p id=gs></p><button id=gl hidden>Sign in with Google</button><button id=gu class=x hidden>Unlink Google</button></section>
+<section><h2>🏏 STUMPS</h2><p id=ss></p><div id=sf hidden><input id=sid placeholder="Your profile ID, e.g. abcd1234" maxlength=40><button id=sl>Link STUMPS</button></div><button id=su class=x hidden>Unlink STUMPS</button></section>
+<script>
+const tg=Telegram.WebApp,$=i=>document.getElementById(i);tg.ready();tg.expand();
+async function call(p){
+  try{const r=await fetch("/api/link"+p,{headers:{"X-Init-Data":tg.initData}}),d=await r.json();
+    if(!r.ok)throw Error(d.error||"Something went wrong");
+    $("msg").textContent="";if(d.url)tg.openLink(d.url);else show(d)
+  }catch(e){$("msg").textContent=e.message}}
+function show(d){
+  $("gs").textContent=d.email?"✅ "+d.email:"Not linked. Sign-in opens in your browser.";
+  $("gl").hidden=!!d.email;$("gu").hidden=!d.email;
+  $("ss").textContent=d.stumps?"✅ "+d.stumps:"Not linked. Enter your profile ID.";
+  $("sf").hidden=!!d.stumps;$("su").hidden=!d.stumps}
+$("gl").onclick=()=>call("/google");
+$("sl").onclick=()=>call("/stumps?v="+encodeURIComponent($("sid").value.trim()));
+for(const[b,v]of[["gu","google"],["su","stumps"]])$(b).onclick=()=>tg.showConfirm("Unlink this account?",ok=>ok&&call("/unlink?v="+v));
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)call("")});
+call("");
+</script>"""
+
+async def link_cmd(update, ctx):
+    m = update.effective_message
+    CFG["uname"] = ctx.bot.username
     if update.effective_chat.type != "private":
-        return await m.reply_text("Send /linkgoogle to me in DM.")
-    email = _lk_load(uid).get("email")
-    if email:
-        return await m.reply_text(f"Google already linked: {email}")
-    _LK_NAMES[uid] = update.effective_user.first_name
-    out = _lk_call(uid, "/api/link/google")
-    if "error" in out:
-        return await m.reply_text(out["error"])
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Sign in with Google", url=out["url"])]])
-    await m.reply_text("Tap below, sign in and confirm.", reply_markup=kb)
-
-async def linkstumps_cmd(update, ctx):
-    m, uid = update.effective_message, update.effective_user.id
-    if not ctx.args:
-        return await m.reply_text("Use: /linkstumps <your STUMPS profile ID>")
-    out = _lk_call(uid, "/api/link/stumps", ctx.args[0])
-    await m.reply_text(out.get("error") or "Request sent. Waiting for owner approval.")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Open bot DM", url=f"https://t.me/{ctx.bot.username}")]])
+        return await m.reply_text("Link your accounts in my DM. Send /linkstumps or /linkgoogle there.", reply_markup=kb)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Open linking page", web_app=WebAppInfo(CFG["url"] + "/link"))]])
+    await m.reply_text("🔗 <b>Link your accounts</b>\n\nAdd your Google email and STUMPS profile on one page.",
+                       parse_mode=ParseMode.HTML, reply_markup=kb)
