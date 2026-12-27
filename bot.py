@@ -659,7 +659,7 @@ HELP_TEXT = ("<b>『 📖 COMMAND GUIDE 』</b>\n" + LINE + "\n"
              "/give [amount] · send Cash to a player (reply)\n"
              "/cashranking · richest players</blockquote>"
              "📊 <b>Rankings</b>\n<blockquote>/leaderboard · whole bot\n/gleaderboard · this group\n/halloffame · records, legends, winners</blockquote>"
-             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/today · your stats for today\n/target · runs needed in the chase\n/teamofthemonth · best XI of the month\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
+             "👤 <b>Profile</b>\n<blockquote>/usercard · your stats card\n/card · your player card\n/shop · cards and XP boosts\n/today · your stats for today\n/target · runs needed in the chase\n/teamofthemonth · best XI of the month\n/jersey [0-99] · take your jersey number\n/country · choose your country (shown on your card)\n/mytimezone · see match times in your own time</blockquote>")
 
 
 def menu_kb(uid: int):
@@ -1871,6 +1871,8 @@ def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
         if p.wickets > best_w or (p.wickets and p.wickets == best_w and p.runs_conceded < best_r):
             best_w, best_r = p.wickets, p.runs_conceded
         form = (row["form"] + ("W" if win else "L"))[-5:]
+        if shop_user(p.uid).get("boost", 0) > time.time():
+            xp *= 2
         updates.append({
             "uid": p.uid, "name": p.name, "hs": p.runs, "best_w": best_w, "best_r": best_r, "form": form,
             "inc": {"runs": p.runs, "balls": p.balls, "innings": int(p.batted), "fours": p.fours,
@@ -1886,6 +1888,7 @@ def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
     gstats_add(chat_id, updates)
     daily_add(updates)
     monthly_add(updates)
+    mode_add(updates, kind)
     return "\n".join(lines)
 
 
@@ -3093,6 +3096,242 @@ def _usercard_text(r, uid, name, lvl, cur, pct, bar, tier, role, avg, sr, eco, w
         f"📈 Form: {form}</blockquote>")
 
 
+# ---------- /usercard tabs: Overall | Solo | Team | Tournament ----------
+MSTATS = STORE.load_json("mstats", {})  # {"<uid>": {"solo"|"team"|"tour": totals}}
+MODE_NAMES = {"all": "Overall", "solo": "Solo", "team": "Team", "tour": "Tournament"}
+
+
+def mode_add(updates, kind):
+    if kind not in MODE_NAMES:
+        return
+    try:
+        for u in updates:
+            r = MSTATS.setdefault(str(u["uid"]), {}).setdefault(kind, {})
+            for k, v in u["inc"].items():
+                r[k] = r.get(k, 0) + v
+            r["hs"] = max(r.get("hs", 0), u["hs"])
+        STORE.save_json("mstats", MSTATS)
+    except Exception as e:  # never break a finished match because of this
+        print("[mstats] could not save:", e)
+
+
+def usercard_kb(uid, on="all"):
+    btn = lambda m: Btn(("• " if m == on else "") + MODE_NAMES[m], callback_data=f"uc:{m}:{uid}")
+    return Markup([[btn("all"), btn("solo")], [btn("team"), btn("tour")]])
+
+
+def mode_text(uid, mode, name) -> str:
+    r = MSTATS.get(str(uid), {}).get(mode)
+    head = f"🪪 <b>{MODE_NAMES[mode].upper()} RECORD</b>\n👤 <b>{html.escape(name)}</b>\n"
+    if not r:
+        return head + "<blockquote>No matches recorded in this mode yet.</blockquote>"
+    g = lambda k: r.get(k, 0)
+    avg = g("runs") / g("innings") if g("innings") else 0
+    sr = g("runs") * 100 / g("balls") if g("balls") else 0
+    eco = g("conceded") * 6 / g("bowl_balls") if g("bowl_balls") else 0
+    return (head + f"<blockquote>🎮 Matches <b>{g('matches')}</b>  |  Wins <b>{g('wins')}</b>  |  POTM <b>{g('potm')}</b></blockquote>\n"
+            f"<blockquote>🏏 Runs <b>{g('runs')}</b>  |  Highest <b>{g('hs')}</b>\n"
+            f"Average <b>{avg:.2f}</b>  |  SR <b>{sr:.1f}</b>\n"
+            f"4s <b>{g('fours')}</b>  |  6s <b>{g('sixes')}</b>  |  50s <b>{g('fifties')}</b>  |  100s <b>{g('hundreds')}</b></blockquote>\n"
+            f"<blockquote>⚾ Wickets <b>{g('wkts')}</b>  |  Economy <b>{eco:.2f}</b>\n"
+            f"Overs <b>{g('bowl_balls') // 6}.{g('bowl_balls') % 6}</b>  |  Hat-tricks <b>{g('hattricks')}</b></blockquote>")
+
+
+async def usercard_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, mode, uid = q.data.split(":")
+    uid = int(uid)
+    r = STORE.get_stats(uid)
+    if not r:
+        return await q.answer("No stats yet.", show_alert=True)
+    if mode == "all":
+        lvl, cur = r["xp"] // 1000 + 1, r["xp"] % 1000
+        pct = cur // 10
+        bar = "▰" * (pct // 10) + "▱" * (10 - pct // 10)
+        tier = next(t for lim, t in TIERS if lvl < lim)
+        bat_s, bowl_s = r["runs"], r["wkts"] * 8
+        role = ("All Rounder" if min(bat_s, bowl_s) and max(bat_s, bowl_s) / min(bat_s, bowl_s) < 2
+                else "Batter" if bat_s >= bowl_s else "Bowler")
+        text = _usercard_text(
+            r, uid, html.escape(r["name"]), lvl, cur, pct, bar, tier, role,
+            r["runs"] / r["innings"] if r["innings"] else 0, r["runs"] * 100 / r["balls"] if r["balls"] else 0,
+            r["conceded"] * 6 / r["bowl_balls"] if r["bowl_balls"] else 0,
+            r["wins"] * 100 / r["matches"] if r["matches"] else 0,
+            "".join("🟢" if c == "W" else "🔴" for c in r["form"]) or "—")
+        jersey = jersey_of(uid)
+        text = text.replace("{JERSEY}", f" · 👕 <b>#{jersey}</b>" if jersey is not None else "").replace("{COUNTRY}", "")
+    else:
+        text = mode_text(uid, mode, r["name"])
+    await q.answer()
+    try:
+        if q.message.photo or q.message.video or q.message.animation:
+            await q.edit_message_caption(caption=text, parse_mode=HTML, reply_markup=usercard_kb(uid, mode))
+        else:
+            await q.edit_message_text(text, parse_mode=HTML, reply_markup=usercard_kb(uid, mode))
+    except TelegramError:
+        pass
+
+
+# ---------- /shop and /card (paid with Matrix Cash) ----------
+SHOP = STORE.load_json("shop", {})  # {"<uid>": {"cards": [...], "card": "rare", "boost": until}}
+CARDS = {"common": ("🏏", "Rookie", 0, (150, 160, 175)), "uncommon": ("⚡", "Striker", 1000, (60, 190, 100)),
+         "rare": ("🎯", "Finisher", 2500, (60, 130, 240)), "epic": ("🧢", "Captain", 6000, (165, 90, 235)),
+         "legendary": ("👑", "Legend", 15000, (255, 196, 61))}
+BOOSTS = {"1": 500, "3": 1000, "5": 1300, "10": 2000}  # days -> price
+
+
+def shop_user(uid) -> dict:
+    return SHOP.get(str(uid)) or {}
+
+
+def owned_cards(uid) -> list:
+    return ["common"] + shop_user(uid).get("cards", [])
+
+
+def shop_view(uid, page="home"):
+    """Shop front with two counters (cards, power-ups), so each screen stays short."""
+    money = f"💰 Wallet: <b>{_short_num(cash_total(uid))}</b> Cash"
+    back = [Btn("◀️ Back", callback_data=f"sh:home:x:{uid}")]
+    if page == "cards":
+        text = f"🃏 <b>CARD VAULT</b>\n{money}\n<blockquote>Collect a card and show it off with /card</blockquote>"
+        rows = [[Btn(f"{i} {n}  |  " + ("Owned ✅" if k in owned_cards(uid) else f"{price:,}"),
+                     callback_data=f"sh:ask:{k}:{uid}")] for k, (i, n, price, _) in CARDS.items() if price]
+    elif page == "boost":
+        text = f"🚀 <b>POWER-UPS</b>\n{money}\n<blockquote>Turbo XP: every match gives double XP</blockquote>"
+        rows = [[Btn(f"Turbo XP  {d} day{'s' if d != '1' else ''}  |  {price:,}", callback_data=f"sh:ask:b{d}:{uid}")]
+                for d, price in BOOSTS.items()]
+    else:
+        text = (f"🏪 <b>MATRIX DUGOUT STORE</b>\n{money}\n"
+                "<blockquote>Gear up for your next match. Pick a counter.</blockquote>")
+        return text, Markup([[Btn("🃏 Card Vault", callback_data=f"sh:cards:x:{uid}")],
+                             [Btn("🚀 Power-Ups", callback_data=f"sh:boost:x:{uid}")],
+                             [Btn("🎒 My Locker", callback_data=f"sh:inv:x:{uid}")]])
+    return text, Markup(rows + [back])
+
+
+async def shop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text, kb = shop_view(update.effective_user.id)
+    await update.effective_message.reply_text(text, parse_mode=HTML, reply_markup=kb)
+
+
+def inventory_view(uid):
+    mine = shop_user(uid).get("card", "common")
+    left = shop_user(uid).get("boost", 0) - time.time()
+    text = "🎒 <b>MY LOCKER</b>\nTap a card to use it on /card."
+    if left > 0:
+        text += f"\n🚀 Turbo XP: <b>{int(left // 86400)}d {int(left % 86400 // 3600)}h</b> left"
+    rows = [[Btn(f"{CARDS[k][0]} {CARDS[k][1]}" + ("  ✅" if k == mine else ""), callback_data=f"sh:use:{k}:{uid}")]
+            for k in owned_cards(uid)]
+    rows.append([Btn("🏪 Store", callback_data=f"sh:home:x:{uid}")])
+    return text, Markup(rows)
+
+
+async def shop_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, act, item, uid = q.data.split(":")
+    uid = int(uid)
+    if q.from_user.id != uid:
+        return await q.answer("Open your own with /shop.", show_alert=True)
+    boost = BOOSTS.get(item[1:]) if item.startswith("b") else None
+    price = boost or (CARDS[item][2] if item in CARDS else 0)
+    title = f"{item[1:]}-day Turbo XP" if boost else (f"{CARDS[item][1]} Card" if item in CARDS else "")
+    note, alert = None, False
+    if act == "ask":
+        if not boost and item in owned_cards(uid):
+            return await q.answer("You already own this card.", show_alert=True)
+        await q.answer()
+        view = (f"🛍 <b>{title}</b>\n<blockquote>Price: <b>{price:,}</b> Cash\n"
+                f"Your balance: <b>{_short_num(cash_total(uid))}</b></blockquote>",
+                Markup([[Btn("✅ Buy", callback_data=f"sh:buy:{item}:{uid}"),
+                         Btn("◀️ Back", callback_data=f"sh:home:x:{uid}")]]))
+    else:
+        if act == "buy":  # no await between the check and the payment, so a double tap can't overspend
+            if not boost and item in owned_cards(uid):
+                return await q.answer("You already own this card.", show_alert=True)
+            if cash_total(uid) < price:
+                return await q.answer("Not enough Matrix Cash.", show_alert=True)
+            u = SHOP.setdefault(str(uid), {})
+            cash_add(uid, -price, q.from_user.full_name)
+            if boost:
+                u["boost"] = max(u.get("boost", 0), time.time()) + int(item[1:]) * 86400
+            else:
+                u.setdefault("cards", []).append(item)
+                u["card"] = item
+            note, alert = f"✅ Bought: {title}", True
+        elif act == "use" and item in owned_cards(uid):
+            SHOP.setdefault(str(uid), {})["card"] = item
+            note = f"{CARDS[item][1]} card selected"
+        STORE.save_json("shop", SHOP)
+        await q.answer(note, show_alert=alert)
+        view = inventory_view(uid) if act in ("inv", "use") else shop_view(uid, act)
+    try:
+        await q.edit_message_text(view[0], parse_mode=HTML, reply_markup=view[1])
+    except TelegramError:
+        pass
+
+
+def _player_card_png(name, rarity, stats, avatar=None) -> bytes:
+    """A 800 x 1100 collectible card in the rarity's colour."""
+    import io
+    from PIL import Image, ImageDraw, ImageOps
+    colour = CARDS[rarity][3]
+    img = Image.new("RGB", (800, 1100), (13, 18, 34))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((20, 20, 780, 1080), radius=48, outline=colour, width=14)
+    _draw_mixed(img, (400, 85), f"{CARDS[rarity][1].upper()} CARD", 46, True, colour, "m")
+    pic = None
+    if avatar:
+        try:
+            pic = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGB"), (440, 440))
+        except Exception:
+            pass
+    if pic:
+        img.paste(pic, (180, 150))
+    else:
+        d.rectangle((180, 150, 620, 590), fill=(26, 34, 62))
+        _draw_mixed(img, (400, 370), (name[:1] or "?").upper(), 180, True, colour, "m")
+    d.rectangle((180, 150, 620, 590), outline=colour, width=6)
+    while len(name) > 3 and _mixed_width(name, 54) > 680:
+        name = name[:-1]
+    _draw_mixed(img, (400, 660), name, 54, True, (245, 247, 255), "m")
+    for i, (label, value) in enumerate(stats):
+        x, y = 70 + (i % 2) * 340, 730 + (i // 2) * 160
+        d.rounded_rectangle((x, y, x + 320, y + 140), radius=24, fill=(26, 34, 62))
+        _draw_mixed(img, (x + 160, y + 52), str(value), 56, True, colour, "m")
+        _draw_mixed(img, (x + 160, y + 108), label, 26, False, (150, 160, 190), "m")
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
+async def card_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/card - your player card (reply to someone to see theirs)."""
+    msg = update.effective_message
+    reply = msg.reply_to_message
+    user = reply.from_user if reply and reply.from_user and not reply.from_user.is_bot else update.effective_user
+    rarity = shop_user(user.id).get("card", "common")
+    r = STORE.get_stats(user.id) or {}
+    stats = [("MATCHES", r.get("matches", 0)), ("WINS", r.get("wins", 0)),
+             ("RUNS", r.get("runs", 0)), ("WICKETS", r.get("wkts", 0))]
+    avatar = None
+    try:
+        photos = await ctx.bot.get_user_profile_photos(user.id, limit=1)
+        if photos.photos:
+            f = await ctx.bot.get_file(photos.photos[0][-1].file_id)
+            avatar = bytes(await f.download_as_bytearray())
+    except Exception:
+        pass
+    caption = (f"{CARDS[rarity][0]} <b>{CARDS[rarity][1]} Player Card</b>\n👤 {link(user.id, user.full_name)}\n"
+               "Upgrade it in /shop")
+    try:
+        png = await asyncio.to_thread(_player_card_png, user.full_name, rarity, stats, avatar)
+        await msg.reply_photo(png, caption=caption, parse_mode=HTML)
+    except Exception:
+        logging.getLogger("cricket").exception("player card image failed")
+        await msg.reply_text(caption + "\n<blockquote>" + "\n".join(f"{a}: <b>{b}</b>" for a, b in stats)
+                             + "</blockquote>", parse_mode=HTML)
+
+
 async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/user_card - your stats, or reply to someone's message to see theirs."""
     msg = update.message
@@ -3151,24 +3390,24 @@ async def user_card(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             cap = cap.replace("{COUNTRY}", f"🌍 {ctry[0]} <b>{html.escape(ctry[1])}</b>\n")
         cap = cap.replace("{JERSEY}", "").replace("{COUNTRY}", "")
         if len(html.unescape(re.sub(r"<[^>]+>", "", cap))) <= 1000:
-            await _retry(ctx.bot.send_photo, chat_id, png, caption=cap, parse_mode=HTML)
+            await _retry(ctx.bot.send_photo, chat_id, png, caption=cap, parse_mode=HTML, reply_markup=usercard_kb(target.id))
         else:  # too long for a caption: picture first, then the full text card
             await _retry(ctx.bot.send_photo, chat_id, png)
-            await say(ctx, chat_id, cap)
+            await say(ctx, chat_id, cap, usercard_kb(target.id))
         return
     except Exception:
         logging.getLogger("cricket").exception("usercard image failed, sending the text card")
     await gen.stop()
     try:  # fallback: the old text card
         if avatar is not None:
-            await ctx.bot.send_photo(chat_id, avatar, caption=plain, parse_mode=HTML)
+            await ctx.bot.send_photo(chat_id, avatar, caption=plain, parse_mode=HTML, reply_markup=usercard_kb(target.id))
             return
     except TelegramError:
         pass
     if MEDIA.get("user_card"):
-        if await say_media(ctx, chat_id, "user_card", plain):
+        if await say_media(ctx, chat_id, "user_card", plain, usercard_kb(target.id)):
             return
-    await say(ctx, chat_id, plain)
+    await say(ctx, chat_id, plain, usercard_kb(target.id))
 
 
 async def user_ranks_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -11050,6 +11289,10 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/addpng"), addpng))
     app.add_handler(CommandHandler("delpng", delpng))
     app.add_handler(CommandHandler(["user_card", "usercard"], user_card))
+    app.add_handler(CommandHandler("shop", shop_cmd))
+    app.add_handler(CommandHandler("card", card_cmd))
+    app.add_handler(CallbackQueryHandler(usercard_cb, pattern=r"^uc:"))
+    app.add_handler(CallbackQueryHandler(shop_cb, pattern=r"^sh:"))
     app.add_handler(CommandHandler("jersey", jersey_cmd))
     app.add_handler(CommandHandler("h2h", h2h_cmd))
     app.add_handler(CommandHandler("botstats", botstats_cmd))
