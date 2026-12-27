@@ -660,6 +660,7 @@ def register(app, bot_module):
         log.warning("MINIAPP_URL is not set - the mini app is disabled.")
         return
     app.add_handler(CommandHandler(["linkgoogle", "linkstumps"], link_cmd), group=7)
+    app.add_handler(CommandHandler("addclip", addclip_cmd), group=7)
     app.add_handler(CommandHandler(["stumpslist", "stumpsremove"], _lk_stumps_cmd), group=7)
     app.add_handler(CommandHandler(["unlinkgoogle", "unlinkstumps"], unlink_cmd), group=7)
     if not CFG["url"].startswith("https://"):
@@ -1761,6 +1762,48 @@ def _lk_confirm(h, q):
         log.warning("Could not send the Google linked message", exc_info=True)
     _lk_page(h, f"<b>{html.escape(email)}</b><br>is now connected. A message was sent to your Telegram.", "✅", "Google linked")
 
+CLIPS = {"emerald": "clip.mp4", "dhoni": "dhoni.mp4", "intro": "intro.mp4"}
+_CLIP_DONE, _CLIP_LOCK = set(), threading.Lock()
+
+def _restore_clip(name):
+    """After a redeploy, fetches the /addclip video from Telegram again."""
+    with _CLIP_LOCK:
+        if name in _CLIP_DONE:
+            return
+        try:
+            fid = (CFG["B"].STORE.load_json("clips", {}) or {}).get(name)
+            if fid:
+                path = _api(CFG["token"], "getFile", {"file_id": fid})["result"]["file_path"]
+                tmp = os.path.join(HERE, name + ".part")
+                urllib.request.urlretrieve(f"{API}/file/bot{CFG['token']}/{path}", tmp)
+                os.replace(tmp, os.path.join(HERE, name))
+            _CLIP_DONE.add(name)
+        except Exception:
+            log.warning("Could not restore %s", name)
+
+async def addclip_cmd(update, ctx):
+    """Owner only: reply to a video with /addclip emerald|dhoni|intro."""
+    m = update.effective_message
+    if update.effective_user.id not in CFG["B"].OWNER_IDS:
+        return
+    name = CLIPS.get(ctx.args[0].lower()) if ctx.args else None
+    r = m.reply_to_message
+    v = r and (r.video or r.animation or r.document)
+    if not name or not v or v.mime_type != "video/mp4":
+        return await m.reply_text("Reply to an MP4 video with /addclip emerald, /addclip dhoni or /addclip intro.\n"
+                                  "Use only videos you made or have permission to use.")
+    if (v.file_size or 0) > 20 * 1024 * 1024:
+        return await m.reply_text("That video is over 20 MB. Please send a smaller one.")
+    tmp = os.path.join(HERE, name + ".part")
+    await (await ctx.bot.get_file(v.file_id)).download_to_drive(tmp)
+    os.replace(tmp, os.path.join(HERE, name))
+    store = CFG["B"].STORE
+    clips = store.load_json("clips", {}) or {}
+    clips[name] = v.file_id
+    store.save_json("clips", clips)
+    _CLIP_DONE.add(name)
+    await m.reply_text("✅ Video added. Close and reopen the mini app.")
+
 def _send_video(h, fp):
     """Serves your own video, with byte ranges so phones can stream and loop it."""
     if not os.path.isfile(fp):
@@ -1794,7 +1837,8 @@ def _lk_route(h, path):
     if path == "/oauth/google":
         _lk_callback(h, q)
         return True
-    if path in ("/bg.mp4", "/intro.mp4", "/dhoni.mp4"):
+    if path in ("/bg.mp4", "/intro.mp4", "/dhoni.mp4", "/clip.mp4"):
+        _restore_clip(path[1:])
         _send_video(h, os.path.join(HERE, path[1:]))
         return True
     if path == "/link":

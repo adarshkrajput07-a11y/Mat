@@ -69,7 +69,8 @@ PICK_WARN_AT = [30, 15, 5]  # same warning points while a captain is picking
 AUCTION_BACKUP_FILES = ("auction_media_config.json", "auction_sudo.json",
                         "auction_tournament.json", "auction_squads.json", "auction_state.json", "playzone.json",
                         "cricket_tournaments.json", "cricket_clubs.json", "live_tournament_team_matches.json",
-                        "cash.json", "banned.json", "sudoaccess.json")
+                        "cash.json", "banned.json", "sudoaccess.json",
+                        "mstats.json", "h2h.json", "clips.json")  # Solo/Team tabs and /h2h must survive a redeploy
 TIMEOUT_PENALTY = 6  # runs deducted from a team when its batter/bowler times out
 # Tournament matches: the captain gets 150 s to send a new batter / bowler (warnings at 90, 60, 30 and 15 s left)
 TOUR_PICK_TIMEOUT = 150
