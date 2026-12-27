@@ -1278,7 +1278,8 @@ ASSET_NAMES = ("summary_template.png", "score_template.png", "teams_banner.png",
                "bowling_lineup.png", "board_purple.png", "board_orange.png", "board_mvp.png",
                "potm_template.png", "solo_arena_full.png", "solo_arena_small.png", "usercard_template.png",
                "usercard_jersey.png", "award_purple_cap.png", "award_orange_cap.png", "award_mvp.png",
-               "Poppins-Bold.ttf", "Poppins-BoldItalic.ttf", "Montserrat-Italic.ttf")
+               "Poppins-Bold.ttf", "Poppins-BoldItalic.ttf", "Montserrat-Italic.ttf",
+               "card_common.png", "card_uncommon.png", "card_rare.png", "card_epic.png", "card_legendary.png")
 
 
 def _asset_ids() -> dict:
@@ -3115,6 +3116,34 @@ def mode_add(updates, kind):
         print("[mstats] could not save:", e)
 
 
+def tour_history(uid) -> dict:
+    """Totals from every saved tournament scorecard, so matches played before the tabs existed count."""
+    r = {}
+    try:
+        import tournament_mode
+        for t in tournament_mode.DB.get("items", {}).values():
+            for m in t.get("matches", []):
+                card = m.get("card")
+                if m.get("status") != "done" or not card:
+                    continue
+                for side in ("a", "b"):
+                    for p in card.get(side, []):
+                        if p.get("uid") != uid:
+                            continue
+                        add = {"matches": 1, "innings": int(p.get("bat", 0)), "runs": p.get("runs", 0),
+                               "balls": p.get("balls", 0), "fours": p.get("fours", 0), "sixes": p.get("sixes", 0),
+                               "wkts": p.get("wkts", 0), "bowl_balls": p.get("bb", 0), "conceded": p.get("rc", 0),
+                               "fifties": int(50 <= p.get("runs", 0) < 100), "hundreds": int(p.get("runs", 0) >= 100),
+                               "potm": int(card.get("potm") == uid),
+                               "wins": int(str((m.get("res") or {}).get("winner") or "").lower() == side)}
+                        for k, v in add.items():
+                            r[k] = r.get(k, 0) + v
+                        r["hs"] = max(r.get("hs", 0), p.get("runs", 0))
+    except Exception:
+        logging.getLogger("cricket").exception("could not read tournament history")
+    return r
+
+
 def usercard_kb(uid, on="all"):
     btn = lambda m: Btn(("• " if m == on else "") + MODE_NAMES[m], callback_data=f"uc:{m}:{uid}")
     return Markup([[btn("all"), btn("solo")], [btn("team"), btn("tour")]])
@@ -3122,9 +3151,14 @@ def usercard_kb(uid, on="all"):
 
 def mode_text(uid, mode, name) -> str:
     r = MSTATS.get(str(uid), {}).get(mode)
+    if mode == "tour":
+        old = tour_history(uid)
+        if old.get("matches", 0) >= (r or {}).get("matches", 0):
+            r = old
     head = f"🪪 <b>{MODE_NAMES[mode].upper()} RECORD</b>\n👤 <b>{html.escape(name)}</b>\n"
     if not r:
-        return head + "<blockquote>No matches recorded in this mode yet.</blockquote>"
+        return head + ("<blockquote>No matches recorded here yet. Your next one will show up.\n"
+                       "Older matches are counted in Overall.</blockquote>")
     g = lambda k: r.get(k, 0)
     avg = g("runs") / g("innings") if g("innings") else 0
     sr = g("runs") * 100 / g("balls") if g("balls") else 0
@@ -3174,9 +3208,9 @@ async def usercard_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------- /shop and /card (paid with Matrix Cash) ----------
 SHOP = STORE.load_json("shop", {})  # {"<uid>": {"cards": [...], "card": "rare", "boost": until}}
-CARDS = {"common": ("🏏", "Rookie", 0, (150, 160, 175)), "uncommon": ("⚡", "Striker", 1000, (60, 190, 100)),
-         "rare": ("🎯", "Finisher", 2500, (60, 130, 240)), "epic": ("🧢", "Captain", 6000, (165, 90, 235)),
-         "legendary": ("👑", "Legend", 15000, (255, 196, 61))}
+CARDS = {"common": ("🏏", "Gully Cricket", 0, (150, 160, 175)), "uncommon": ("⚡", "Thunder Striker", 1000, (60, 190, 100)),
+         "rare": ("❄️", "Frozen Nerves", 2500, (60, 130, 240)), "epic": ("👑", "Royal Throne", 6000, (165, 90, 235)),
+         "legendary": ("☄️", "Doomsday", 15000, (255, 96, 40))}
 BOOSTS = {"1": 500, "3": 1000, "5": 1300, "10": 2000}  # days -> price
 
 
@@ -3270,38 +3304,91 @@ async def shop_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+# Card art lives in assets/card_<key>.jpg (1070 x 1470). Per card: number colour, photo box,
+# crowns that sit on top of the photo, centre of the name plate, centres of the two rows of ratings.
+_GOLD, _ICE = (255, 208, 30), (80, 222, 255)
+_CROWN = lambda x1, y1, x2, y2: [(x1, y2), (x1, y1 + 15), ((x1 + x2) // 2, y1), (x2, y1 + 15), (x2, y2)]
+CARD_ART = {
+    "common": (_ICE, (268, 304, 812, 803), [_CROWN(460, 765, 610, 835)], 925, (1070, 1253)),
+    "uncommon": (_GOLD, (268, 304, 812, 803), [_CROWN(462, 750, 604, 835)], 925, (1074, 1256)),
+    "rare": (_ICE, (268, 304, 812, 803), [_CROWN(458, 755, 615, 835)], 925, (1071, 1253)),
+    "epic": (_GOLD, (270, 336, 810, 800), [_CROWN(476, 300, 600, 362), _CROWN(450, 725, 630, 835)], 922, (1069, 1252)),
+    "legendary": ((90, 255, 30), (265, 232, 818, 766), [_CROWN(450, 722, 625, 825)], 878, (1037, 1242)),
+}
+
+
+def _card_word(img, center, text, size, colour):
+    """Slanted bold lettering with a dark edge, centred on `center`."""
+    from PIL import Image
+    w, h = int(_mixed_width(text, size)) + size, size * 2
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    for dx, dy in ((-3, 0), (3, 0), (0, -3), (0, 3), (5, 6)):
+        _draw_mixed(layer, (w // 2 + dx, h // 2 + dy), text, size, True, (5, 6, 12), "m")
+    _draw_mixed(layer, (w // 2, h // 2), text, size, True, colour, "m")
+    layer = layer.transform((w, h), Image.Transform.AFFINE, (1, 0.2, -0.2 * h / 2, 0, 1, 0),
+                            resample=Image.Resampling.BICUBIC)
+    img.paste(layer, (center[0] - w // 2, center[1] - h // 2), layer)
+
+
 def _player_card_png(name, rarity, stats, avatar=None) -> bytes:
-    """A 800 x 1100 collectible card in the rarity's colour."""
+    """The card art with this player's photo, name and four ratings on it."""
     import io
     from PIL import Image, ImageDraw, ImageOps
-    colour = CARDS[rarity][3]
-    img = Image.new("RGB", (800, 1100), (13, 18, 34))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((20, 20, 780, 1080), radius=48, outline=colour, width=14)
-    _draw_mixed(img, (400, 85), f"{CARDS[rarity][1].upper()} CARD", 46, True, colour, "m")
+    colour, box, crowns, name_y, rows = CARD_ART[rarity]
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(d, f"card_{rarity}{ext}") for d in (ASSET_DIR, os.path.join(here, "assets"), here)
+             for ext in (".png", ".jpg")]
+    path = next((p for p in paths if os.path.isfile(p)), paths[0])  # added with /addpng
+    art = Image.open(path).convert("RGB")
+    if art.size != (1070, 1470):
+        art = art.resize((1070, 1470))
+    img = art.copy()
+    size = (box[2] - box[0], box[3] - box[1])
     pic = None
     if avatar:
         try:
-            pic = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGB"), (440, 440))
+            pic = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGB"), size)
         except Exception:
             pass
     if pic:
-        img.paste(pic, (180, 150))
-    else:
-        d.rectangle((180, 150, 620, 590), fill=(26, 34, 62))
-        _draw_mixed(img, (400, 370), (name[:1] or "?").upper(), 180, True, colour, "m")
-    d.rectangle((180, 150, 620, 590), outline=colour, width=6)
-    while len(name) > 3 and _mixed_width(name, 54) > 680:
+        img.paste(pic, box[:2])
+        mask = Image.new("L", art.size, 0)  # put the crowns back over the photo
+        for shape in crowns:
+            ImageDraw.Draw(mask).polygon(shape, fill=255)
+        img.paste(art, (0, 0), mask)
+    elif name[:1].upper() != "M":  # the art already shows an M: cover it for other initials
+        cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+        ImageDraw.Draw(img).rectangle((cx - 140, cy - 125, cx + 140, cy + 125), fill=(8, 10, 18))
+        _card_word(img, (cx, cy), (name[:1] or "?").upper(), 220, colour)
+    fit = 96
+    while fit > 48 and _mixed_width(name, fit) > 500:
+        fit -= 4
+    while len(name) > 3 and _mixed_width(name, fit) > 500:
         name = name[:-1]
-    _draw_mixed(img, (400, 660), name, 54, True, (245, 247, 255), "m")
-    for i, (label, value) in enumerate(stats):
-        x, y = 70 + (i % 2) * 340, 730 + (i // 2) * 160
-        d.rounded_rectangle((x, y, x + 320, y + 140), radius=24, fill=(26, 34, 62))
-        _draw_mixed(img, (x + 160, y + 52), str(value), 56, True, colour, "m")
-        _draw_mixed(img, (x + 160, y + 108), label, 26, False, (150, 160, 190), "m")
+    _card_word(img, (548, name_y), name, fit, (245, 248, 255))
+    for i, (_, value) in enumerate(stats):
+        _card_word(img, ((314, 790)[i % 2], rows[i // 2]), str(value), 92, colour)
     out = io.BytesIO()
-    img.save(out, "PNG")
+    img.save(out, "JPEG", quality=92)
     return out.getvalue()
+
+
+def card_ratings(r) -> list:
+    """FIFA-style ratings from 40 to 99. They stay modest until a player has 20 matches."""
+    g = lambda k: (r or {}).get(k, 0) or 0
+    seen = min(g("matches") / 20, 1)
+    score = lambda value, best: max(0.0, min(value / best, 1.0))
+    rate = lambda part: round(40 + 59 * part * seen)
+    bat = power = bowl = 0.0
+    if g("balls"):
+        bat = 0.6 * score(g("runs") / max(g("innings"), 1), 30) + 0.4 * score(g("runs") * 100 / g("balls"), 350)
+        power = score((g("fours") + g("sixes")) / g("balls"), 0.5)
+    if g("bowl_balls"):
+        eco = g("conceded") * 6 / g("bowl_balls")
+        bowl = 0.6 * score(g("wkts") / max(g("matches"), 1), 1.2) + 0.4 * score(24 - eco, 14)
+    win = score(g("wins") / max(g("matches"), 1), 0.7)
+    overall = 0.5 * max(bat, bowl) + 0.2 * min(bat, bowl) + 0.15 * power + 0.15 * win
+    return [("BATTING", rate(bat)), ("BOWLING", rate(bowl)), ("POWER", rate(power)), ("OVERALL", rate(overall))]
 
 
 async def card_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3311,8 +3398,7 @@ async def card_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = reply.from_user if reply and reply.from_user and not reply.from_user.is_bot else update.effective_user
     rarity = shop_user(user.id).get("card", "common")
     r = STORE.get_stats(user.id) or {}
-    stats = [("MATCHES", r.get("matches", 0)), ("WINS", r.get("wins", 0)),
-             ("RUNS", r.get("runs", 0)), ("WICKETS", r.get("wkts", 0))]
+    stats = card_ratings(r)
     avatar = None
     try:
         photos = await ctx.bot.get_user_profile_photos(user.id, limit=1)
