@@ -275,6 +275,25 @@ async def _test_poster_send(msg, st, caption):
         return False
 
 
+async def testreminder_cmd(update, ctx):
+    """/testreminder [Venue_Link] - previews the match reminder here, with the button opening that link."""
+    msg, user = update.message, update.effective_user
+    if not (B.owner_ok(update) or any(_can_edit(t, user.id) for t in DB["items"].values())):
+        await msg.reply_text("Only the owner, a sudo user or a tournament host can use this.")
+        return
+    link = (ctx.args[0] if ctx.args else "").strip()
+    link = re.sub(r"^(https?://)?(t\.me|telegram\.me)/", "https://t.me/", link)
+    if not link.startswith("https://t.me/") or len(link) <= len("https://t.me/"):
+        await _reply(msg, "Usage: <code>/testreminder https://t.me/your_venue_group</code>")
+        return
+    t = {"name": "Test Tournament Season 1", "rules": {"tz": "Asia/Kolkata"}}
+    a, b = {"name": "Sydney Thunder", "code": "ST"}, {"name": "Perth Scorchers", "code": "PS"}
+    me = B.link(user.id, f"@{user.username}" if user.username else user.full_name)
+    venue = f'<a href="{html.escape(link, quote=True)}">Test Venue</a>'
+    text = _reminder_text(t, {"no": 1, "group": "A"}, a, b, me, me, venue, _when_text(t, time.time() + 300), 5, locked=True)
+    await B.say(ctx, msg.chat_id, text, _venue_kb(link))
+
+
 async def testtourposter_cmd(update, ctx):
     """/testtourposter [Team1] vs [Team2] - a dummy poster, then asks for each logo. Nothing is saved."""
     msg, user = update.message, update.effective_user
@@ -362,6 +381,7 @@ def register(app):
                      ("resetsuperstage", resetsuperstage_cmd)):
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("testtourposter", testtourposter_cmd))
+    app.add_handler(CommandHandler(["testreminder", "testreaminder"], testreminder_cmd))
     app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & ~filters.CaptionRegex(r"^/")
                                    & _TestLogoWait(), testtourposter_logo), group=7)
     # match-time lock: runs before every other handler (group -1)
@@ -407,7 +427,7 @@ def register(app):
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
             _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd,
             deltour_cmd, restoredeltour_cmd, endtour_cmd, checktag_cmd,
-            testtourposter_cmd, testtourposter_logo}
+            testtourposter_cmd, testtourposter_logo, testreminder_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -4653,38 +4673,78 @@ async def _clear_notice(ctx, m):
             pass
 
 
-async def _group_notice(ctx, t, m, a, b, mins):
-    """Five minutes before a tournament match: pinned reminder + 'group reserved' message in the venue group."""
-    chat = m.get("venue")
-    if not chat or m.get("rem_msgs"):
-        return
-    s_ = "s" if mins != 1 else ""
-    venue = esc(_vtitle(t, chat))
-    remind = (f"⏰ <b>Reminder!</b> {esc(a['name'])} 🆚 {esc(b['name'])} kicks off in "
-              f"<b>{mins} minute{s_}</b>!\n\n🏟 Venue: <b>{venue}</b>")
-    reserve = (f"🔒 <b>GROUP RESERVED FOR THE {esc(t['name']).upper()}</b>\n{B.LINE}\n"
-               f"🏆 <b>M{m['no']}</b> · {esc(a['name'])} 🆚 {esc(b['name'])}\n"
-               f"🏟 Venue: <b>{venue}</b>\n"
-               f"⏳ Starting in about <b>{mins} minute{s_}</b>.\n{B.LINE}\n"
-               "⛔ /start, /1v1 and /join are locked until the fixture begins.")
-    ids = []
+async def _captain_tag(ctx, tm):
+    """The captain as a blue, tappable @username (it pings them in a group); their name if they have none."""
+    pl = next((p for p in tm["players"] if p["uid"] == tm.get("cap")), None)
+    if not pl:
+        return "not set"
+    uid = pl["uid"]
+    if uid <= 0:  # placeholder roster entry, no Telegram account yet
+        name = str(pl["name"])
+        if re.fullmatch(r"@\w+", name):  # saved by username only: still blue and tappable
+            return f'<a href="https://t.me/{name[1:]}">{name}</a>'
+        return esc(name)
     try:
-        r1 = await B.say(ctx, chat, remind)
-        ids.append(r1.message_id)
-        try:
-            await ctx.bot.pin_chat_message(chat, r1.message_id)  # needs the "pin messages" admin right
-        except TelegramError:
-            pass
-        r2 = await B.say(ctx, chat, reserve)
-        ids.append(r2.message_id)
+        uname = (await ctx.bot.get_chat(uid)).username
+    except TelegramError:
+        uname = None
+    if not uname:  # fall back to the usernames the bot has already seen
+        uname = next((u for u, v in B.known_unames.items() if v[0] == uid), None)
+    return B.link(uid, f"@{uname}" if uname else pl["name"])
+
+
+def _short_code(tm):
+    return (tm.get("code") or "".join(w[0] for w in re.findall(r"\w+", tm["name"]))[:4] or "T").upper()
+
+
+def _reminder_text(t, m, a, b, cap_a, cap_b, venue, when, mins, locked=False):
+    """The short match reminder card (DMs, venue group and /testreminder). `venue` is ready-made HTML."""
+    ca, cb = esc(_short_code(a)), esc(_short_code(b))
+    return (f"⏰ <b>{fancy('MATCH REMINDER')}</b>\n\n"
+            f"<b>{fancy(ca)} vs {fancy(cb)}</b> · {mtitle(m).title()} · M{m['no']} "
+            f"starts in <b>{mins} min</b>.\n"
+            + quote(f"🏆 <b>{esc(t['name'])}</b>\n"
+                    f"<b>Time:</b> {when}\n"
+                    f"<b>Venue:</b> {venue}")
+            + f"👤 <b>{ca}</b> · {cap_a}\n"
+              f"👤 <b>{cb}</b> · {cap_b}"
+            + ("\n\n🔒 Group reserved for this match" if locked else ""))
+
+
+def _venue_kb(url):
+    """The button that opens the venue group (no button when no join link is known)."""
+    return B.Markup([[B.Btn("🏏 Open Match", url=url)]]) if url else None
+
+
+def _venue_url(t, vid):
+    url = next((v.get("link") for v in t["venues"] if v["id"] == vid), None)
+    return url if url and url.startswith("https://") else None
+
+
+def _when_text(t, ts):
+    when = datetime.fromtimestamp(ts, _tz(t["rules"]["tz"]))
+    return f"{when.strftime('%d %b %Y, %I:%M %p')} {when.tzname()}"
+
+
+async def _group_notice(ctx, t, m, text, mins):
+    """Posts the reminder in the venue group and pins it; the previous one is removed so only one stays."""
+    chat = m.get("venue")
+    if not chat:
+        return
+    await _clear_notice(ctx, m)
+    try:
+        sent = await B.say(ctx, chat, text, _venue_kb(_venue_url(t, chat)))
     except (TelegramError, AttributeError):
+        return
+    m["rem_msgs"] = {"chat": chat, "ids": [sent.message_id]}
+    try:
+        await ctx.bot.pin_chat_message(chat, sent.message_id)  # needs the "pin messages" admin right
+    except TelegramError:
         pass
-    if ids:
-        m["rem_msgs"] = {"chat": chat, "ids": ids}
 
 
 async def _remind(ctx, t, m, now):
-    """DMs every squad player at 30 / 15 / 10 / 5 minutes before the match. -> True if state changed."""
+    """Reminds every squad player (DM) and the venue group at 30 / 15 / 10 / 5 minutes. -> True if state changed."""
     st = m.get("rem")
     if not st or st.get("ts") != m["ts"]:  # a new date/time starts the countdown again
         await _clear_notice(ctx, m)
@@ -4712,16 +4772,14 @@ async def _remind_send(ctx, t, m, a, b, mins, group):
 
 
 async def _remind_send_inner(ctx, t, m, a, b, mins, group):
-    if group:
-        await _group_notice(ctx, t, m, a, b, mins)
-    when = datetime.fromtimestamp(m["ts"], _tz(t["rules"]["tz"]))
-    text = (f"⏰ <b>{fancy('MATCH REMINDER')}</b>\n{B.LINE}\n"
-            f"🏆 {esc(t['name'])} · <b>M{m['no']}</b>\n"
-            f"🔴 {esc(a['name'])}  🆚  🔵 {esc(b['name'])}\n"
-            f"🕒 {{WHEN}}\n"
-            f"🏟 {esc(_vtitle(t, m['venue']))}\n{B.LINE}\n"
-            f"🚨 Your match starts in <b>{mins} minute{'s' if mins != 1 else ''}</b>. Be ready!")
-    when_default = f"{when.strftime('%a %d %b, %I:%M %p')} ({when.tzname()})"
+    await _fill_links(ctx, t)  # the venue name (blue) and the button need the group's join link
+    vid = m["venue"]
+    venue, url = _vlink(t, vid), _venue_url(t, vid)
+    cap_a, cap_b = await _captain_tag(ctx, a), await _captain_tag(ctx, b)
+    when_default = _when_text(t, m["ts"])
+    await _group_notice(ctx, t, m, _reminder_text(t, m, a, b, cap_a, cap_b, venue, when_default,
+                                                  mins, locked=group), mins)
+    text = _reminder_text(t, m, a, b, cap_a, cap_b, venue, "{WHEN}", mins)
     try:
         import miniapp as PM
     except Exception:
@@ -4742,7 +4800,7 @@ async def _remind_send_inner(ctx, t, m, a, b, mins, group):
                 when_s = PM.fmt_when(m["ts"], own) if own else when_default
             except Exception:
                 when_s = when_default
-            if not await B.dm_ready(ctx, pl["uid"], text.replace("{WHEN}", when_s)):
+            if not await B.dm_ready(ctx, pl["uid"], text.replace("{WHEN}", when_s), _venue_kb(url)):
                 failed.append(pl)
             await asyncio.sleep(0.08)  # gentle pacing: DMing a whole squad at once trips Telegram's flood limit
     if failed and not m.get("rem_told"):  # one note in the group for players the bot can't DM yet
