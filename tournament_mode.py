@@ -4700,14 +4700,14 @@ def _short_code(tm):
 def _reminder_text(t, m, a, b, cap_a, cap_b, venue, when, mins, locked=False):
     """The short match reminder card (DMs, venue group and /testreminder). `venue` is ready-made HTML."""
     ca, cb = esc(_short_code(a)), esc(_short_code(b))
-    return (f"⏰ <b>{fancy('MATCH REMINDER')}</b>\n\n"
+    return (f"⏰ <b>{fancy('MATCH REMINDER')}</b>\n"
             f"<b>{fancy(ca)} vs {fancy(cb)}</b> · {mtitle(m).title()} · M{m['no']} "
             f"starts in <b>{mins} min</b>.\n"
             + quote(f"🏆 <b>{esc(t['name'])}</b>\n"
-                    f"<b>Time:</b> {when}\n"
-                    f"<b>Venue:</b> {venue}")
-            + f"👤 <b>{ca}</b> · {cap_a}\n"
-              f"👤 <b>{cb}</b> · {cap_b}"
+                    f"⏰️ <b>Time:</b> {when}\n"
+                    f"🏟 <b>Venue:</b> {venue}")
+            + f"👑 <b>{ca}</b> · {cap_a}\n"
+              f"👑 <b>{cb}</b> · {cap_b}"
             + ("\n\n🔒 Group reserved for this match" if locked else ""))
 
 
