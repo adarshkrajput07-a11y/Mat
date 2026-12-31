@@ -3287,14 +3287,16 @@ async def rmauctioneer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def auctioncard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/auctioncard - shows YOUR auction card (name, role, base price, set and your Telegram profile
-    picture), built exactly like the card posted for every lot. Nothing in the auction is changed."""
+    """/auctioncard - YOUR auction card, any time: in a group or in DM, with or without an auction.
+    Nothing in any auction is changed."""
     chat_id, msg = update.effective_chat.id, update.message
-    if update.effective_chat.type == "private":
-        return await rep(msg, "👥 Please use this command in your <b>group</b>.")
     a = AUCTIONS.get(chat_id)
+    if not a:  # no auction here: use one you are registered in (mainly for DM), else a blank one
+        a = next((x for x in AUCTIONS.values()
+                  if x.status != "finished" and find_registered(x, update.effective_user)), None)
     if not a:
-        return await rep(msg, "🤷 There is no auction in this group.")
+        a = Auction(**{f.name: None for f in dataclasses.fields(Auction)
+                       if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING})
     # the card of the person who typed the command: his registered entry if he has one (role, base,
     # set, lot number), otherwise built from his Telegram profile - with his own profile picture
     u = update.effective_user
@@ -6075,14 +6077,13 @@ def lobby_text(a: Auction, page: int = 0, compact: bool = False) -> str:
         vc = person_label(t.vc_username, t.vc_name, t.vc_id)
         kept = [person_label(p.get("username"), p.get("name")) for p, _ in t.squad
                 if p.get("retained") and not same_player(p, t.vc_username, t.vc_id)]
+        head = f"<b>{n}. {nm(t.name)}</b> · <code>{html.escape(t.code)}</code>"
         if compact:
-            row = (f"<b>{n}. {nm(t.name)}</b> · <code>{html.escape(t.code)}</code> · 👑 {cap}"
-                   + (f" 🎖 {vc}" if (t.vc_username or t.vc_id) else ""))
+            row = f"{head} · 👑 {cap}" + (f" 🎖 {vc}" if (t.vc_username or t.vc_id) else "")
         else:
-            row = (f"<b>{n}. {nm(t.name)}</b> · <code>{html.escape(t.code)}</code>\n"
-                   f"    👑 {cap}  🎖 {vc}")
+            row = f"{head}\n   ├ 👑 {cap}\n   └ 🎖 {vc}"
             if kept:
-                row += "\n    🔒 " + ", ".join(kept)
+                row += "\n   🔒 " + ", ".join(kept)
         teams.append(row)
     pool = pool_people(a)
     pages = pool_pages(a)
@@ -6090,11 +6091,11 @@ def lobby_text(a: Auction, page: int = 0, compact: bool = False) -> str:
     names = "\n".join(f"{n}. {person_label(p.get('username'), p.get('name'), p.get('uid'))}"
                       for n, p in enumerate(pool[start:start + POOL_PAGE], start + 1))
     page_tag = f" · page {page + 1}/{pages}" if pages > 1 else ""
-    filled = round(10 * min(len(a.teams) / max(a.team_count, 1), 1))
+    filled = round(8 * min(len(a.teams) / max(a.team_count, 1), 1))
     how = ""
     if a.mode == "reg":
-        how = (f"\n✋ Join: tap below or send {cmd('register')} · leave: {cmd('unregister')}"
-               if a.reg_open else "\n🔒 Registration is closed")
+        how = (f"\n\n✨ <b>Want to play?</b> Tap <b>Enter as Player</b> or send {cmd('register')}"
+               if a.reg_open else "\n\n🔒 <b>Registration is closed</b>")
     todo = []
     if len(a.teams) < a.team_count:
         todo.append(f"{a.team_count - len(a.teams)} team(s)")
@@ -6102,15 +6103,15 @@ def lobby_text(a: Auction, page: int = 0, compact: bool = False) -> str:
         todo.append(f"{a.team_count - caps} captain(s)")
     if not pool:
         todo.append("players")
-    status = "⏳ Waiting for: " + ", ".join(todo) if todo else "🟢 <b>Ready to start!</b>"
+    status = "⏳ Waiting for " + ", ".join(todo) if todo else "🟢 <b>All set — ready to start!</b>"
     return (f"🏏 <b>MATRIX AUCTION ROOM</b> 🏏\n🏆 <b>{nm(a.title)}</b>\n<i>{kind}</i>\n{status}\n{DIV}\n"
-            f"<blockquote>🏟 Teams <b>{len(a.teams)}/{a.team_count}</b>  {'🟩' * filled}{'⬜' * (10 - filled)}\n"
-            f"👥 Squad <b>{a.squad_size}</b> · 🔒 Retain <b>{a.retentions}</b>\n"
-            f"💰 Purse <b>{a.budget}</b> · 💎 Base <b>{a.default_base}</b></blockquote>\n"
-            f"👑 <b>FRANCHISES</b> · captains {caps}/{a.team_count}\n"
+            f"⚙️ <b>RULES</b>\n"
+            f"<blockquote>💰 Purse ➳ <b>{a.budget}</b>\n💎 Base Price ➳ <b>{a.default_base}</b>\n"
+            f"👥 Squad Size ➳ <b>{a.squad_size}</b>\n🔒 Retentions ➳ <b>{a.retentions}</b></blockquote>\n"
+            f"🏟 <b>TEAMS {len(a.teams)}/{a.team_count}</b>  {'▰' * filled}{'▱' * (8 - filled)}\n"
             f"<blockquote>{chr(10).join(teams) or '<i>No teams yet</i>'}</blockquote>\n"
-            f"🏏 <b>PLAYER POOL</b> · {len(pool)}{page_tag}\n"
-            f"{names or '<i>No players yet</i>'}"
+            f"🧢 <b>PLAYER POOL · {len(pool)}</b>{page_tag}\n"
+            f"<blockquote>{names or '<i>Be the first to join!</i>'}</blockquote>"
             f"{how}")
 
 
@@ -6136,10 +6137,8 @@ def lobby_keyboard(a: Auction, page: int = 0):
     rows = []
     if a.mode == "reg" and a.reg_open:
         rows.append([Btn("🏏 " + sc("enter as player"), style="success", callback_data="lb:join")])
-    mine = [Btn("🎴 " + sc("my card"), style="primary", callback_data="lb:card")]
     if a.mode == "reg" and a.reg_open:
-        mine.append(Btn("🚪 " + sc("leave"), style="danger", callback_data="lb:leave"))
-    rows.append(mine)
+        rows.append([Btn("🚪 " + sc("leave"), style="danger", callback_data="lb:leave")])
     pages = pool_pages(a)
     if pages > 1:
         rows.append([Btn("⬅️ " + sc("prev"), callback_data=f"lb:pg:{(page - 1) % pages}"),
@@ -6249,14 +6248,14 @@ async def on_lobby(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ok, text = await lobby_join(ctx.bot, chat.id, user)
         await q.answer(re.sub(r"<[^>]+>|[\x01\x02]", "", text)[:190], show_alert=True)
         return await update_lobby(ctx.bot, chat.id)
-    if key in ("card", "leave"):
+    if key == "leave":
         now = time.time()
         if now - LOBBY_TAPS.get((chat.id, user.id, key), 0) < 30:  # stops button spam
             return await q.answer(sc("⏳ wait a few seconds."))
         LOBBY_TAPS[(chat.id, user.id, key)] = now
         await q.answer()
         fake = types.SimpleNamespace(effective_chat=chat, effective_user=user, message=q.message)
-        await (auctioncard if key == "card" else unregister)(fake, ArgCtx(ctx, []))
+        await unregister(fake, ArgCtx(ctx, []))
         return await update_lobby(ctx.bot, chat.id)
     if key == "pg":  # anyone can turn the player pool pages
         LOBBY_PAGE[chat.id] = int(q.data.split(":")[2])
