@@ -3326,36 +3326,24 @@ async def auctioncard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     player["name"] = player.get("name") or u.full_name
     player["role"] = norm_role(player)
     player["base"] = player.get("base") or a.default_base
-    if src_set:
-        total = max(src_set.get("total") or 0, pos + 1)
-        view_set = {"name": src_set.get("name", "Set 1"), "num": src_set.get("num", 0),
-                    "queue": [None] * (total - pos - 1), "total": total, "announced": True}
-    else:
-        view_set = {"name": "Set 1", "num": 0, "queue": [], "total": 1, "announced": True}
-    # a throw-away copy of the auction: the real one is never touched
-    v = dataclasses.replace(a, current=player, sets=[view_set], set_idx=0, bid=0, bidder=None,
-                            bidder_by="", photo_ids=dict(a.photo_ids))
+    position = (f"{nm(src_set.get('name', 'Set 1'))} · position {pos + 1}/{max(src_set.get('total') or 0, pos + 1)}"
+                if src_set else "Auction position not assigned")
+    text = preview_text(player, player["base"], position)
+    # a throw-away copy of the auction: only used to fetch the profile picture
+    v = dataclasses.replace(a, current=player, photo_ids=dict(a.photo_ids))
     attempts = []
     photo = await player_photo(ctx.bot, v, player)
     if photo:
         attempts.append(("lot", await small_photo(ctx.bot, photo) or photo))
     if find_media("player", chat_id):
         attempts.append(("player", None))
-    if lot_card:
-        try:
-            attempts.append(("lot", lot_card(player["name"], ROLE_PLAIN[player["role"]], player["base"],
-                                             view_set["name"], view_set["total"] - len(view_set["queue"]),
-                                             view_set["total"], username=player.get("username", ""))))
-        except Exception as e:
-            log.warning("lot card preview failed: %s", e)
     sent = None
     for key, src in attempts:
-        sent, _ = await send_media(ctx.bot, chat_id, key, lot_text(v), source=src, strict=True,
-                                   reply_markup=bid_keyboard(v, chat_id))
+        sent, _ = await send_media(ctx.bot, chat_id, key, text, source=src, strict=True)
         if sent:
             break
     if not sent:
-        await send_media(ctx.bot, chat_id, "lot", lot_text(v), reply_markup=bid_keyboard(v, chat_id))
+        await rep(msg, text)
 
 
 async def purse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3890,6 +3878,32 @@ async def cancelreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ======================================================================
 #  AUCTION FLOW
 # ======================================================================
+STATS_LOOKUP = None  # set by register(): user_id -> {"matches", "runs", "wickets", "eco"}
+
+
+def stats_block(uid) -> str:
+    """Career stats from the cricket bot; '' when it has not been connected."""
+    if not STATS_LOOKUP or not uid:
+        return ""
+    try:
+        d = STATS_LOOKUP(uid) or {}
+    except Exception as e:
+        log.warning("stats lookup failed: %s", e)
+        return ""
+    if not d:
+        return ""
+    eco = d.get("eco")
+    eco = f"{eco:.2f}" if isinstance(eco, (int, float)) else "—"
+    return (f"🎽 <b>Matches:</b> {d.get('matches', 0)}  •  <b>Runs:</b> {d.get('runs', 0)}\n"
+            f"🎯 <b>Wickets:</b> {d.get('wickets', 0)}  •  <b>Eco:</b> {eco}\n")
+
+
+def preview_text(player: dict, base: int, position: str) -> str:
+    stats = stats_block(player.get("uid")) or "🎽 <b>Matches:</b> —  •  <b>Runs:</b> —\n🎯 <b>Wickets:</b> —  •  <b>Eco:</b> —\n"
+    return (f"🪞 <b>AUCTION CARD PREVIEW</b>\n  👤 <b>{ment(player)}</b>\n🎟 {position}\n\n"
+            f"{stats}\n💵 <b>BASE</b> · {base}\n<i>Preview only · not a live bidding card</i>")
+
+
 def lot_text(a: Auction) -> str:
     """Premium player card: bold headings + quoted blocks (the profile picture is attached above it)."""
     p, s = a.current, a.sets[a.set_idx]
@@ -3902,6 +3916,7 @@ def lot_text(a: Auction) -> str:
     return (f"🔨 <b>NOW ON THE BLOCK</b> · <b>LOT {lot_no}/{s['total']}</b>\n{DIV}\n"
             f"<blockquote>{ROLE_EMOJI[p['role']]} <b>{ment(p)}</b>{role}\n"
             f"📦 {set_label(s, a.set_idx)}</blockquote>\n"
+            f"{stats_block(p.get('uid'))}"
             f"{note}"
             f"<blockquote>💎 Base Price ➳ <b>{p['base']}</b>\n"
             f"💰 Current Bid ➳ <b>{a.bid or '—'}</b>\n"
@@ -3919,7 +3934,12 @@ def bid_keyboard(a: Auction, chat_id: int | None = None):
     is the link that opens the live auction in the mini app (needs MINIAPP_URL + MINIAPP_SHORTNAME)."""
     try:
         import miniapp
-        return miniapp.auction_markup(chat_id) if chat_id else None
+        mk = miniapp.auction_markup(chat_id) if chat_id else None
+        if not mk:
+            return None
+        b = mk.inline_keyboard[0][0]
+        return Markup([[Btn("📺 " + sc("watch auction live"), url=b.url, web_app=b.web_app,
+                            style="success")]])
     except Exception:
         return None
     if not a.current:
@@ -6031,6 +6051,7 @@ def pool_people(a: Auction) -> list:
 
 
 POOL_PAGE = 20          # players shown on one page of the lobby card
+LOBBY_TAPS: dict = {}   # (chat_id, user_id, button) -> last tap time
 LOBBY_PAGE: dict = {}   # chat_id -> player pool page now open (0 = first)
 
 
@@ -6074,7 +6095,15 @@ def lobby_text(a: Auction, page: int = 0, compact: bool = False) -> str:
     if a.mode == "reg":
         how = (f"\n✋ Join: tap below or send {cmd('register')} · leave: {cmd('unregister')}"
                if a.reg_open else "\n🔒 Registration is closed")
-    return (f"🏏 <b>MATRIX AUCTION ROOM</b> 🏏\n🏆 <b>{nm(a.title)}</b>\n<i>{kind}</i>\n{DIV}\n"
+    todo = []
+    if len(a.teams) < a.team_count:
+        todo.append(f"{a.team_count - len(a.teams)} team(s)")
+    if caps < a.team_count:
+        todo.append(f"{a.team_count - caps} captain(s)")
+    if not pool:
+        todo.append("players")
+    status = "⏳ Waiting for: " + ", ".join(todo) if todo else "🟢 <b>Ready to start!</b>"
+    return (f"🏏 <b>MATRIX AUCTION ROOM</b> 🏏\n🏆 <b>{nm(a.title)}</b>\n<i>{kind}</i>\n{status}\n{DIV}\n"
             f"<blockquote>🏟 Teams <b>{len(a.teams)}/{a.team_count}</b>  {'🟩' * filled}{'⬜' * (10 - filled)}\n"
             f"👥 Squad <b>{a.squad_size}</b> · 🔒 Retain <b>{a.retentions}</b>\n"
             f"💰 Purse <b>{a.budget}</b> · 💎 Base <b>{a.default_base}</b></blockquote>\n"
@@ -6107,6 +6136,10 @@ def lobby_keyboard(a: Auction, page: int = 0):
     rows = []
     if a.mode == "reg" and a.reg_open:
         rows.append([Btn("🏏 " + sc("enter as player"), style="success", callback_data="lb:join")])
+    mine = [Btn("🎴 " + sc("my card"), style="primary", callback_data="lb:card")]
+    if a.mode == "reg" and a.reg_open:
+        mine.append(Btn("🚪 " + sc("leave"), style="danger", callback_data="lb:leave"))
+    rows.append(mine)
     pages = pool_pages(a)
     if pages > 1:
         rows.append([Btn("⬅️ " + sc("prev"), callback_data=f"lb:pg:{(page - 1) % pages}"),
@@ -6215,6 +6248,15 @@ async def on_lobby(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if key == "join":
         ok, text = await lobby_join(ctx.bot, chat.id, user)
         await q.answer(re.sub(r"<[^>]+>|[\x01\x02]", "", text)[:190], show_alert=True)
+        return await update_lobby(ctx.bot, chat.id)
+    if key in ("card", "leave"):
+        now = time.time()
+        if now - LOBBY_TAPS.get((chat.id, user.id, key), 0) < 30:  # stops button spam
+            return await q.answer(sc("⏳ wait a few seconds."))
+        LOBBY_TAPS[(chat.id, user.id, key)] = now
+        await q.answer()
+        fake = types.SimpleNamespace(effective_chat=chat, effective_user=user, message=q.message)
+        await (auctioncard if key == "card" else unregister)(fake, ArgCtx(ctx, []))
         return await update_lobby(ctx.bot, chat.id)
     if key == "pg":  # anyone can turn the player pool pages
         LOBBY_PAGE[chat.id] = int(q.data.split(":")[2])
@@ -6740,11 +6782,13 @@ async def backtoreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await post_lobby(ctx.bot, chat_id, a)
 
 
-def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, game_busy=None):
+def register(app: Application, owner_ids, in_auction_chat, media_lookup=None, game_busy=None,
+             stats_lookup=None):
     """Add every auction handler to the cricket bot's Application.
     The commands both bots use (/join /teams /addfile /delfile /start) are NOT added here:
     the cricket bot routes them (see in_auction_chat)."""
-    global OWNER_ID, EXT_MEDIA, GAME_BUSY
+    global OWNER_ID, EXT_MEDIA, GAME_BUSY, STATS_LOOKUP
+    STATS_LOOKUP = stats_lookup
     EXT_MEDIA = media_lookup
     if game_busy is None:  # bot.py didn't pass one: look at its running matches directly
         def game_busy(cid):
