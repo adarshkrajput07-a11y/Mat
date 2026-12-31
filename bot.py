@@ -9034,12 +9034,16 @@ async def assign_bowler(ctx, g: TeamGame, uid: int):
         CALL_MSG[g.chat_id] = m.message_id  # stands in for the bowling call ('Return to GC' opens it)
         g.__dict__["skip_call"] = uid
     await advance(ctx, g)
-    rec = live_boards.get(("team", g.chat_id))
-    if tgames.get(g.chat_id) is g and not (rec and rec["g"] is g):
-        try:  # post + pin the live scoreboard once per match
+    over = (g.so, g.innings, g.balls // 6)
+    if tgames.get(g.chat_id) is g and g.__dict__.get("board_over") != over:
+        g.__dict__["board_over"] = over  # a replacement bowler in the same over doesn't repost it
+        rec = live_boards.get(("team", g.chat_id))
+        if rec:
+            rec["posted"] = 0  # a new over always gets a new message, not just a refresh
+        try:  # new over: delete the old scoreboard, post a fresh one and pin it
             await _post_board(ctx, "team", g)
         except Exception:
-            logging.getLogger("cricket").exception("could not post the opening scoreboard")
+            logging.getLogger("cricket").exception("could not post the scoreboard")
 
 
 async def call_tbowl(ctx, g: TeamGame):
@@ -11294,7 +11298,8 @@ async def _post_board(ctx, mode: str, g):
     live_boards[key] = {"g": g, "msg_id": msg.message_id, "text": text, "pinned": pinned,
                         "posted": time.time(), "img_id": img_id, "img_key": img_key, "img_t": time.time(),
                         "photo": photo}
-    if not pinned:
+    if not pinned and not g.__dict__.get("pin_warned"):
+        g.__dict__["pin_warned"] = True  # say it once, not every over
         await say(ctx, g.chat_id, "📌 I couldn't pin the scoreboard. Make me an admin with the "
                                   "<b>Pin Messages</b> right and use the command again. "
                                   "It still refreshes by itself until the match ends.")
