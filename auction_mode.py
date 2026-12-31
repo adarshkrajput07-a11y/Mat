@@ -4427,12 +4427,81 @@ async def reg_staff_auction(update: Update):
     return a
 
 
+def bulk_targets(msg, args) -> list:
+    """[(username, uid, name)] from a list typed after the command, or in the replied-to message."""
+    r = msg.reply_to_message
+    text = " ".join(args or []) or ((r.text or r.caption or "") if r else "")
+    found = []
+    if r and not args:  # tagged people who have no @username
+        for e in (r.entities or r.caption_entities or []):
+            if e.type == "text_mention" and e.user and not e.user.is_bot:
+                found.append((e.user.username or "", e.user.id, e.user.full_name))
+    for line in text.splitlines():
+        start = 0
+        for m in re.finditer(r"(?<![\w@])(?:@([A-Za-z0-9_]{4,32})|@?(\d{6,15}))(?![\w@])", line):
+            if m.group(1) and not m.group(1).isdigit():
+                found.append((m.group(1), None, ""))
+            else:  # "Sag 8198171224": the words before the ID are the name
+                name = line[start:m.start()].strip(" -:,.|()")
+                found.append(("", int(m.group(1) or m.group(2)), name))
+            start = m.end()
+    out, seen = [], set()
+    for un, uid, name in found:
+        key = un.lower() or uid
+        if key not in seen:
+            seen.add(key)
+            out.append((un, uid, name))
+    return out
+
+
+async def add_reg_bulk(ctx, msg, chat_id: int, a: Auction, targets: list):
+    added, skipped, logs = [], [], []
+    for un, uid, full in targets:
+        known = SEEN.get(chat_id, {}).get(un.lower()) if un else None
+        if known:
+            uid, full = uid or known[0], full or known[1]
+        label = "@" + un if un else (full or str(uid))
+        if (uid and uid in a.players) or any(same_player(r, un, uid) for r in a.players.values()):
+            skipped.append(label)
+            continue
+        name = (full or un or str(uid))[:40]
+        a.players[uid or "u:" + un.lower()] = {"uid": uid, "username": un, "name": name,
+                                                "role": "PL", "base": None, "note": ""}
+        added.append(label)
+        logs.append((uid, {"username": un, "name": name}))
+    if added:
+        sync_reg_sets(a)
+        save_auctions(force=True)
+    lines = [f"✅ <b>BULK REGISTRATION</b>\n{DIV}", f"➕ Added: <b>{len(added)}</b>"]
+    lines += [f"{n}. {nm(x)}" for n, x in enumerate(added, 1)]
+    if skipped:
+        lines.append(f"\n⏭ Already registered: <b>{len(skipped)}</b>")
+        lines += [f"• {nm(x)}" for x in skipped]
+    lines.append(f"\n👥 Total ➳ <b>{len(a.players)}</b>")
+    await send_long(ctx.bot, chat_id, "\n".join(lines))
+    if added:
+        await update_lobby(ctx.bot, chat_id)
+
+    async def send_logs():  # spaced out so Telegram doesn't rate-limit the bot
+        for uid, r in logs:
+            try:
+                await send_reg_log(ctx.bot, a, type("U", (), {"id": uid or "unknown"})(), r, False)
+            except Exception as e:
+                log.info("registration log failed: %s", e)
+            await asyncio.sleep(3)
+
+    ctx.application.create_task(send_logs())
+
+
 async def addplayerreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/addplayerreg [@Username] (or reply to the player's message) - register a player by hand."""
     a = await reg_staff_auction(update)
     if not a:
         return
     msg, chat_id = update.message, update.effective_chat.id
+    targets = bulk_targets(msg, ctx.args)
+    if len(targets) > 1:  # a list (typed or replied to): register everyone at once
+        return await add_reg_bulk(ctx, msg, chat_id, a, targets)
     tgt = live_target(update, ctx)
     if not tgt:
         return await rep(msg, f"➕ <b>Usage:</b> {cmd('addplayerreg')} [@Username]  "
