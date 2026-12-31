@@ -6494,61 +6494,40 @@ def _ov(balls: int) -> str:
 
 
 def squad_text(g: "TeamGame", side: str) -> str:
-    """The /batting and /bowling list: one card per team with live status icons and stats."""
+    """The batting / bowling squad card: the list with status icons, then what the match is waiting for."""
     batting = side == g.bat
     cap = g.captains.get(side)
     rows = []
     for i, uid in enumerate(g.teams[side], 1):
         p = g.players[uid]
+        badge = " [🧢]" if uid == cap else ""
         if batting:
-            if uid in g.out:
-                icon, stat = "❌", f"{p.runs} ({p.balls}) · out"
-            elif uid == g.striker:
-                icon, stat = "🏏", f"<b>{p.runs}*</b> ({p.balls}) · on strike"
-            elif uid == g.non_striker:
-                icon, stat = "🏃", f"<b>{p.runs}*</b> ({p.balls}) · non-striker"
-            elif p.batted:
-                icon, stat = "✅", f"{p.runs} ({p.balls})"
-            else:
-                icon, stat = "✅", "yet to bat"
+            icon = "❌" if uid in g.out else "🏏" if uid == g.striker else "🏃" if uid == g.non_striker else "✅"
+            stat = f" — {p.runs} ({p.balls})" if p.batted and p.balls else ""
         else:
-            if uid == g.bowler:
-                icon = "🎯"
-            elif uid == g.last_bowler:
-                icon = "🚫"
-            elif bowl_block(g, uid):
-                icon = "⛔"
-            else:
-                icon = "✅"
-            stat = f"{_ov(p.balls_bowled)} ov"
+            icon = ("🎯" if uid == g.bowler else "🚫" if uid == g.last_bowler
+                    else "⛔" if bowl_block(g, uid) else "✅")
+            stat = f" — {_ov(p.balls_bowled)}"
             if p.balls_bowled:
                 stat += f" · {p.wickets}/{p.runs_conceded}"
-            if uid == g.last_bowler:
-                stat += " · rested"
-        rows.append(f"{i}. {icon} {nm(p)}{' 🧢' if uid == cap else ''} — {stat}")
-    capline = f" · 🧢 {nm(g.players[cap])}" if cap in g.players else ""
-    title = "🏏 BATTING SQUAD" if batting else "⚾ BOWLING SQUAD"
-    out = (f"<b>『 {title} 』</b>\n{LINE}\n<b>{team_label(g, side)}</b>{capline}\n"
-           f"<blockquote>{chr(10).join(rows)}</blockquote>")
-    strike = nm(g.players[g.striker]) if g.striker in g.players else "—"
+        rows.append(f"{i}. {icon} {nm(p)}{badge}{stat}")
+    letter = "🅰️" if side == "A" else "🅱️"
+    out = f"{letter} <b>TEAM {side}</b> {'🏏' if batting else '🥎'}\n\n" + "\n".join(rows) + "\n\n"
     if batting:
-        out += f"{LINE}\n🏏 On Strike: {strike}\n"
-        out += (f"🏃 Non-Striker: {nm(g.players[g.non_striker])}\n" if g.non_striker in g.players
-                else "🏃 Non-Striker: —\n")
-        out += f"📊 {score_line(g)}{chase_line(g)}"
-        if g.state == "pick_bat" and cap in g.players:
-            out += (f"\n\n🧢 {nm(g.players[cap])}, send the next batter:\n"
-                    "<code>/batting &lt;number&gt;</code>")
-    else:
-        out += f"{LINE}\n🏏 On Strike: {strike}\n"
-        if g.bowler in g.players:
-            out += f"⚾ Bowling: {nm(g.players[g.bowler])} · over {ov_tag(g)}"
+        if g.striker not in g.players and g.non_striker not in g.players:
+            out += ("🪧 No batter at crease yet. Captain must send an opener." if not g.balls and not g.out
+                    else "🪧 No batter at crease. Captain must send a batter.")
         else:
-            out += "🪧 No bowler assigned yet. Captain must send a bowler."
-            if g.state == "pick_bowl" and cap in g.players:
-                out += f"\n\n🧢 {nm(g.players[cap])}, send the bowler:\n<code>/bowling &lt;number&gt;</code>"
-    return out
-
+            for icon, label, uid in (("🏏", "On Strike", g.striker), ("🏃", "Non-Striker", g.non_striker)):
+                out += f"{icon} {label}: {nm(g.players[uid]) if uid in g.players else '—'}\n"
+    else:
+        if g.striker in g.players:
+            out += f"🏏 On Strike: {nm(g.players[g.striker])}\n"
+        out += (f"🥎 Bowling: {nm(g.players[g.bowler])} · over {ov_tag(g)}" if g.bowler in g.players
+                else "🪧 No bowler assigned yet. Captain must send a bowler.")
+    if g.balls or g.innings > 1:
+        out = out.rstrip() + f"\n📊 {score_line(g)}{chase_line(g)}"
+    return out.rstrip()
 
 def _lineup_rows(g: "TeamGame", side: str):
     """(batting?, rows) for graphics.batting_png: batting -> (name, is_out); bowling -> (name, wickets, runs)."""
@@ -8546,9 +8525,9 @@ async def begin_toss(ctx, g: TeamGame):
     g.state, g.toss_caller = "toss_call", random.choice("AB")
     persist_live_team_matches()
     cap = g.players[g.captains[g.toss_caller]]
-    await say_media_tmp(ctx, g.chat_id, "toss_call",  # picture / video added with /addfile toss (plain text if none)
-              f"<b>『 🪙 TOSS TIME 』</b>\n{LINE}\n{nm(cap)} ({tname(g.toss_caller)} captain) "
-              f"calls the toss.\n<i>“The coin is in the air…”</i>\nHeads or Tails? 👇\n⏳ Auto-called in {CAPTAIN_SECONDS}s.",
+    await say_media_tmp(ctx, g.chat_id, "toss_call",  # picture / video added with /addfile (plain text if none)
+              f"🪙 <b>PRE-MATCH TOSS</b>\n\n👉 {nm(cap)} (Team {g.toss_caller}), make your call:\n"
+              f"<i>Auto-called in {CAPTAIN_SECONDS}s.</i>",
               Markup([[Btn("🪙 Heads", callback_data="t:toss:H"),
                        Btn("🪙 Tails", callback_data="t:toss:T")]]), tag="toss")
     ctx.job_queue.run_once(t_toss_timeout, CAPTAIN_SECONDS, data=(g.chat_id, "toss_call"),
@@ -8590,8 +8569,6 @@ async def toss_decide(ctx, g: TeamGame, choice: str):
     g.__dict__["busy_phase"] = "toss"
     g.bat = g.toss_winner if choice == "bat" else other(g.toss_winner)
     await sweep(ctx, g.chat_id)  # the bat/bowl question is answered
-    cap = g.players[g.captains[g.toss_winner]]
-    await say(ctx, g.chat_id, toss_done_text(f"{nm(cap)} ({tname(g.toss_winner)})", choice))
     await begin_match(ctx, g)
 
 
@@ -8616,28 +8593,15 @@ async def begin_match(ctx, g: TeamGame):
     cancel_jobs(ctx, f"tover:{g.chat_id}")
     g.innings = 1  # g.bat was decided at the toss
     reset_innings(g)
-    mode = "🛡 Spam-Free" if g.spam_free else "⚔️ Normal"
-    await say_media(ctx, g.chat_id, "team_arena",
-                    f"<b>『 🏟 TEAM ARENA: LIVE 』</b>\n{LINE}\n<blockquote>{teams_body(g)}</blockquote>{LINE}\n"
-                    f"🪙 Toss: {tname(g.toss_winner)} won and chose to "
-                    f"{'bat' if g.bat == g.toss_winner else 'bowl'}\n"
-                    + (f"🏏 <b>TEST MATCH</b> · 2 innings a side · no over limit | {mode}" if g.test else
-                       f"🎯 <b>{g.overs}</b> over{'s' if g.overs != 1 else ''} a side | {mode}")
-                    + (f"\n{real_tag(g)}" if g.real else ""))
+    cap = g.players[g.captains[g.toss_winner]]
+    word = "BAT" if g.bat == g.toss_winner else "BOWL"
+    await say(ctx, g.chat_id,
+              f"✅ <b>TOSS DECIDED</b>\n🏆 Team {g.toss_winner} ({nm(cap)}) won the toss and chose to "
+              f"{word} first {'🏏' if word == 'BAT' else '🥎'}.\n\n<i>Setting up the innings…</i>")
     if g.real and g.rain_on and g.overs < 3:
         g.rain_on = False
         await say(ctx, g.chat_id, "🌧 Rain + DLS needs at least <b>3 overs</b>, so it is switched off for this match.")
-    try:  # post + pin the live scoreboard before the first ball
-        await _post_board(ctx, "team", g)
-    except Exception:
-        logging.getLogger("cricket").exception("could not post the opening scoreboard")
     if tgames.get(g.chat_id) is not g:  # match was ended meanwhile
-        return
-    await say_media(ctx, g.chat_id, "fielders",  # video added with /addfile fielders (plain text if none)
-                    f"🏃 <b>FIELDERS ARE ON THE FIELD!</b>\n"
-                    f"<blockquote>🧤 {tname(other(g.bat))} take their positions\n"
-                    f"🏏 {tname(g.bat)}, send your batters</blockquote>")
-    if tgames.get(g.chat_id) is not g:  # match was ended while the video was uploading
         return
     await prompt_bat(ctx, g)
 
@@ -8810,30 +8774,25 @@ async def t_timeout(ctx, g: TeamGame):
         await t_resolve(ctx, g, 0, timed_out=True)
 
 
+def pick_warning(g, cap, cmd: str, what: str) -> str:
+    secs = TOUR_PICK_TIMEOUT if g.tour else PICK_TIMEOUT
+    return (f"⚠️ {nm(cap)} - you have <b>{secs} seconds</b> to send /{cmd} no. ({what}) "
+            f"or the next player will be auto-picked!")
+
+
 async def prompt_bat(ctx, g: TeamGame):
     g.state = "pick_bat"
     t_schedule(ctx, g)
     await sweep(ctx, g.chat_id)
     opening = g.balls == 0 and not g.out
-    need = ("STRIKER" if g.striker is None else "NON-STRIKER") if opening else "NEW BATTER"
+    need = ("striker" if g.striker is None else "non-striker") if opening else "new batter"
     cap = g.players[g.captains[g.bat]]
-    intro = ""
-    if opening and g.striker is None:
-        intro = (f"🔔 <b>INNINGS {g.innings}</b> · {tname(g.bat)} bat"
-                 f"{chase_line(g)}\n\n")
-    if g.__dict__.pop("ns_asked", False) and need == "NON-STRIKER":
-        return  # the Striker Locked message has just asked for it
-    lst = ""
-    if not g.bat_list_shown:  # full list only once per innings
+    if g.__dict__.pop("ns_asked", False) and need == "non-striker":
+        return  # the striker message has just asked for it
+    if not g.bat_list_shown:  # squad card only once per innings
         g.bat_list_shown = True
-        lst = f"\n<blockquote>{roster(g, g.bat)}</blockquote>"
-    else:
-        lst = "\n<i>(Send /batting to view the list.)</i>"
-    await say_tmp(ctx, g.chat_id,
-              f"{intro}<b>『 🏏 BATTING CALL · {need} 』</b>\n{LINE}\n"
-              f"{nm(cap)}, choose the {need.lower()}:\n"
-              f"<code>/batting &lt;number&gt;</code>{lst}")
-
+        await send_squad(ctx, g.chat_id, "batting_squad", squad_text(g, g.bat), g, g.bat)
+    await say_tmp(ctx, g.chat_id, pick_warning(g, cap, "batting", need))
 
 async def assign_batter(ctx, g: TeamGame, uid: int):
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
@@ -8845,24 +8804,26 @@ async def assign_batter(ctx, g: TeamGame, uid: int):
         g.non_striker, role = uid, ("NON-STRIKER" if opening else "NEW BATTER")
     g.players[uid].batted = True
     g.players[uid].ov_zeros = 0
-    who, side = batter_tag(g.players[uid]), team_label(g, g.bat)
     if role == "NEW BATTER":
         await say_media(ctx, g.chat_id, "new_batter", new_batter_text(g.players[uid], overs_left_tag(g)))
     elif role == "STRIKER":
-        text = locked_batter_text(g.players[uid], "STRIKER", "🏏", "you're on strike! Face the first ball.")
-        if g.non_striker is None:  # ask for the non-striker here instead of in a separate message
-            text += f"\n\n🧢 {nm(g.players[g.captains[g.bat]])}, send non-striker: <code>/batting &lt;number&gt;</code>"
+        text = f"🏏 {nm(g.players[uid])} takes strike."
+        partner = [u for u in g.teams[g.bat] if u != uid]
+        auto = g.non_striker is None and len(g.teams[g.bat]) == 2
+        if g.non_striker is None and not auto:
+            text += (f"\n\n🧢 {nm(g.players[g.captains[g.bat]])}, send the non-striker: "
+                     "<code>/batting &lt;number&gt;</code>")
             g.__dict__["ns_asked"] = True
         await say_media(ctx, g.chat_id, "striker_locked", text)
+        if auto:  # only two players: the other one has to be the non-striker
+            mate = g.players[partner[0]]
+            g.non_striker, mate.batted, mate.ov_zeros = mate.uid, True, 0
+            await say_media(ctx, g.chat_id, "non_striker_locked",
+                            f"⚡ <b>2v2 Match:</b> {nm(mate)} automatically takes the non-striker end!\n\n"
+                            f"🏃 {nm(mate)} takes the non-striker's end. Partnership set! 🤝")
     else:
         await say_media(ctx, g.chat_id, "non_striker_locked",
-                        locked_batter_text(g.players[uid], "NON-STRIKER", "🏃",
-                                           "you're at the other end! Back up well."))
-    if role == "NON-STRIKER":
-        await say_media(ctx, g.chat_id, "both_batter",
-                        f"✅ <b>BOTH BATTERS ARE READY!</b>\n{LINE}\n{quote_block(random.choice(READY_QUOTES))}"
-                        f"🏏 Striker: {nm(g.players[g.striker])}\n🏃 Non-Striker: {who}\n"
-                        f"{side} · Innings {g.innings}{chase_line(g)}")
+                        f"🏃 {nm(g.players[uid])} takes the non-striker's end. Partnership set! 🤝")
     await advance(ctx, g)
 
 
@@ -8882,20 +8843,11 @@ async def prompt_bowl(ctx, g: TeamGame):
     await sweep(ctx, g.chat_id)
     wt = other(g.bat)
     cap = g.players[g.captains[wt]]
-    if g.balls and g.balls % 6 == 0 and g.bowl_list_shown:  # a new over (the graph post has just gone out)
-        await say_tmp(ctx, g.chat_id,
-                      f"🧢 {nm(cap)}, send the next bowler.\n<code>/bowling &lt;number&gt;</code>")
-        return
-    if not g.bowl_list_shown:  # full list only once per innings
+    if not g.bowl_list_shown:  # squad card only once per innings
         g.bowl_list_shown = True
-        lst = f"\n<blockquote>{roster(g, wt)}</blockquote>"
-    else:
-        lst = "\n<i>(Send /bowling to view the list.)</i>"
-    await say_tmp(ctx, g.chat_id,
-              f"<b>『 ⚾ BOWLER CALL · OVER {ov_tag(g)} 』</b>\n{LINE}\n"
-              f"{nm(cap)}, choose the bowler:\n<code>/bowling &lt;number&gt;</code>\n"
-              f"<i>(The last over's bowler can't bowl again.)</i>{lst}")
-
+        await send_squad(ctx, g.chat_id, "bowling_squad", squad_text(g, wt), g, wt)
+    rule = "\n<i>(The last over's bowler can't bowl again.)</i>" if g.balls else ""
+    await say_tmp(ctx, g.chat_id, pick_warning(g, cap, "bowling", f"over {ov_tag(g)}") + rule)
 
 def new_bowler_text(uid: int, name: str, over: str = "", call: str = "you're up! Check your DM to bowl.") -> str:
     """'New Bowler' message: jersey, over and a one-line career bowling summary."""
@@ -8908,10 +8860,9 @@ def new_bowler_text(uid: int, name: str, over: str = "", call: str = "you're up!
     eco = f"{runs * 6 / balls:.2f}" if balls else "—"
     jersey = jersey_of(uid)
     tag = f"#{jersey} " if jersey is not None else ""
-    return (f"🎳 <b>𝗡𝗘𝗪 𝗕𝗢𝗪𝗟𝗘𝗥</b>" + (f"  ·  Over <b>{over}</b>" if over else "") + "\n"
-            f"<blockquote>⚾ <b>{tag}{html.escape(name)}</b> takes the ball\n"
-            f"Wickets <b>{wkts}</b>  |  Economy <b>{eco}</b>  |  Hat-tricks <b>{hats}</b></blockquote>\n"
-            f"📩 {link(uid, name)}, {call}")
+    return (f"🥎 <b>{tag}{html.escape(name)} BOWLING!</b>" + (f"  ·  Over <b>{over}</b>" if over else "") + "\n\n"
+            f"🎖 {wkts} Wkts | {eco} Eco | {hats} Hattricks\n"
+            f"👉 {link(uid, name)}, {call}")
 
 
 def new_bowler_kb(ctx):
@@ -8956,6 +8907,12 @@ async def assign_bowler(ctx, g: TeamGame, uid: int):
         CALL_MSG[g.chat_id] = m.message_id  # stands in for the bowling call ('Return to GC' opens it)
         g.__dict__["skip_call"] = uid
     await advance(ctx, g)
+    rec = live_boards.get(("team", g.chat_id))
+    if tgames.get(g.chat_id) is g and not (rec and rec["g"] is g):
+        try:  # post + pin the live scoreboard once per match
+            await _post_board(ctx, "team", g)
+        except Exception:
+            logging.getLogger("cricket").exception("could not post the opening scoreboard")
 
 
 async def call_tbowl(ctx, g: TeamGame):
@@ -10734,9 +10691,41 @@ def team_score_box(g: TeamGame) -> str:
                       chase_line(g).strip() if g.test else "")
 
 
+def live_score_text(g: TeamGame) -> str:
+    overs = f"{g.balls // 6}.{g.balls % 6}"
+    nth = "1st" if g.innings == 1 else "2nd"
+    out = [f"📊 <b>SCORE - {g.score}/{g.wkts} · {overs} Ov</b>", "",
+           f"{'🅰️' if g.bat == 'A' else '🅱️'} <b>Team {g.bat}</b> · {nth} Innings", "", "🏏 <b>BATTING</b>"]
+    for uid in (g.striker, g.non_striker):
+        p = g.players.get(uid)
+        if p:
+            sr = p.runs * 100 / p.balls if p.balls else 0
+            mark = " 🏏" if uid == g.striker else ""
+            out.append(f"{nm(p)}{mark} — <b>{p.runs}</b> ({p.balls}b) · SR: <b>{sr:.1f}</b>")
+    ps = g.__dict__.get("pship") if g.balls else None
+    out += ["", f"<b>Partnership:</b> {ps['runs'] if ps else 0} runs ({ps['balls'] if ps else 0} balls)"]
+    bw = g.players.get(g.bowler if g.bowler is not None else g.last_bowler)
+    if bw:
+        eco = bw.runs_conceded * 6 / bw.balls_bowled if bw.balls_bowled else 0
+        out += ["", "🥎 <b>BOWLING</b>",
+                f"{nm(bw)} — <b>{bw.wickets}/{bw.runs_conceded}</b> · {_ov(bw.balls_bowled)} Ov",
+                f"Eco <b>{eco:.2f}</b>"]
+    crr = g.score * 6 / g.balls if g.balls else 0
+    left = max(g.overs * 6 - g.balls, 0)
+    out += ["", "📈 <b>SCORING</b>", f"<b>CRR:</b> {crr:.2f} · <b>Overs left:</b> {left // 6}.{left % 6}", ""]
+    if g.innings == 2:
+        out.append(f"🎯 <b>Target {g.target}</b> · need {max(g.target - g.score, 0)} from {left} balls")
+    elif not g.balls:
+        out += ["⚪ <b>Yet to start</b> · Projected total: —",
+                "💬 Take a breath. The first over sets the mood for the whole innings."]
+    else:
+        out.append(f"🔮 Projected total: <b>{round(win_forecast(g)[1])}</b>")
+    return "\n".join(out)
+
+
 def team_board(g: TeamGame, final: bool = False) -> str:
-    if not final:  # the live board is just the score, in a box (the full scorecard comes when the match ends)
-        return team_score_box(g)
+    if not final:  # the full scorecard comes when the match ends
+        return team_score_box(g) if g.test else live_score_text(g)
     where = f"🏟 <b>{html.escape(g.chat_title)}</b>\n" if g.chat_title else ""
     out = [f"<b>『 📊 LIVE SCOREBOARD · TEAM MATCH 』</b>", LINE,
            (f"{where}🏏 Test match · Innings <b>{g.innings}</b>/4" if g.test else
