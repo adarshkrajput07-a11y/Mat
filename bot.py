@@ -783,6 +783,8 @@ def install_font():
 # ---------- helpers ----------
 def link(uid: int, name: str) -> str:
     """Blue, bold name that opens the player's profile when tapped."""
+    if -999999 <= uid <= -900000:  # /dummyteammatch player: no profile to open
+        return f"<b>{html.escape(name)}</b>"
     return f'<a href="tg://user?id={uid}"><b>{html.escape(name)}</b></a>'
 
 
@@ -6792,10 +6794,15 @@ async def say_long(ctx, chat_id, text, markup=None):
         await say(ctx, chat_id, c.rstrip("\n"), markup if i == len(chunks) - 1 else None)
 
 
+DUMMY_DM: dict = {}  # dummy uid -> the tester's uid
+
+
 async def dm_ready(ctx, uid: int, text: str, reply_markup=None) -> bool:
     """Send a DM; False only when the player really has not started the bot (or blocked it).
     A user who already pressed Start (known_users) is never reported as "not started" because of a
     flood limit / timeout / network error: only Forbidden (blocked) counts as a real failure."""
+    if uid in DUMMY_DM:  # a dummy player's DM goes to whoever started the test (without buttons)
+        uid, reply_markup = DUMMY_DM[uid], None
     try:
         await ctx.bot.send_message(uid, text, parse_mode=HTML, reply_markup=reply_markup)
         known_users.add(uid)
@@ -10090,16 +10097,18 @@ async def t_finish(ctx, g: TeamGame):
     orange = orange if orange.runs else None
     purple = max(ps, key=lambda p: (p.wickets, -p.runs_conceded))
     purple = purple if purple.wickets else None
-    reward_txt = save_match(ps, orange, purple, potm, winners, chat_id=g.chat_id,
+    dummy = bool(g.__dict__.get("dummy"))
+    reward_txt = "Test match: nothing was saved." if dummy else save_match(ps, orange, purple, potm, winners, chat_id=g.chat_id,
                              kind="tour" if getattr(g, "tour", None) else "team")
-    h2h_record("team", [(x, g.players[x].name, y, g.players[y].name,
+    if not dummy:
+        h2h_record("team", [(x, g.players[x].name, y, g.players[y].name,
                          x if winner == "A" else y if winner == "B" else None)
                         for x in g.teams["A"] for y in g.teams["B"] if x in g.players and y in g.players])
     outs = None if so_text else (set(getattr(g, "all_out", set())) | set(g.out))
     card = team_final_card(g, inn, outs, result, closing, orange, purple, potm)
     rewards = (f"🎁 <b>REWARDS</b>\n{reward_txt}\n\n"
                + f"🏆 <b>MATCH COMPLETED</b>\n<i>“{rq(FAREWELL_QUOTES)}”</i>")
-    bet_txt = team_bets_settle(g, winner)  # pay the bets before cleanup_team would refund them
+    bet_txt = "" if dummy else team_bets_settle(g, winner)  # pay the bets before cleanup_team would refund them
     cleanup_team(ctx, g)
     await send_potm(ctx, g.chat_id, potm)
     await say_card(ctx, g.chat_id, "scorecard", card)  # scorecard image + scorecard text together
@@ -10118,7 +10127,7 @@ async def t_finish(ctx, g: TeamGame):
             logging.getLogger("cricket").exception("tournament result hook failed: %s", e)
         finally:
             persist_live_team_matches()
-    else:  # a normal Team match between two clubs' players: record it if it is a scheduled club fixture
+    elif not dummy:  # a normal Team match between two clubs' players: record it if it is a scheduled club fixture
         try:
             import club_mode
             await club_mode.on_team_finish(ctx, g, winner, inn)
@@ -11277,6 +11286,142 @@ async def bot_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         logger.error("Unhandled Telegram update/job error (update=%r)", update)
 
 
+# ---------- /dummyteammatch: a bot-played team match to check every message ----------
+DUMMY_STEP = 4  # seconds between steps
+
+
+async def _dummy_wait(ctx, g) -> bool:
+    """Waits one step (and for as long as the test is paused). False once the match is over."""
+    await asyncio.sleep(DUMMY_STEP)
+    while tgames.get(g.chat_id) is g and is_paused(g):
+        for n in ("tlobby", "tcap", "tover", "ttoss", "tmove"):  # no timeout may fire while paused
+            cancel_jobs(ctx, f"{n}:{g.chat_id}")
+        await asyncio.sleep(1)
+    return tgames.get(g.chat_id) is g
+
+
+async def _dummy_run(ctx, g, overs: int):
+    chat, host = g.chat_id, link(g.host_id, g.host_name)
+    try:
+        # setup menus
+        for text, kb in (
+                (HOST_TEXT, HOST_KB),
+                (f"👑 <b>HOST:</b> {host}\n{LINE}\n{TFMT_TEXT}\n\nSelect the match mode 👇", TFMT_KB),
+                (f"👑 <b>HOST:</b> {host}\n🏏 Normal Mode\n{LINE}\nSelect gameplay mode 👇", TMODE_KB),
+                ("✅ <b>Match rules saved.</b>", None)):
+            await say(ctx, chat, text, kb)
+            if not await _dummy_wait(ctx, g):
+                return
+        # lobby
+        await open_team_lobby(ctx, g)
+        for i, (uid, p) in enumerate(list(g.players.items())):
+            if not await _dummy_wait(ctx, g):
+                return
+            g.teams["A" if i % 2 == 0 else "B"].append(uid)
+            await refresh_lobby(ctx, g)
+        if not await _dummy_wait(ctx, g):
+            return
+        await lock_teams(ctx, g)
+        # captains
+        for side in "AB":
+            if not await _dummy_wait(ctx, g):
+                return
+            g.captains[side] = g.teams[side][0]
+            await say(ctx, chat, f"🎖 {nm(g.players[g.captains[side]])} is now the captain of {tname(side)}!")
+        await after_captains(ctx, g)
+
+        # the match itself
+        stuck, last = 0, None
+        while await _dummy_wait(ctx, g):
+            mark = (g.state, g.innings, g.balls, g.striker, g.non_striker, g.bowler, g.so)
+            stuck, last = (stuck + 1 if mark == last else 0), mark
+            if stuck > 30:
+                await say(ctx, chat, f"⚠️ Test stopped: stuck at <code>{g.state}</code>.")
+                cleanup_team(ctx, g)
+                return
+            if g.state == "overs":
+                g.overs = overs
+                await say(ctx, chat, f"✅ {host} selected <b>{overs}</b> over{'s' if overs != 1 else ''} a side.")
+                await begin_toss(ctx, g)
+            elif g.state == "toss_call":
+                await toss_flip(ctx, g, random.choice("HT"))
+            elif g.state == "toss_choice":
+                await toss_decide(ctx, g, random.choice(("bat", "bowl")))
+            elif g.state == "pick_bat":
+                await assign_batter(ctx, g, random.choice(eligible_batters(g)))
+            elif g.state == "pick_bowl":
+                await assign_bowler(ctx, g, random.choice(eligible_bowlers(g)))
+            elif g.state == "await_bowl":
+                val = random.choice([n for n in range(1, 7) if not repeat_blocked(g, g.bowler, n)])
+                g.state = "busy"
+                g.bowl_value = val
+                g.bowl_hist.append((g.bowler, val))
+                cancel_jobs(ctx, f"tmove:{chat}")
+                await dm_ready(ctx, g.bowler, f"✅ Delivery locked: {val}")
+                await call_tbat(ctx, g)
+            elif g.state == "await_bat":
+                if random.random() < 0.2:
+                    shot = g.bowl_value  # wicket
+                else:
+                    low = 1 if hattrick_ball(g, g.bowler) else 0
+                    shot = random.choice([n for n in range(low, 7) if n != g.bowl_value])
+                await t_resolve(ctx, g, shot)
+    except Exception as e:
+        logging.getLogger("cricket").exception("dummy team match failed")
+        if tgames.get(chat) is g:
+            cleanup_team(ctx, g)
+        await say(ctx, chat, f"⚠️ Test failed: <code>{html.escape(repr(e))}</code>")
+    finally:
+        for uid in [u for u in g.players if u in DUMMY_DM and tgames.get(chat) is None]:
+            DUMMY_DM.pop(uid, None)
+
+
+async def dummyteammatch_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/dummyteammatch [overs 1-5] - the bot plays a 3 v 3 match by itself (owner / sudo only)."""
+    msg, user = update.message, update.effective_user
+    if not _is_staff(user.id):
+        await msg.reply_text("Only the owner or a sudo user can use this.")
+        return
+    blockers = running_blockers(msg.chat_id)
+    if blockers:
+        await msg.reply_text(busy_text(blockers), parse_mode=HTML)
+        return
+    arg = ctx.args[0] if ctx.args else "1"
+    overs = min(max(int(arg), 1), 5) if arg.isdigit() else 1
+    g = TeamGame(msg.chat_id, host_id=user.id, host_name=user.full_name, spam_free=False,
+                 chat_title=msg.chat.title or "")
+    g.state = "dummy"
+    g.__dict__["dummy"] = True
+    for i in range(6):
+        uid = -900001 - i
+        name = f"Dummy {'A' if i % 2 == 0 else 'B'}{i // 2 + 1}"
+        g.players[uid] = Player(uid, name, batted=False, dm_ok=True)
+        DUMMY_DM[uid] = user.id
+    tgames[msg.chat_id] = g
+    await msg.reply_text("🧪 Dummy team match starting. /pausetest · /resumetest · /endgame to stop.\n"
+                         "The bowler's DMs will come to your DM.")
+    ctx.application.create_task(_dummy_run(ctx, g, overs))
+
+
+async def pausetest_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/pausetest and /resumetest - freeze or continue the dummy match where it is."""
+    msg, user = update.message, update.effective_user
+    g = tgames.get(msg.chat_id)
+    if not g or not g.__dict__.get("dummy"):
+        await msg.reply_text("No dummy match is running here.")
+        return
+    if not _is_staff(user.id):
+        await msg.reply_text("Only the owner or a sudo user can use this.")
+        return
+    if msg.text.lower().startswith("/resumetest"):
+        g.__dict__.pop("paused", None)
+        await msg.reply_text("▶️ Test resumed.")
+    else:
+        g.__dict__["paused"] = True
+        await msg.reply_text(f"⏸ Test paused at: {g.state} · innings {g.innings} · ball {g.balls}.\n"
+                             "Send /resumetest to continue.")
+
+
 def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -11440,6 +11585,8 @@ def main():
     app.add_handler(CallbackQueryHandler(tbet_cb, pattern=r"^tbet:"))
     app.add_handler(CallbackQueryHandler(tfollow_cb, pattern=r"^tfo:(y|n)$"))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("dummyteammatch", dummyteammatch_cmd, filters=grp))
+    app.add_handler(CommandHandler(["pausetest", "resumetest"], pausetest_cmd, filters=grp))
     app.add_handler(CommandHandler("delfile", delfile))
     app.add_handler(CommandHandler("showfile", showfile))
     app.add_handler(CommandHandler("files", files_cmd))

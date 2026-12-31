@@ -356,6 +356,53 @@ async def testtourposter_logo(update, ctx):
         await _test_next(msg, key, st, data)
 
 
+# ------------------------------------------------------------------ /linkteamgc: a team's own group
+def _linked(chat_id):
+    """(tournament, team) pairs linked to this group, running tournaments only, newest first."""
+    return [(t, tm) for t in sorted(_all_tours(), key=lambda x: -x["id"]) if t.get("phase") != "done"
+            for tm in t["teams"].values() if tm.get("gc") == chat_id]
+
+
+def _can_link(t, tm, user):
+    """Host / co-host / sudo / owner, or the team's captain or vice-captain."""
+    if _can_edit(t, user.id):
+        return True
+    leads = (tm.get("cap"), tm.get("vc"))
+    if user.id in leads:
+        return True
+    uname = f"@{user.username}".lower() if user.username else None  # captain saved by username only
+    return any(p["uid"] in leads and str(p["name"]).lower() == uname for p in tm["players"]) if uname else False
+
+
+async def linkteamgc_cmd(update, ctx):
+    """/linkteamgc [Team_Code] - makes this group the team's group (match reminders, /schedule, caps, /mvp)."""
+    msg, user = update.message, update.effective_user
+    if not _in_group(update):
+        await msg.reply_text("Use this inside your team's group.")
+        return
+    code = " ".join(ctx.args or [])
+    if not code:
+        await _reply(msg, "Usage: <code>/linkteamgc [Team_Code]</code>")
+        return
+    found = [(t, _find_team(t, code)) for t in sorted(_all_tours(), key=lambda x: -x["id"]) if t.get("phase") != "done"]
+    found = [(t, tm) for t, tm in found if tm]
+    if not found:
+        await msg.reply_text("I couldn't find that team in a running tournament.")
+        return
+    pick = next(((t, tm) for t, tm in found if _can_link(t, tm, user)), None)
+    if not pick:
+        await msg.reply_text("Only the team's captain, vice-captain or a tournament host can link this group.")
+        return
+    t, tm = pick
+    for _, old in _linked(msg.chat_id):  # one group belongs to one team
+        old.pop("gc", None)
+    tm["gc"] = msg.chat_id
+    _save()
+    await _reply(msg, f"✅ This group is now linked to <b>{esc(tm['name'])}</b> ({esc(t['name'])}).\n\n"
+                      "You can use /schedule /orangecap /purplecap /mvp here. "
+                      "Match reminders: 12 hours, 30, 15, 10 and 5 minutes before.")
+
+
 def register(app):
     _before = {id(h) for hs in app.handlers.values() for h in hs}
     _patch_bot_api()
@@ -367,6 +414,7 @@ def register(app):
     app.add_handler(CommandHandler("tourhost", tourhost_cmd))
     app.add_handler(CommandHandler("edittour", edittour_cmd))
     app.add_handler(CommandHandler("gid", gid_cmd))
+    app.add_handler(CommandHandler("linkteamgc", linkteamgc_cmd))
     for name, fn in (("testpurple", testpurple_cmd), ("testorange", testorange_cmd), ("testmvp", testmvp_cmd),
                      ("testtourchampion", testtourchampion_cmd)):
         app.add_handler(CommandHandler(name, fn))
@@ -374,7 +422,7 @@ def register(app):
                      ("squadcap", squadcap_cmd), ("squadvc", squadvc_cmd), ("addsquad", addsquad_cmd), ("rmsquad", removesquad_cmd),
                      ("removesquad", removesquad_cmd), ("syncsquad", syncsquad_cmd), ("setsquadsize", setsquadsize_cmd), ("delteam", delteam_cmd),
                      ("mysquad", mysquad_cmd), ("mytourstats", mytourstats_cmd), ("tourrecords", tourrecords_cmd), ("orangecap", orangecap_cmd),
-                     ("purplecap", purplecap_cmd), ("mvprace", mvprace_cmd),
+                     ("purplecap", purplecap_cmd), (["mvprace", "mvp"], mvprace_cmd),
                      ("addtourruns", addtourruns_cmd), ("addtourwicket", addtourwicket_cmd),
                      ("addtourwickets", addtourwicket_cmd),
                      ("endgroupstage", endgroupstage_cmd), ("startplayoffs", startplayoffs_cmd),
@@ -427,7 +475,7 @@ def register(app):
     free = {hpanel_cmd, edittour_cmd, gid_cmd, tourhost_cmd, savetour_cmd, restoretour_cmd, dummytourmatch_cmd,
             _squadsize_hook, setsquadsize_cmd, _lock_cmd, _lock_join_cmd, declare_cmd, changecap_live, tours_cmd,
             deltour_cmd, restoredeltour_cmd, endtour_cmd, checktag_cmd,
-            testtourposter_cmd, testtourposter_logo, testreminder_cmd}
+            testtourposter_cmd, testtourposter_logo, testreminder_cmd, linkteamgc_cmd}
     for _hs in app.handlers.values():
         for _h in _hs:
             if (id(_h) not in _before and isinstance(_h, (CommandHandler, MessageHandler))
@@ -4074,7 +4122,9 @@ def _in_group(update):
 
 def _venue_only(fn):
     async def run(update, ctx):
-        if _in_group(update) and not _here(update):
+        team_gc = (fn in (schedule_cmd, orangecap_cmd, purplecap_cmd, mvprace_cmd)
+                   and _linked(update.effective_chat.id))
+        if _in_group(update) and not _here(update) and not team_gc:
             if update.effective_message:
                 await update.effective_message.reply_text("🏟 This command works only in a tournament's venue group.")
             return
@@ -4551,6 +4601,7 @@ async def removesquad_cmd(update, ctx):
 # ------------------------------------------------------------------ match-time lock, reminders, /schedule
 LOCK_SECS = 300                    # normal play is locked 5 minutes before a scheduled match
 REMIND_MARKS = (30, 15, 10, 5)     # minutes before the match: every squad player gets a DM
+TEAM_MARK = 720                    # one extra reminder, 12 hours before, in the team groups only
 GROUP_DOT = {"A": "🔵", "B": "🟢", "C": "🟡", "D": "🔴", "E": "🟣", "F": "🟠", "G": "⚪", "H": "🟤"}
 
 
@@ -4663,6 +4714,11 @@ async def _free_venue(ctx, t, m):
 
 async def _clear_notice(ctx, m):
     """Delete the group's 5-minute reminder and 'group reserved' messages (the match is starting or moved)."""
+    for chat, mid in m.pop("rem_gc", {}).items():  # reminders in the team groups
+        try:
+            await ctx.bot.delete_message(int(chat), mid)
+        except TelegramError:
+            pass
     info = m.pop("rem_msgs", None)
     if not info:
         return
@@ -4697,12 +4753,19 @@ def _short_code(tm):
     return (tm.get("code") or "".join(w[0] for w in re.findall(r"\w+", tm["name"]))[:4] or "T").upper()
 
 
+def _in_text(mins):
+    if mins < 60:
+        return f"{mins} min"
+    h, rest = divmod(mins, 60)
+    return f"{h} hours" + (f" {rest} min" if rest else "")
+
+
 def _reminder_text(t, m, a, b, cap_a, cap_b, venue, when, mins, locked=False):
     """The short match reminder card (DMs, venue group and /testreminder). `venue` is ready-made HTML."""
     ca, cb = esc(_short_code(a)), esc(_short_code(b))
     return (f"⏰ <b>{fancy('MATCH REMINDER')}</b>\n"
             f"<b>{fancy(ca)} vs {fancy(cb)}</b> · {mtitle(m).title()} · M{m['no']} "
-            f"starts in <b>{mins} min</b>.\n"
+            f"starts in <b>{_in_text(mins)}</b>.\n"
             + quote(f"🏆 <b>{esc(t['name'])}</b>\n"
                     f"⏰️ <b>Time:</b> {when}\n"
                     f"🏟 <b>Venue:</b> {venue}")
@@ -4743,6 +4806,33 @@ async def _group_notice(ctx, t, m, text, mins):
         pass
 
 
+async def _team_notices(ctx, t, m, a, b, mins):
+    """Posts the reminder in both teams' linked groups, replacing the previous one."""
+    teams = [tm for tm in (a, b) if tm.get("gc")]
+    if not teams:
+        return
+    await _fill_links(ctx, t)
+    vid = m.get("venue")
+    text = _reminder_text(t, m, a, b, await _captain_tag(ctx, a), await _captain_tag(ctx, b),
+                          _vlink(t, vid), _when_text(t, m["ts"]), mins)
+    for tm in teams:
+        old = m.get("rem_gc", {}).pop(str(tm["gc"]), None)
+        if old:
+            try:
+                await ctx.bot.delete_message(tm["gc"], old)
+            except TelegramError:
+                pass
+        try:
+            sent = await B.say(ctx, tm["gc"], text, _venue_kb(_venue_url(t, vid)))
+            m.setdefault("rem_gc", {})[str(tm["gc"])] = sent.message_id
+        except (TelegramError, AttributeError):
+            continue  # bot removed from that group
+        try:
+            await ctx.bot.pin_chat_message(tm["gc"], sent.message_id)  # needs the "pin messages" admin right
+        except TelegramError:
+            pass
+
+
 async def _remind(ctx, t, m, now):
     """Reminds every squad player (DM) and the venue group at 30 / 15 / 10 / 5 minutes. -> True if state changed."""
     st = m.get("rem")
@@ -4750,9 +4840,15 @@ async def _remind(ctx, t, m, now):
         await _clear_notice(ctx, m)
         st = m["rem"] = {"ts": m["ts"], "sent": []}
     mins_left = (m["ts"] - now) / 60
+    early = mins_left <= TEAM_MARK and TEAM_MARK not in st["sent"]
+    if early:
+        st["sent"].append(TEAM_MARK)
+        if mins_left > TEAM_MARK - 60:  # skipped when the match was scheduled at much shorter notice
+            a, b = t["teams"][m["a"]], t["teams"][m["b"]]
+            _spawn(_team_notices(ctx, t, m, a, b, int(mins_left + 0.999)))
     due = [k for k in REMIND_MARKS if mins_left <= k and k not in st["sent"]]
     if not due:
-        return False
+        return early
     st["sent"] += due
     mark = min(due)  # after a long downtime only the closest reminder goes out
     mins = max(1, int(mins_left + 0.999))
@@ -4779,6 +4875,8 @@ async def _remind_send_inner(ctx, t, m, a, b, mins, group):
     when_default = _when_text(t, m["ts"])
     await _group_notice(ctx, t, m, _reminder_text(t, m, a, b, cap_a, cap_b, venue, when_default,
                                                   mins, locked=group), mins)
+    await _team_notices(ctx, t, m, a, b, mins)
+    _save()
     text = _reminder_text(t, m, a, b, cap_a, cap_b, venue, "{WHEN}", mins)
     try:
         import miniapp as PM
@@ -4890,11 +4988,12 @@ def _public_tour(update):
 
 async def schedule_cmd(update, ctx):
     """/schedule - matches that have a date, time & venue (paged): teams, time, countdown, venue.
-    Works only in a group that is added as a venue of a tournament."""
+    Works in a venue group of a tournament or in a linked team group."""
     chat = update.effective_chat.id
     venue_tours = sorted((x for x in DB["items"].values() if any(v["id"] == chat for v in x["venues"])),
                          key=lambda x: -x["id"])
     t = next((x for x in venue_tours if x.get("phase") != "done"), None)
+    t = t or next((x for x, _ in _linked(chat)), None)
     if not t:
         await update.message.reply_text(NO_TOUR if venue_tours
                                         else "🏟 /schedule works only in a tournament's venue group.")
@@ -6421,7 +6520,7 @@ async def _send_board_pic(msg, t, kind, caption) -> bool:
 
 
 async def _stat_cmd(update, ctx, title, fn, foot="", key=None, board=None):
-    t = _running_tour(update)
+    t = _running_tour(update) or next((x for x, _ in _linked(update.effective_chat.id)), None)
     if not t:
         await update.message.reply_text(NO_TOUR)
         return
