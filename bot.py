@@ -6079,6 +6079,8 @@ def _restore_live_team_matches():
 
 async def _rearm_team_match(ctx, g):
     """Sends the prompt the match is waiting for again (toss, pick batter/bowler, next ball). No ball is replayed."""
+    g.__dict__.pop("inn_break", None)
+    g.__dict__.pop("inn_req", None)
     if g.state in ("overs", "toss_call"):
         await begin_toss(ctx, g)
     elif g.state == "toss_choice":
@@ -8558,6 +8560,9 @@ async def batting_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in (g.striker, g.non_striker):
         await msg.reply_text(f"{g.players[uid].name} is already at the crease.")
         return
+    if g.__dict__.get("inn_break"):  # the opposing captain has to agree to skip the break
+        await ask_break_skip(ctx, g, uid)
+        return
     await assign_batter(ctx, g, uid)
 
 
@@ -8771,7 +8776,7 @@ def t_schedule(ctx, g: TeamGame):
     name = f"tmove:{g.chat_id}"
     cancel_jobs(ctx, name)
     _drop_warn(ctx, g)
-    if is_paused(g):  # /resume starts the countdown again
+    if is_paused(g) or g.__dict__.get("inn_break"):  # /resume or the end of the break starts it
         persist_live_team_matches()
         return
     if g.state in ("pick_bat", "pick_bowl", "followon"):
@@ -8898,6 +8903,8 @@ def pick_call(g, cap, cmd: str, what: str) -> str:
 
 
 async def prompt_bat(ctx, g: TeamGame):
+    if g.__dict__.get("inn_break"):
+        return
     g.state = "pick_bat"
     t_schedule(ctx, g)
     await sweep(ctx, g.chat_id)
@@ -9325,6 +9332,104 @@ async def t_resolve(ctx, g: TeamGame, shot: int, timed_out: bool = False):
         g.resolving = False
 
 
+INNINGS_BREAK_SECONDS = 120
+
+
+def first_innings_card(g: TeamGame, first: str) -> str:
+    """Full scorecard of the 1st innings. Call before reset_innings()."""
+    f = g.first
+    bats = [g.players[u] for u in g.teams[first] if u in g.players]
+    bowls = [g.players[u] for u in g.teams[other(first)] if u in g.players]
+    rr = f["score"] * 6 / f["balls"] if f["balls"] else 0
+    outs = set(getattr(g, "all_out", set())) | set(g.out)
+    return (f"<b>『 📋 1ST INNINGS SCORECARD 』</b>\n{LINE}\n"
+            f"{ICON[first]} <b>{html.escape(_team_plain(g, first)).upper()}</b> ➜ <b>{f['score']}/{f['wkts']}</b> "
+            f"· {f['balls'] // 6}.{f['balls'] % 6} ov · RR {rr:.2f}\n\n"
+            f"🏏 <b>BATTING</b>\n{_bat_table(bats, outs)}\n"
+            f"🥎 <b>BOWLING · {html.escape(_team_plain(g, other(first)))}</b>\n{_bowl_table(bowls)}")
+
+
+def start_innings_break(ctx, g: TeamGame):
+    """state stays 'pick_bat' (so /batting works and a restart is safe), but no pick countdown runs."""
+    cancel_jobs(ctx, f"tmove:{g.chat_id}")
+    _drop_warn(ctx, g)
+    g.seq += 1
+    g.state = "pick_bat"
+    g.__dict__.pop("busy_since", None)
+    g.__dict__.pop("busy_phase", None)
+    g.__dict__.pop("inn_req", None)
+    g.__dict__["inn_break"] = True
+    cancel_jobs(ctx, f"treal:{g.chat_id}")
+    ctx.job_queue.run_once(innings_break_job, INNINGS_BREAK_SECONDS, data=g.chat_id, name=f"treal:{g.chat_id}")
+    persist_live_team_matches()
+
+
+async def end_innings_break(ctx, g: TeamGame):
+    """Start the 2nd innings, with the batter the batting side already sent (if any)."""
+    g.__dict__.pop("inn_break", None)  # popped before any await, so it can only end once
+    req = g.__dict__.pop("inn_req", None)
+    cancel_jobs(ctx, f"treal:{g.chat_id}")
+    if req and req.get("msg"):
+        try:
+            await ctx.bot.delete_message(g.chat_id, req["msg"])
+        except Exception:
+            pass
+    await say(ctx, g.chat_id, f"🏏 <b>2nd innings begins!</b>{chase_line(g)}")
+    if req and req["uid"] in eligible_batters(g):
+        g.bat_list_shown = True
+        await assign_batter(ctx, g, req["uid"])
+    else:
+        await prompt_bat(ctx, g)
+
+
+async def innings_break_job(ctx):
+    g = tgames.get(ctx.job.data)
+    if not g or not g.__dict__.get("inn_break"):
+        return
+    if is_paused(g):  # wait for /resume
+        ctx.job_queue.run_once(innings_break_job, 5, data=g.chat_id, name=f"treal:{g.chat_id}")
+        return
+    await end_innings_break(ctx, g)
+
+
+async def ask_break_skip(ctx, g: TeamGame, uid: int):
+    old = g.__dict__.get("inn_req")
+    g.__dict__["inn_req"] = req = {"uid": uid, "msg": None}
+    if old and old.get("msg"):
+        try:
+            await ctx.bot.delete_message(g.chat_id, old["msg"])
+        except Exception:
+            pass
+    side = other(g.bat)
+    who = nm(g.players[g.captains[side]])
+    vc = g.vcs.get(side)
+    if g.tour and vc in g.teams[side] and vc in g.players:
+        who += f" or {nm(g.players[vc])} (VC)"
+    sent = await say(ctx, g.chat_id,
+                     f"⏭ {tname(g.bat)} want to skip the break and send {nm(g.players[uid])}.\n"
+                     f"🧢 {who}, please confirm.",
+                     Markup([[Btn("✅ Confirm", callback_data=f"ib:{uid}")]]))
+    req["msg"] = sent.message_id
+
+
+async def innings_skip_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    g = tgames.get(q.message.chat_id)
+    req = g.__dict__.get("inn_req") if g else None
+    if not g or not g.__dict__.get("inn_break") or not req or q.data != f"ib:{req['uid']}":
+        return await q.answer("This request is no longer open.", show_alert=True)
+    if is_paused(g):
+        return await q.answer("The match is paused.", show_alert=True)
+    side, uid = other(g.bat), q.from_user.id
+    allowed = is_lead(g, side, uid) if g.tour else g.captains.get(side) == uid
+    if not allowed and not (g.__dict__.get("dummy") and uid == g.host_id):
+        return await q.answer("Only the opposing captain" + (" or vice-captain" if g.tour else "")
+                              + " can confirm.", show_alert=True)
+    await q.answer("Confirmed")
+    if g.__dict__.get("inn_break"):
+        await end_innings_break(ctx, g)
+
+
 async def end_innings(ctx, g: TeamGame):
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
     if g.test:
@@ -9337,24 +9442,22 @@ async def end_innings(ctx, g: TeamGame):
     g.first = {"team": first, "score": g.score, "wkts": g.wkts, "balls": g.balls}
     g.target = g.score + 1
     g.innings, g.bat = 2, other(first)
-    bats = [g.players[u] for u in g.teams[first] if g.players[u].batted]
-    bowls = [g.players[u] for u in g.teams[g.bat] if g.players[u].balls_bowled]
-    star = max(bats, key=lambda p: p.runs, default=None)
-    ace = max(bowls, key=lambda p: (p.wickets, -p.runs_conceded), default=None)
-    stars = ((f"\n⭐ {nm(star)} · <b>{star.runs}</b> ({star.balls}b)" if star else "")
-             + (f"\n🎯 {nm(ace)} · <b>{ace.wickets}/{ace.runs_conceded}</b>" if ace else ""))
-    await say(ctx, g.chat_id,
+    await say_long(ctx, g.chat_id, first_innings_card(g, first))  # message 1: full scorecard
+    timed = not g.so  # Super Overs carry straight on, without the 2 minute break
+    await say(ctx, g.chat_id,  # message 2: innings over + break
               f"<b>『 🏁 INNINGS BREAK 』</b>\n{LINE}\n"
-              f"<blockquote>{tname(first)} · <b>{g.score}/{g.wkts}</b> ({g.balls // 6}.{g.balls % 6} ov) "
-              f"· RR <b>{g.score * 6 / g.balls if g.balls else 0:.2f}</b>{stars}</blockquote>"
               f"{quote_block(break_quote(g.target, g.overs))}"
               f"🎯 <b>{tname(g.bat)}</b> need <b>{g.target}</b> from <b>{g.overs * 6}</b> balls "
-              f"({g.overs} over{'s' if g.overs != 1 else ''}) · RRR <b>{g.target * 6 / (g.overs * 6):.2f}</b>")
+              f"({g.overs} over{'s' if g.overs != 1 else ''}) · RRR <b>{g.target * 6 / (g.overs * 6):.2f}</b>"
+              + (f"\n\n⏳ Break: <b>{INNINGS_BREAK_SECONDS // 60} minutes</b>.\n"
+                 f"To skip it, the batting captain sends <code>/batting &lt;number&gt;</code> and the "
+                 f"opposing captain{' or vice-captain' if g.tour else ''} confirms." if timed else ""))
     carry, g.carry = g.carry, 0
     reset_innings(g)
     g.score = carry  # penalties earned while bowling count against this innings
     real_arm(g)
-    if await real_drink_break(ctx, g):  # Real Cricket: a drinks break first, then the chase starts
+    if timed:  # this break replaces the Real Cricket drinks break between innings
+        start_innings_break(ctx, g)
         return
     await prompt_bat(ctx, g)
 
@@ -10188,8 +10291,6 @@ async def t_finish(ctx, g: TeamGame):
     cleanup_team(ctx, g)
     await send_potm(ctx, g.chat_id, potm)
     await say_card(ctx, g.chat_id, "scorecard", card)  # scorecard image + scorecard text together
-    if not g.tour:  # tournament matches get their poster from tournament_mode.on_finish
-        await _send_team_poster(ctx, g, inn, result, potm)
     if bet_txt:
         await say_long(ctx, g.chat_id, bet_txt)
     await say_long(ctx, g.chat_id, rewards,
@@ -11693,6 +11794,7 @@ def main():
     app.add_handler(CommandHandler(["balance", "bal"], balance_cmd))
     app.add_handler(CommandHandler("bet", bet_cmd))
     app.add_handler(CallbackQueryHandler(tbet_cb, pattern=r"^tbet:"))
+    app.add_handler(CallbackQueryHandler(innings_skip_cb, pattern=r"^ib:\d+$"))
     app.add_handler(CallbackQueryHandler(tfollow_cb, pattern=r"^tfo:(y|n)$"))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("dummyteammatch", dummyteammatch_cmd, filters=grp))
