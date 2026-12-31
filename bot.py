@@ -136,6 +136,7 @@ ALIASES.update({
     "facetheball": "face_ball", "faceball": "face_ball",
     "newbatter": "new_batter", "newbatterin": "new_batter",
     "newbowler": "new_bowler", "newbowlerin": "new_bowler",
+    "innings": "innings_card", "inningscard": "innings_card", "firstinnings": "innings_card",
     "scorecard": "scorecard", "potm": "potm", "playerofthematch": "potm",
     # owner batting (/addfile ownerbat ...) and partnership milestones (/addfile partnership ...)
     "ownerbat": "owner_bat", "ownerbatting": "owner_bat", "ownerbatter": "owner_bat",
@@ -181,7 +182,7 @@ ALIASES.update({
 })
 MEDIA_KEYS = list(dict.fromkeys(ALIASES.values()))
 KEY_HELP = ("0-6, wicket, duck, hattrick, fifty, century, 150, 200, welcome, groupwelcome, welcome_member, "
-            "lobby, arena, bowling, facetheball, newbatter, newbowler, scorecard, potm, usercard, "
+            "lobby, arena, bowling, facetheball, newbatter, newbowler, scorecard, innings, potm, usercard, "
             "1v1, 2v2, teamlobby, teamarena, captain, aucwelcome, aucregister, aucsets, aucintro, auclive, "
             "aucbid, aucsold, aucunsold, auctrophy, auclobby, aucplayer, tourwelcome, tourtable, tourlineup, "
             "tourstart, tourresult, toursuper, tourplayoffs, presence, tourfinal, tourchampion, tourorange, "
@@ -9349,6 +9350,59 @@ def first_innings_card(g: TeamGame, first: str) -> str:
             f"🥎 <b>BOWLING · {html.escape(_team_plain(g, other(first)))}</b>\n{_bowl_table(bowls)}")
 
 
+def first_innings_html(g: TeamGame, first: str) -> str:
+    """The 1st innings scorecard as real boxed tables (same style as the solo standings)."""
+    f = g.first
+    outs = set(getattr(g, "all_out", set())) | set(g.out)
+    bat_rows, dnb, bowl_rows = "", [], ""
+    for u in g.teams[first]:
+        p = g.players.get(u)
+        if not p:
+            continue
+        if not p.batted:
+            dnb.append(html.escape(_short(p.name)))
+            continue
+        sr = p.runs * 100 / p.balls if p.balls else 0
+        star = "" if u in outs else "*"
+        bat_rows += (f"<tr><td>{link(u, _short(p.name))}{star}</td><td><b>{p.runs}</b></td><td>{p.balls}</td>"
+                     f"<td>{sr:.0f}</td><td>{p.fours}/{p.sixes}</td></tr>")
+    for u in g.teams[other(first)]:
+        p = g.players.get(u)
+        if not p or not p.balls_bowled:
+            continue
+        eco = p.runs_conceded * 6 / p.balls_bowled
+        bowl_rows += (f"<tr><td>{link(u, _short(p.name))}</td><td>{p.balls_bowled // 6}.{p.balls_bowled % 6}</td>"
+                      f"<td>{p.runs_conceded}</td><td><b>{p.wickets}</b></td><td>{eco:.1f}</td></tr>")
+    rr = f["score"] * 6 / f["balls"] if f["balls"] else 0
+    return ("<h3>📋 1st Innings Scorecard</h3>"
+            f"<p>{ICON[first]} <b>{html.escape(_team_plain(g, first))}</b> · <b>{f['score']}/{f['wkts']}</b> "
+            f"· {f['balls'] // 6}.{f['balls'] % 6} ov · RR {rr:.2f}</p>"
+            "<table bordered striped><tr><th>Batter</th><th>R</th><th>B</th><th>SR</th><th>4s/6s</th></tr>"
+            f"{bat_rows}</table>"
+            + (f"<p><i>Did not bat: {', '.join(dnb)}</i></p>" if dnb else "")
+            + f"<p>🥎 <b>Bowling · {html.escape(_team_plain(g, other(first)))}</b></p>"
+            "<table bordered striped><tr><th>Bowler</th><th>O</th><th>R</th><th>W</th><th>Eco</th></tr>"
+            f"{bowl_rows}</table>")
+
+
+async def send_first_innings_card(ctx, g: TeamGame, first: str):
+    """Picture from /addfile innings (if any), then the boxed scorecard."""
+    pictured = False
+    try:
+        rich = first_innings_html(g, first)
+        if MEDIA.get("innings_card"):
+            await say_media(ctx, g.chat_id, "innings_card", "🏁 <b>END OF 1ST INNINGS</b>")
+            pictured = True
+        await ctx.bot.do_api_request("sendRichMessage", api_kwargs={
+            "chat_id": g.chat_id, "rich_message": {"html": rich}})
+    except Exception:  # table refused: the text scorecard, so the match never stops here
+        logging.getLogger("cricket").exception("1st innings table failed")
+        if pictured:
+            await say_long(ctx, g.chat_id, first_innings_card(g, first))
+        else:
+            await say_card(ctx, g.chat_id, "innings_card", first_innings_card(g, first))
+
+
 def start_innings_break(ctx, g: TeamGame):
     """state stays 'pick_bat' (so /batting works and a restart is safe), but no pick countdown runs."""
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
@@ -9442,7 +9496,7 @@ async def end_innings(ctx, g: TeamGame):
     g.first = {"team": first, "score": g.score, "wkts": g.wkts, "balls": g.balls}
     g.target = g.score + 1
     g.innings, g.bat = 2, other(first)
-    await say_long(ctx, g.chat_id, first_innings_card(g, first))  # message 1: full scorecard
+    await send_first_innings_card(ctx, g, first)  # message 1: picture + full scorecard
     timed = not g.so  # Super Overs carry straight on, without the 2 minute break
     await say(ctx, g.chat_id,  # message 2: innings over + break
               f"<b>『 🏁 INNINGS BREAK 』</b>\n{LINE}\n"
