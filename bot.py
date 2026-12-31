@@ -4732,6 +4732,29 @@ async def emojiid_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                          parse_mode=HTML)
 
 
+async def emojipack_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owners / sudo: /emojipack <t.me/addemoji/... link> lists every emoji of that pack with its id."""
+    msg, u = update.effective_message, update.effective_user
+    if not u or not _is_staff(u.id):
+        return
+    name = ctx.args[0].rstrip("/").split("/")[-1] if ctx.args else ""
+    if not name:
+        await msg.reply_text("Usage: <code>/emojipack https://t.me/addemoji/PackName</code>", parse_mode=HTML)
+        return
+    try:
+        pack = await ctx.bot.get_sticker_set(name)
+    except TelegramError as e:
+        await msg.reply_text(f"I couldn't open that pack: {html.escape(str(e))}", parse_mode=HTML)
+        return
+    rows = [f"{i}. {html.escape(x.emoji or '')} <code>{x.custom_emoji_id}</code>"
+            for i, x in enumerate(pack.stickers, 1) if x.custom_emoji_id]
+    if not rows:
+        await msg.reply_text("That is a sticker pack, not a premium emoji pack.")
+        return
+    for start_at in range(0, len(rows), 50):
+        await msg.reply_text("\n".join(rows[start_at:start_at + 50]), parse_mode=HTML)
+
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == ChatType.PRIVATE:
         uid = update.effective_user.id
@@ -11760,6 +11783,7 @@ def main():
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS & grp, welcome_new_member), group=5)
     app.add_handler(ChatMemberHandler(welcome_member_update, ChatMemberHandler.CHAT_MEMBER), group=5)
     app.add_handler(CommandHandler("emojiid", emojiid_cmd))
+    app.add_handler(CommandHandler("emojipack", emojipack_cmd))
     app.add_handler(CommandHandler("seticon", seticon_cmd))
     app.add_handler(CommandHandler("setplayzone", setplayzone))
     app.add_handler(CommandHandler("setchannel", setchannel))
