@@ -4476,12 +4476,52 @@ def bulk_targets(msg, args) -> list:
     return out
 
 
+async def fetch_person(bot, chat_id: int, uid: int):
+    """(username, full_name) for a Telegram id, or ('', '') if Telegram won't tell the bot."""
+    try:
+        u = (await bot.get_chat_member(chat_id, uid)).user
+        return u.username or "", u.full_name or ""
+    except Exception:
+        pass
+    try:
+        c = await bot.get_chat(uid)  # works if they have messaged the bot before
+        return c.username or "", c.full_name or ""
+    except Exception as e:
+        log.info("no name for %s: %s", uid, e)
+        return "", ""
+
+
+async def fill_names(bot, chat_id: int, a: Auction):
+    """Give real names to players added by ID whose name is still the number or 'Player'."""
+    changed = False
+    for r in a.players.values():
+        name = str(r.get("name") or "")
+        if r.get("uid") and (name in ("", "Player") or name == str(r["uid"])):
+            un, full = await fetch_person(bot, chat_id, r["uid"])
+            if full:
+                r["name"], r["username"], changed = full[:40], un or r.get("username", ""), True
+    if changed:
+        sync_reg_sets(a)
+        save_auctions(force=True)
+
+
+def pool_label(p: dict) -> str:
+    """The player's name; @username only when no real name is known."""
+    name, un = str(p.get("name") or ""), p.get("username") or ""
+    if name and name != "Player" and name.lower() != un.lower() and name != str(p.get("uid")):
+        return nm(name)
+    return person_label(un, "", p.get("uid"))
+
+
 async def add_reg_bulk(ctx, msg, chat_id: int, a: Auction, targets: list):
     added, skipped, logs = [], [], []
     for un, uid, full in targets:
         known = SEEN.get(chat_id, {}).get(un.lower()) if un else None
         if known:
             uid, full = uid or known[0], full or known[1]
+        if uid and not un:  # added by ID: ask Telegram for the real name
+            found_un, found_name = await fetch_person(ctx.bot, chat_id, uid)
+            un, full = found_un, found_name or full
         label = "@" + un if un else (full or str(uid))
         if (uid and uid in a.players) or any(same_player(r, un, uid) for r in a.players.values()):
             skipped.append(label)
@@ -4534,9 +4574,12 @@ async def addplayerreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         seen = SEEN.get(chat_id, {}).get(un.lower())
         if seen:
             uid, full = seen
+    if uid and not full:
+        found_un, full = await fetch_person(ctx.bot, chat_id, uid)
+        un = un or found_un
     if (uid and uid in a.players) or any(same_player(r, un, uid) for r in a.players.values()):
         return await rep(msg, f"🚫 {nm('@' + un) if un else nm(full)} is already registered.")
-    r = {"username": un, "name": (full or un or "Player")[:40]}
+    r = {"username": un, "name": (full or un or str(uid))[:40]}
     # no Telegram id known (never seen in this group): still registered, keyed by @username
     a.players[uid or "u:" + un.lower()] = {"uid": uid, "username": r["username"], "name": r["name"],
                                             "role": "PL", "base": None, "note": ""}
@@ -6088,7 +6131,7 @@ def lobby_text(a: Auction, page: int = 0, compact: bool = False) -> str:
     pool = pool_people(a)
     pages = pool_pages(a)
     start = page * POOL_PAGE
-    names = "\n".join(f"{n}. {person_label(p.get('username'), p.get('name'), p.get('uid'))}"
+    names = "\n".join(f"{n}. {pool_label(p)}"
                       for n, p in enumerate(pool[start:start + POOL_PAGE], start + 1))
     page_tag = f" · page {page + 1}/{pages}" if pages > 1 else ""
     filled = round(8 * min(len(a.teams) / max(a.team_count, 1), 1))
@@ -6263,6 +6306,7 @@ async def on_lobby(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update_lobby(ctx.bot, chat.id)
     if key == "ref":
         await q.answer(sc("🔄 refreshed"))
+        await fill_names(ctx.bot, chat.id, a)
         return await update_lobby(ctx.bot, chat.id)
     if not (is_host(a, user.id) or (key == "cancel" and is_sudo(user.id))):
         return await q.answer(sc("🚫 only the host can do that."), show_alert=True)
