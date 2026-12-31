@@ -5829,9 +5829,12 @@ TFMT_TEXT = ("🏏 <b>Normal Mode</b> · limited overs, 1 innings each\n"
              "🏆 <b>Real Cricket Mode</b> · limited overs with 📺 DRS, optional 🌧 rain + DLS and 🥤 drink break")
 TEAM_KB = Markup([[Btn("🔴 Join Team A", callback_data="t:join:A"),
                    Btn("🔵 Join Team B", callback_data="t:join:B")],
-                  [Btn("🚪 Leave Lobby", callback_data="t:leave")]])
-CAP_KB = Markup([[Btn("🎖️ Captain · Team A", callback_data="t:cap:A"),
-                  Btn("🎖️ Captain · Team B", callback_data="t:cap:B")]])
+                  [Btn("🚪 Leave Lobby", callback_data="t:leave")],
+                  [Btn("▶️ Start Match", callback_data="t:start")]])
+SLOTS_KB = Markup([[Btn("Create Team Slots 🛡️", callback_data="t:slots")],
+                   [Btn("‹ Main Menu", callback_data="t:menu")]])
+CAP_KB = Markup([[Btn("🧢 Captain A", callback_data="t:cap:A"),
+                  Btn("🧢 Captain B", callback_data="t:cap:B")]])
 
 
 @dataclass
@@ -6511,8 +6514,8 @@ def squad_text(g: "TeamGame", side: str) -> str:
             if p.balls_bowled:
                 stat += f" · {p.wickets}/{p.runs_conceded}"
         rows.append(f"{i}. {icon} {nm(p)}{badge}{stat}")
-    letter = "🅰️" if side == "A" else "🅱️"
-    out = f"{letter} <b>TEAM {side}</b> {'🏏' if batting else '🥎'}\n\n" + "\n".join(rows) + "\n\n"
+    title = nm(g.players[cap]) if cap in g.players else side
+    out = f"{side_letter(side)} <b>TEAM</b> {title} {'🏏' if batting else '🥎'}\n\n" + "\n".join(rows) + "\n\n"
     if batting:
         if g.striker not in g.players and g.non_striker not in g.players:
             out += ("🪧 No batter at crease yet. Captain must send an opener." if not g.balls and not g.out
@@ -6825,7 +6828,7 @@ def cleanup_team(ctx, g: TeamGame):
 async def unpin_reg(ctx, g: TeamGame):
     if g.reg_msg:
         try:
-            await ctx.bot.unpin_chat_message(g.chat_id, g.reg_msg)
+            await ctx.bot.delete_message(g.chat_id, g.reg_msg)  # also removes the pin
         except Exception:
             pass
         g.reg_msg = None
@@ -7449,10 +7452,36 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await edit_any(q.message, real_opts_text(g), reply_markup=real_opts_kb(g))
         else:
             g.spam_free = parts[2] == "spam"
-            await edit_any(q.message, "✅ <b>Match rules saved.</b>"
-                                      + ("\n🧪 <b>Test Match Mode</b>" if g.test else "")
-                                      + (f"\n{real_tag(g)}" if g.real else ""))
+            await edit_any(q.message, slots_text(g), reply_markup=SLOTS_KB)
+
+    elif act in ("slots", "menu"):
+        if g.state != "mode" or user.id != g.host_id:
+            await q.answer("Only the host can use these buttons.", show_alert=True)
+            return
+        await q.answer()
+        g.state = "lobby" if act == "slots" else "closed"  # a double tap can't open two lobbies
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        if act == "slots":
             await open_team_lobby(ctx, g)
+        else:
+            cleanup_team(ctx, g)
+            await say_media(ctx, chat_id, "group_welcome", WELCOME, menu_kb(user.id))
+
+    elif act == "start":  # the lobby's Start Match button
+        if g.state != "lobby":
+            await q.answer("Registration isn't open.", show_alert=True)
+            return
+        if not is_match_host(g, user.id):
+            await q.answer("Only the host can start the match.", show_alert=True)
+            return
+        if min(len(g.teams["A"]), len(g.teams["B"])) < MIN_TEAM:
+            await q.answer(f"Need at least {MIN_TEAM} players on each side.", show_alert=True)
+            return
+        await q.answer()
+        await lock_teams(ctx, g)
 
     elif act == "join":
         side = parts[2]
@@ -7470,8 +7499,7 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer()
         text, kb = await place(ctx, g, user.id, user.full_name, side)
-        if kb:  # the player still has to press Start in DM: tell them with the button
-            await say(ctx, chat_id, text, kb)
+        await say(ctx, chat_id, text, kb)  # kb: Start button, if they haven't opened the bot yet
         await refresh_lobby(ctx, g)
         if g.duo and g.state == "lobby" and len(g.teams["A"]) == 2 and len(g.teams["B"]) == 2:
             await say_tmp(ctx, chat_id, "✅ <b>2v2 is full!</b> Locking the teams...", tag="lobbywarn")
@@ -7542,14 +7570,57 @@ async def team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if side in g.captains:
             await q.answer(f"{tname(side)} already has a captain.", show_alert=True)
             return
-        g.captains[side] = user.id
-        await q.answer()
-        await say(ctx, chat_id, f"🎖 {link(user.id, user.full_name)} is now the captain of {tname(side)}!")
+        await q.answer("You are the captain 🧢")
+        await lock_captain(ctx, g, side, user.id)
         if len(g.captains) == 2:
             await after_captains(ctx, g)
 
 
 # ---------- registration ----------
+def side_letter(side: str) -> str:
+    return "🅰️" if side == "A" else "🅱️"
+
+
+def join_text(uid: int, name: str, side: str, n: int, by_host=False) -> str:
+    verb = "was added to" if by_host else "joined"
+    return f"🙋 {link(uid, name)} {verb} {side_letter(side)} Team {side} - {n} player{'s' if n != 1 else ''}."
+
+
+def slots_text(g) -> str:
+    rules = "Test Match Mode" if g.test else "Real Cricket Mode" if g.real else "Normal Mode"
+    if g.spam_free:
+        rules += " · Spam-Free"
+    return (f"👑 <b>LOBBY HOST:</b> {link(g.host_id, g.host_name)}\n🏏 <b>Rules:</b> {rules}\n\n"
+            "Click below to open the team slots.")
+
+
+def captain_text(g) -> str:
+    out = ["🧢 <b>CAPTAIN SELECTION</b>",
+           "👉 <i>Choose a captain to lead your team. The match moves on once both sides lock a leader.</i>"]
+    for side in "AB":
+        rows = [f"  {i}. {nm(g.players[u])}{' 🧢' if g.captains.get(side) == u else ''}"
+                for i, u in enumerate(g.teams[side], 1)]
+        out.append(f"\n{side_letter(side)} <b>Team {side}:</b>\n" + "\n".join(rows))
+    return "\n".join(out)
+
+
+async def lock_captain(ctx, g, side: str, uid: int):
+    """Saves a captain and adds the cap to the Captain Selection message (no extra message)."""
+    g.captains[side] = uid
+    mid = g.__dict__.get("cap_msg")
+    if not mid:
+        return
+    left = [b for b in CAP_KB.inline_keyboard[0] if b.callback_data[-1] not in g.captains]
+    kb = Markup([left]) if left else None
+    text = captain_text(g)
+    for fn, key in ((ctx.bot.edit_message_text, "text"), (ctx.bot.edit_message_caption, "caption")):
+        try:
+            await _retry(fn, chat_id=g.chat_id, message_id=mid, reply_markup=kb, parse_mode=HTML, **{key: text})
+            return
+        except TelegramError:
+            continue
+
+
 async def place(ctx, g: TeamGame, uid: int, name: str, side: str, by_host=False):
     """Put a player into a team (moving them if needed). Returns (text, keyboard)."""
     for t in "AB":
@@ -7565,10 +7636,7 @@ async def place(ctx, g: TeamGame, uid: int, name: str, side: str, by_host=False)
     g.teams[side].append(uid)
     ug_add(uid, g.chat_id)
     n = len(g.teams[side])
-    head = (f"👑 Host added 👤 {link(uid, name)} to {tname(side)}!" if by_host
-            else f"👤 {link(uid, name)} joined {tname(side)}!")
-    text = (f"<b>『 ✅ NEW PLAYER IN! 』</b>\n{LINE}\n{head}\n"
-            f"Team size: <b>{n}</b> player{'s' if n != 1 else ''} ⚡")
+    text = join_text(uid, name, side, n, by_host)
     kb = None
     if not p.dm_ok:
         text += "\n⚠️ Tap below and press <b>Start</b> so I can DM you if you're picked to bowl."
@@ -7680,10 +7748,11 @@ async def lock_teams(ctx, g: TeamGame):
 async def start_captains(ctx, g: TeamGame):
     g.state, g.captains = "captains", {}
     await unpin_reg(ctx, g)
-    await say_media(ctx, g.chat_id, "captain",
-                    f"<b>『 🔒 TEAMS LOCKED 』</b>\n{LINE}\n{teams_body(g)}\n{LINE}\n"
-                    f"🎖 One player from each team taps their button to become captain.\n"
-                    f"⏳ Auto-assigned in {CAPTAIN_SECONDS}s if nobody claims it.", CAP_KB)
+    text = captain_text(g)
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    send = say_media if len(plain) <= 1000 else (lambda c, chat, _k, t, kb: say(c, chat, t, kb))
+    m = await send(ctx, g.chat_id, "captain", text, CAP_KB)
+    g.__dict__["cap_msg"] = m.message_id
     ctx.job_queue.run_once(t_cap_timeout, CAPTAIN_SECONDS, data=g.chat_id,
                            name=f"tcap:{g.chat_id}")
 
@@ -7695,9 +7764,7 @@ async def t_cap_timeout(ctx):
     for t in "AB":
         if t not in g.captains:
             uid = random.choice(g.teams[t])
-            g.captains[t] = uid
-            await say(ctx, g.chat_id, f"🎲 No captain claimed — {nm(g.players[uid])} "
-                                      f"was auto-assigned captain of {tname(t)}.")
+            await lock_captain(ctx, g, t, uid)
     await after_captains(ctx, g)
 
 
@@ -8554,10 +8621,11 @@ async def _toss_ask(ctx, g: TeamGame, cap):
     if tgames.get(g.chat_id) is not g or g.state != "toss_choice":  # match was ended meanwhile
         return
     await sweep(ctx, g.chat_id)  # result goes away, then the choice is asked
-    await say_tmp(ctx, g.chat_id,
+    asked = await say_tmp(ctx, g.chat_id,
                   f"{nm(cap)}, will you bat or bowl first? 👇\n⏳ Auto-bat in {CAPTAIN_SECONDS}s.",
                   Markup([[Btn("🏏 Bat", callback_data="t:opt:bat"),
                            Btn("🎯 Bowl", callback_data="t:opt:bowl")]]), tag="toss")
+    g.__dict__["opt_msg"] = asked.message_id
     ctx.job_queue.run_once(t_toss_timeout, CAPTAIN_SECONDS, data=(g.chat_id, "toss_choice"),
                            name=f"ttoss:{g.chat_id}")
 
@@ -8568,6 +8636,12 @@ async def toss_decide(ctx, g: TeamGame, choice: str):
     g.__dict__["busy_since"] = time.time()
     g.__dict__["busy_phase"] = "toss"
     g.bat = g.toss_winner if choice == "bat" else other(g.toss_winner)
+    mid = g.__dict__.pop("opt_msg", None)  # the bat/bowl question is answered
+    if mid:
+        try:
+            await ctx.bot.delete_message(g.chat_id, mid)
+        except Exception:
+            pass
     await sweep(ctx, g.chat_id)  # the bat/bowl question is answered
     await begin_match(ctx, g)
 
@@ -8596,7 +8670,7 @@ async def begin_match(ctx, g: TeamGame):
     cap = g.players[g.captains[g.toss_winner]]
     word = "BAT" if g.bat == g.toss_winner else "BOWL"
     await say(ctx, g.chat_id,
-              f"✅ <b>TOSS DECIDED</b>\n🏆 Team {g.toss_winner} ({nm(cap)}) won the toss and chose to "
+              f"✅ <b>TOSS DECIDED</b>\n🏆 Team {nm(cap)} ({g.toss_winner}) won the toss and chose to "
               f"{word} first {'🏏' if word == 'BAT' else '🥎'}.\n\n<i>Setting up the innings…</i>")
     if g.real and g.rain_on and g.overs < 3:
         g.rain_on = False
@@ -8696,7 +8770,12 @@ async def t_tick(ctx):
             left_txt = f"{left // 60} min" + (f" {left % 60} sec" if left % 60 else "")
         else:
             left_txt = f"{left} sec"
-        text = f"⏰ {nm(g.players[uid])}, only <b>{left_txt}</b> left to {verb}!"
+        if g.state in ("pick_bat", "pick_bowl"):
+            cmd = "batting" if g.state == "pick_bat" else "bowling"
+            text = (f"⚠️ {nm(g.players[uid])} - you have <b>{left} seconds</b> to send /{cmd} no. "
+                    "or the next player will be auto-picked!")
+        else:
+            text = f"⏰ {nm(g.players[uid])}, only <b>{left_txt}</b> left to {verb}!"
         _drop_warn(ctx, g)  # replace the previous warning instead of stacking a new one
         sent = await say(ctx, chat_id, text)
         g.__dict__["warn_id"] = sent.message_id
@@ -8774,10 +8853,8 @@ async def t_timeout(ctx, g: TeamGame):
         await t_resolve(ctx, g, 0, timed_out=True)
 
 
-def pick_warning(g, cap, cmd: str, what: str) -> str:
-    secs = TOUR_PICK_TIMEOUT if g.tour else PICK_TIMEOUT
-    return (f"⚠️ {nm(cap)} - you have <b>{secs} seconds</b> to send /{cmd} no. ({what}) "
-            f"or the next player will be auto-picked!")
+def pick_call(g, cap, cmd: str, what: str) -> str:
+    return f"🧢 {nm(cap)}, send the {what}: <code>/{cmd} &lt;number&gt;</code>"
 
 
 async def prompt_bat(ctx, g: TeamGame):
@@ -8792,7 +8869,8 @@ async def prompt_bat(ctx, g: TeamGame):
     if not g.bat_list_shown:  # squad card only once per innings
         g.bat_list_shown = True
         await send_squad(ctx, g.chat_id, "batting_squad", squad_text(g, g.bat), g, g.bat)
-    await say_tmp(ctx, g.chat_id, pick_warning(g, cap, "batting", need))
+        return  # the card asks for the opener; countdown reminders come later (t_tick)
+    await say_tmp(ctx, g.chat_id, pick_call(g, cap, "batting", need))
 
 async def assign_batter(ctx, g: TeamGame, uid: int):
     cancel_jobs(ctx, f"tmove:{g.chat_id}")
@@ -8846,8 +8924,9 @@ async def prompt_bowl(ctx, g: TeamGame):
     if not g.bowl_list_shown:  # squad card only once per innings
         g.bowl_list_shown = True
         await send_squad(ctx, g.chat_id, "bowling_squad", squad_text(g, wt), g, wt)
-    rule = "\n<i>(The last over's bowler can't bowl again.)</i>" if g.balls else ""
-    await say_tmp(ctx, g.chat_id, pick_warning(g, cap, "bowling", f"over {ov_tag(g)}") + rule)
+        return
+    await say_tmp(ctx, g.chat_id, pick_call(g, cap, "bowling", "next bowler")
+                  + "\n<i>(The last over's bowler can't bowl again.)</i>")
 
 def new_bowler_text(uid: int, name: str, over: str = "", call: str = "you're up! Check your DM to bowl.") -> str:
     """'New Bowler' message: jersey, over and a one-line career bowling summary."""
@@ -11297,7 +11376,7 @@ async def _dummy_run(ctx, g, overs: int):
                 (HOST_TEXT, HOST_KB),
                 (f"👑 <b>HOST:</b> {host}\n{LINE}\n{TFMT_TEXT}\n\nSelect the match mode 👇", TFMT_KB),
                 (f"👑 <b>HOST:</b> {host}\n🏏 Normal Mode\n{LINE}\nSelect gameplay mode 👇", TMODE_KB),
-                ("✅ <b>Match rules saved.</b>", None)):
+                (slots_text(g), SLOTS_KB)):
             await say(ctx, chat, text, kb)
             if not await _dummy_wait(ctx, g):
                 return
@@ -11306,7 +11385,9 @@ async def _dummy_run(ctx, g, overs: int):
         for i, (uid, p) in enumerate(list(g.players.items())):
             if not await _dummy_wait(ctx, g):
                 return
-            g.teams["A" if i % 2 == 0 else "B"].append(uid)
+            side = "A" if i % 2 == 0 else "B"
+            g.teams[side].append(uid)
+            await say(ctx, chat, join_text(uid, p.name, side, len(g.teams[side])))
             await refresh_lobby(ctx, g)
         if not await _dummy_wait(ctx, g):
             return
@@ -11315,8 +11396,7 @@ async def _dummy_run(ctx, g, overs: int):
         for side in "AB":
             if not await _dummy_wait(ctx, g):
                 return
-            g.captains[side] = g.teams[side][0]
-            await say(ctx, chat, f"🎖 {nm(g.players[g.captains[side]])} is now the captain of {tname(side)}!")
+            await lock_captain(ctx, g, side, g.teams[side][0])
         await after_captains(ctx, g)
 
         # the match itself
