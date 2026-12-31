@@ -1954,6 +1954,16 @@ async def balance_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode=HTML)
 
 
+def auction_stats(uid: int) -> dict:
+    """Career stats shown on the auction card."""
+    r = STORE.get_stats(uid)
+    if not r:
+        return {}
+    balls = r["bowl_balls"]
+    return {"matches": r["matches"], "runs": r["runs"], "wickets": r["wkts"],
+            "eco": r["conceded"] * 6 / balls if balls else None}
+
+
 def save_match(ps, orange, purple, potm, winners=None, chat_id=None, kind=None):
     """Write one finished match into the database (MongoDB or stats.db).
     Solo: winner = player of the match. Team: winners = set of winning uids."""
@@ -11808,7 +11818,8 @@ def main():
         auction_mode.BACKUP_SOON = backup_soon  # registrations are pushed to the Telegram backup right away
         before = {h for group in app.handlers.values() for h in group}
         auction_mode.register(app, OWNER_IDS, in_auction,
-                              lambda key: random.choice(MEDIA.get("auc_" + key) or [None]))
+                              lambda key: random.choice(MEDIA.get("auc_" + key) or [None]),
+                              stats_lookup=auction_stats)
         AUCTION_HANDLERS.extend(h for group in app.handlers.values() for h in group if h not in before)
     try:  # Tournament mode (tournament_mode.py) - typed answers are claimed before the number handlers
         import tournament_mode
