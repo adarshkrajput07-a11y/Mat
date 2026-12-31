@@ -1186,7 +1186,8 @@ def owner_ok(update, strict: bool = False, perm: str = None) -> bool:
 # ---------- /sudoaccess: per-person rights ----------
 PERMS = {"ban": "🔨 Ban / Unban", "files": "🖼 Media files", "cash": "💰 Add cash",
          "broadcast": "📣 Broadcast", "links": "🔗 Playzone / Channel links",
-         "matches": "🏏 Match control", "penalty": "⚖️ Penalty"}
+         "matches": "🏏 Match control", "penalty": "⚖️ Penalty",
+         "emoji": "✨ Premium emoji"}
 SUDOACCESS = {int(k): list(v) for k, v in STORE.load_json("sudoaccess", {}).items()}
 
 
@@ -4782,89 +4783,31 @@ async def seticon_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                          parse_mode=HTML)
 
 
-async def emojiid_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Send /emojiid + premium emoji (or reply to a message with them) to get their ids for button_icons.json."""
-    msg = update.effective_message
-    found = []
-    for m in (msg, msg.reply_to_message):
-        if not m:
-            continue
-        text = m.text or m.caption or ""
-        for e in (m.entities or m.caption_entities or []):
-            if e.type == "custom_emoji" and e.custom_emoji_id:
-                found.append((m.parse_entity(e) if m.text else m.parse_caption_entity(e), e.custom_emoji_id))
-    if not found:
-        await msg.reply_text("Send <code>/emojiid</code> followed by premium emoji (or reply to a message "
-                             "that has them) and I will give you their ids.", parse_mode=HTML)
-        return
-    await msg.reply_text("\n".join(f"{html.escape(ch)} <code>{cid}</code>" for ch, cid in found),
-                         parse_mode=HTML)
-
-
-async def emojipack_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Owners / sudo: /emojipack <t.me/addemoji/... link> lists every emoji of that pack with its id."""
+async def addemoji_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owners / sudo: reply to a premium emoji with /addemoji 🏏, or send /addemoji + the premium emoji."""
     msg, u = update.effective_message, update.effective_user
-    if not u or not _is_staff(u.id):
+    if not u or not owner_ok(update, perm="emoji"):  # owners, or given by /sudoaccess
         return
-    name = ctx.args[0].rstrip("/").split("/")[-1] if ctx.args else ""
-    if not name:
-        await msg.reply_text("Usage: <code>/emojipack https://t.me/addemoji/PackName</code>", parse_mode=HTML)
+    source = msg if any(e.type == "custom_emoji" for e in msg.entities or []) else msg.reply_to_message
+    ents = [e for e in ((source.entities or []) if source else []) if e.type == "custom_emoji"]
+    if not ents:
+        await msg.reply_text("Reply to a premium emoji with <code>/addemoji 🏏</code>,\n"
+                             "or send <code>/addemoji</code> followed by the premium emoji.", parse_mode=HTML)
         return
-    try:
-        pack = await ctx.bot.get_sticker_set(name)
-    except TelegramError as e:
-        await msg.reply_text(f"I couldn't open that pack: {html.escape(str(e))}", parse_mode=HTML)
-        return
-    rows = [f"{i}. {html.escape(x.emoji or '')} <code>{x.custom_emoji_id}</code>"
-            for i, x in enumerate(pack.stickers, 1) if x.custom_emoji_id]
-    if not rows:
-        await msg.reply_text("That is a sticker pack, not a premium emoji pack.")
-        return
-    for start_at in range(0, len(rows), 50):
-        await msg.reply_text("\n".join(rows[start_at:start_at + 50]), parse_mode=HTML)
-
-
-async def setemoji_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Owners / sudo. /setemoji <premium emoji...> | /setemoji 🏏 <premium emoji> | /setemoji <pack link>"""
-    msg, u = update.effective_message, update.effective_user
-    if not u or not _is_staff(u.id):
-        return
-    added = {}
-    link_arg = next((a for a in ctx.args or [] if "addemoji/" in a), None)
-    if link_arg:  # a whole pack: the first premium emoji for each normal one
-        try:
-            pack = await ctx.bot.get_sticker_set(link_arg.rstrip("/").split("/")[-1])
-        except TelegramError as e:
-            await msg.reply_text(f"I couldn't open that pack: {html.escape(str(e))}", parse_mode=HTML)
-            return
-        for x in pack.stickers:
-            if x.emoji and x.custom_emoji_id:
-                added.setdefault(x.emoji.replace("\ufe0f", ""), x.custom_emoji_id)
-    else:
-        source = msg if any(e.type == "custom_emoji" for e in msg.entities or []) else msg.reply_to_message
-        ents = [e for e in ((source.entities or []) if source else []) if e.type == "custom_emoji"]
-        for e in ents:
-            added[source.parse_entity(e).replace("\ufe0f", "")] = e.custom_emoji_id
-        first = ctx.args[0].replace("\ufe0f", "") if ctx.args else ""
-        # "/setemoji 🏏 <premium>": put that premium emoji in place of 🏏, whatever it looks like
-        # as a reply the command holds only 🏏; in one message it holds 🏏 and then the premium emoji
-        replied = source is not msg
-        if ents and first and not first.isascii() and (replied or len(ents) == 1):
-            added = {first: ents[0].custom_emoji_id}
-    if not added:
-        await msg.reply_text("Usage:\n<code>/setemoji</code> + premium emoji\n"
-                             "<code>/setemoji https://t.me/addemoji/PackName</code>", parse_mode=HTML)
-        return
+    first = ctx.args[0].replace("\ufe0f", "") if ctx.args else ""
+    if first and not first.isascii() and (source is not msg or len(ents) == 1):
+        added = {first: ents[0].custom_emoji_id}  # use this premium emoji wherever the bot shows `first`
+    else:  # no normal emoji given: each premium one replaces its own look-alike
+        added = {source.parse_entity(e).replace("\ufe0f", ""): e.custom_emoji_id for e in ents}
     PREMIUM.update(added)
     save_premium()
-    await msg.reply_text(f"✅ Saved {len(added)} premium emoji ({len(PREMIUM)} in total).\n"
-                         + " ".join(list(added)[:40]), parse_mode=HTML)
+    await msg.reply_text("✅ Added: " + " ".join(added), parse_mode=HTML)
 
 
 async def delemoji_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Owners / sudo. /delemoji 🏏  or  /delemoji all"""
     msg, u = update.effective_message, update.effective_user
-    if not u or not _is_staff(u.id):
+    if not u or not owner_ok(update, perm="emoji"):  # owners, or given by /sudoaccess
         return
     key = ctx.args[0].replace("\ufe0f", "") if ctx.args else ""
     if key == "all":
@@ -11903,9 +11846,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS & grp, welcome_new_member), group=5)
     app.add_handler(ChatMemberHandler(welcome_member_update, ChatMemberHandler.CHAT_MEMBER), group=5)
-    app.add_handler(CommandHandler("emojiid", emojiid_cmd))
-    app.add_handler(CommandHandler("emojipack", emojipack_cmd))
-    app.add_handler(CommandHandler(["setemoji", "setemojie", "setmojie"], setemoji_cmd))
+    app.add_handler(CommandHandler(["addemoji", "addemojie"], addemoji_cmd))
     app.add_handler(CommandHandler("delemoji", delemoji_cmd))
     app.add_handler(CommandHandler("seticon", seticon_cmd))
     app.add_handler(CommandHandler("setplayzone", setplayzone))
