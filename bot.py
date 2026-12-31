@@ -809,9 +809,39 @@ async def _retry(fn, *a, **k):
     return await fn(*a, **k)
 
 
+SETUP_STATES = ("host", "mode", "lobby", "captains", "overs", "toss_call", "toss_choice", "dummy", "closed")
+
+
+def note_setup(chat_id, m):
+    """Remembers a setup message of a team match, to be deleted after TOSS DECIDED."""
+    g = tgames.get(chat_id)
+    if g is not None and m is not None and g.state in SETUP_STATES:
+        g.__dict__.setdefault("setup_ids", set()).add(m.message_id)
+    return m
+
+
+async def clear_setup(ctx, chat_id, ids):
+    for mid in ids:
+        try:
+            await _retry(ctx.bot.delete_message, chat_id, mid)
+        except TelegramError:
+            pass  # already deleted, or older than Telegram allows
+
+
+def take_setup(g) -> list:
+    """The messages of the setup step that is ending (take them before sending the next step's message)."""
+    return sorted(g.__dict__.pop("setup_ids", ()))
+
+
+def drop_setup(ctx, chat_id, ids):
+    """Deletes a finished step's messages in the background, once the next step's message is up."""
+    if ids:
+        ctx.application.create_task(clear_setup(ctx, chat_id, ids))
+
+
 async def say(ctx, chat_id, text, markup=None):
-    return await _retry(ctx.bot.send_message, chat_id, text, parse_mode=HTML,
-                        reply_markup=markup)
+    return note_setup(chat_id, await _retry(ctx.bot.send_message, chat_id, text, parse_mode=HTML,
+                                            reply_markup=markup))
 
 
 class Generating:
@@ -921,8 +951,8 @@ async def say_media(ctx, chat_id, key, text, markup=None):
         send = {"photo": ctx.bot.send_photo, "video": ctx.bot.send_video,
                 "animation": ctx.bot.send_animation}[kind]
         try:
-            return await _retry(send, chat_id, fid, caption=text, parse_mode=HTML,
-                                reply_markup=markup)
+            return note_setup(chat_id, await _retry(send, chat_id, fid, caption=text, parse_mode=HTML,
+                                                    reply_markup=markup))
         except Exception:
             pass
     return await say(ctx, chat_id, text, markup)
@@ -6846,6 +6876,7 @@ async def team_menu(q, ctx):
         return
     tgames[chat_id] = TeamGame(chat_id, chat_title=q.message.chat.title or "")
     await q.answer()
+    note_setup(chat_id, q.message)
     await edit_any(q.message, HOST_TEXT, reply_markup=HOST_KB)
 
 
@@ -7700,9 +7731,11 @@ async def open_team_lobby(ctx, g: TeamGame):
     g.state = "lobby"
     cancel_jobs(ctx, f"tlobby:{g.chat_id}")
     g.__dict__["lobby_end"] = time.time() + TEAM_LOBBY_SECONDS
+    old = take_setup(g)
     m = await say_media(ctx, g.chat_id, "duo" if (g.duo and MEDIA.get("duo")) else "team_lobby",
                         team_lobby_text(g), TEAM_KB)
     g.reg_msg = m.message_id
+    drop_setup(ctx, g.chat_id, old)
     try:
         await ctx.bot.pin_chat_message(g.chat_id, m.message_id, disable_notification=True)
     except Exception:
@@ -7747,12 +7780,14 @@ async def lock_teams(ctx, g: TeamGame):
 
 async def start_captains(ctx, g: TeamGame):
     g.state, g.captains = "captains", {}
-    await unpin_reg(ctx, g)
+    old = take_setup(g)
     text = captain_text(g)
     plain = html.unescape(re.sub(r"<[^>]+>", "", text))
     send = say_media if len(plain) <= 1000 else (lambda c, chat, _k, t, kb: say(c, chat, t, kb))
     m = await send(ctx, g.chat_id, "captain", text, CAP_KB)
     g.__dict__["cap_msg"] = m.message_id
+    await unpin_reg(ctx, g)
+    drop_setup(ctx, g.chat_id, old)
     ctx.job_queue.run_once(t_cap_timeout, CAPTAIN_SECONDS, data=g.chat_id,
                            name=f"tcap:{g.chat_id}")
 
@@ -7796,9 +7831,11 @@ async def after_captains(ctx, g: TeamGame):
             await say(ctx, g.chat_id, test_rules_text())
         await begin_toss(ctx, g)
         return
+    old = take_setup(g)
     await say(ctx, g.chat_id,
               f"👑 {link(g.host_id, g.host_name)}, select the match length 👇\n"
               f"⏳ Defaults to 2 overs in {OVERS_SECONDS}s.", overs_kb(g.real or g.duo))
+    drop_setup(ctx, g.chat_id, old)
     ctx.job_queue.run_once(t_over_default, OVERS_SECONDS, data=g.chat_id,
                            name=f"tover:{g.chat_id}")
 
@@ -8589,6 +8626,7 @@ async def begin_toss(ctx, g: TeamGame):
         g.__dict__["busy_phase"] = "toss"
         await begin_match(ctx, g)
         return
+    old = take_setup(g)
     g.state, g.toss_caller = "toss_call", random.choice("AB")
     persist_live_team_matches()
     cap = g.players[g.captains[g.toss_caller]]
@@ -8597,6 +8635,7 @@ async def begin_toss(ctx, g: TeamGame):
               f"<i>Auto-called in {CAPTAIN_SECONDS}s.</i>",
               Markup([[Btn("🪙 Heads", callback_data="t:toss:H"),
                        Btn("🪙 Tails", callback_data="t:toss:T")]]), tag="toss")
+    drop_setup(ctx, g.chat_id, old)
     ctx.job_queue.run_once(t_toss_timeout, CAPTAIN_SECONDS, data=(g.chat_id, "toss_call"),
                            name=f"ttoss:{g.chat_id}")
 
@@ -8672,6 +8711,7 @@ async def begin_match(ctx, g: TeamGame):
     await say(ctx, g.chat_id,
               f"✅ <b>TOSS DECIDED</b>\n🏆 Team {nm(cap)} ({g.toss_winner}) won the toss and chose to "
               f"{word} first {'🏏' if word == 'BAT' else '🥎'}.\n\n<i>Setting up the innings…</i>")
+    drop_setup(ctx, g.chat_id, take_setup(g))
     if g.real and g.rain_on and g.overs < 3:
         g.rain_on = False
         await say(ctx, g.chat_id, "🌧 Rain + DLS needs at least <b>3 overs</b>, so it is switched off for this match.")
@@ -11467,8 +11507,9 @@ async def dummyteammatch_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         g.players[uid] = Player(uid, name, batted=False, dm_ok=True)
         DUMMY_DM[uid] = user.id
     tgames[msg.chat_id] = g
-    await msg.reply_text("🧪 Dummy team match starting. /pausetest · /resumetest · /endgame to stop.\n"
+    note = await msg.reply_text("🧪 Dummy team match starting. /pausetest · /resumetest · /endgame to stop.\n"
                          "The bowler's DMs will come to your DM.")
+    note_setup(msg.chat_id, note)
     ctx.application.create_task(_dummy_run(ctx, g, overs))
 
 
