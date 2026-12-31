@@ -772,11 +772,80 @@ def _fancy_data(endpoint: str, data: dict) -> dict:
     return data
 
 
+# ---------- premium (custom) emoji ----------
+PREMIUM_FILE = os.path.join(DATA_DIR, "premium_emoji.json")
+try:
+    with open(PREMIUM_FILE, encoding="utf-8") as _f:
+        PREMIUM: dict = json.load(_f)  # normal emoji (without U+FE0F) -> custom emoji id
+except (OSError, ValueError):
+    PREMIUM = {}
+
+
+def save_premium():
+    with open(PREMIUM_FILE, "w", encoding="utf-8") as f:
+        json.dump(PREMIUM, f, ensure_ascii=False)
+
+
+def premium_html(text: str) -> str:
+    """Swaps saved emoji for premium ones in HTML text (never inside tags, <code> or <pre>)."""
+    if not PREMIUM or not text:
+        return text
+    keys = "|".join(re.escape(k) for k in sorted(PREMIUM, key=len, reverse=True))
+    pat = re.compile(f"(?<!\u200d)({keys})\ufe0f?(?![\u200d\u20e3\U0001F3FB-\U0001F3FF])")
+    out, skip = [], 0
+    for part in re.split(r"(<[^>]*>)", text):
+        if part.startswith("<"):
+            tag = re.match(r"<(/?)(code|pre|tg-emoji)\b", part)
+            if tag:
+                skip += -1 if tag[1] else 1
+        elif not skip:
+            part = pat.sub(lambda m: f'<tg-emoji emoji-id="{PREMIUM[m[1]]}">{m[0]}</tg-emoji>', part)
+        out.append(part)
+    return "".join(out)
+
+
+def _premium_data(endpoint: str, data: dict) -> dict:
+    if not PREMIUM or not endpoint.startswith(("send", "edit")):
+        return data
+    data = dict(data)
+    for key, ents in (("text", "entities"), ("caption", "caption_entities")):
+        value, mode = data.get(key), data.get("parse_mode")
+        if not isinstance(value, str) or data.get(ents):
+            continue
+        if isinstance(mode, str) and mode.upper() == "HTML":
+            data[key] = premium_html(value)
+        elif not isinstance(mode, str) or not mode:  # plain text: turn into HTML only if something changes
+            escaped = html.escape(value, quote=False)
+            swapped = premium_html(escaped)
+            if swapped != escaped:
+                data[key], data["parse_mode"] = swapped, "HTML"
+    rich = data.get("rich_message")
+    if isinstance(rich, dict) and rich.get("html"):
+        data["rich_message"] = {**rich, "html": premium_html(rich["html"])}
+    media = data.get("media")
+    mode = getattr(media, "parse_mode", None)
+    if (getattr(media, "caption", None) and not media.caption_entities
+            and isinstance(mode, str) and mode.upper() == "HTML"):
+        media = copy.copy(media)
+        with media._unfrozen():
+            media.caption = premium_html(media.caption)
+        data["media"] = media
+    return data
+
+
 def install_font():
     original = ExtBot._do_post
 
     async def _do_post(self, endpoint, data, *args, **kwargs):
-        return await original(self, endpoint, _fancy_data(endpoint, data), *args, **kwargs)
+        plain = _fancy_data(endpoint, data)
+        rich = _premium_data(endpoint, plain)
+        try:
+            return await original(self, endpoint, rich, *args, **kwargs)
+        except BadRequest as e:
+            if rich == plain or "not modified" in str(e).lower():
+                raise
+            logging.getLogger("cricket").warning("premium emoji refused, sending normal ones: %s", e)
+            return await original(self, endpoint, plain, *args, **kwargs)
 
     ExtBot._do_post = _do_post
 
@@ -4723,7 +4792,7 @@ async def emojiid_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text = m.text or m.caption or ""
         for e in (m.entities or m.caption_entities or []):
             if e.type == "custom_emoji" and e.custom_emoji_id:
-                found.append((text[e.offset:e.offset + e.length], e.custom_emoji_id))
+                found.append((m.parse_entity(e) if m.text else m.parse_caption_entity(e), e.custom_emoji_id))
     if not found:
         await msg.reply_text("Send <code>/emojiid</code> followed by premium emoji (or reply to a message "
                              "that has them) and I will give you their ids.", parse_mode=HTML)
@@ -4753,6 +4822,58 @@ async def emojipack_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     for start_at in range(0, len(rows), 50):
         await msg.reply_text("\n".join(rows[start_at:start_at + 50]), parse_mode=HTML)
+
+
+async def setemoji_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owners / sudo. /setemoji <premium emoji...> | /setemoji 🏏 <premium emoji> | /setemoji <pack link>"""
+    msg, u = update.effective_message, update.effective_user
+    if not u or not _is_staff(u.id):
+        return
+    added = {}
+    link_arg = next((a for a in ctx.args or [] if "addemoji/" in a), None)
+    if link_arg:  # a whole pack: the first premium emoji for each normal one
+        try:
+            pack = await ctx.bot.get_sticker_set(link_arg.rstrip("/").split("/")[-1])
+        except TelegramError as e:
+            await msg.reply_text(f"I couldn't open that pack: {html.escape(str(e))}", parse_mode=HTML)
+            return
+        for x in pack.stickers:
+            if x.emoji and x.custom_emoji_id:
+                added.setdefault(x.emoji.replace("\ufe0f", ""), x.custom_emoji_id)
+    else:
+        source = msg if any(e.type == "custom_emoji" for e in msg.entities or []) else msg.reply_to_message
+        ents = [e for e in ((source.entities or []) if source else []) if e.type == "custom_emoji"]
+        for e in ents:
+            added[source.parse_entity(e).replace("\ufe0f", "")] = e.custom_emoji_id
+        first = ctx.args[0].replace("\ufe0f", "") if ctx.args else ""
+        # "/setemoji 🏏 <premium>": put that premium emoji in place of 🏏, whatever it looks like
+        # as a reply the command holds only 🏏; in one message it holds 🏏 and then the premium emoji
+        replied = source is not msg
+        if ents and first and not first.isascii() and (replied or len(ents) == 1):
+            added = {first: ents[0].custom_emoji_id}
+    if not added:
+        await msg.reply_text("Usage:\n<code>/setemoji</code> + premium emoji\n"
+                             "<code>/setemoji https://t.me/addemoji/PackName</code>", parse_mode=HTML)
+        return
+    PREMIUM.update(added)
+    save_premium()
+    await msg.reply_text(f"✅ Saved {len(added)} premium emoji ({len(PREMIUM)} in total).\n"
+                         + " ".join(list(added)[:40]), parse_mode=HTML)
+
+
+async def delemoji_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owners / sudo. /delemoji 🏏  or  /delemoji all"""
+    msg, u = update.effective_message, update.effective_user
+    if not u or not _is_staff(u.id):
+        return
+    key = ctx.args[0].replace("\ufe0f", "") if ctx.args else ""
+    if key == "all":
+        PREMIUM.clear()
+    elif PREMIUM.pop(key, None) is None:
+        await msg.reply_text("Usage: /delemoji 🏏  or  /delemoji all")
+        return
+    save_premium()
+    await msg.reply_text("✅ Removed.")
 
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -11784,6 +11905,8 @@ def main():
     app.add_handler(ChatMemberHandler(welcome_member_update, ChatMemberHandler.CHAT_MEMBER), group=5)
     app.add_handler(CommandHandler("emojiid", emojiid_cmd))
     app.add_handler(CommandHandler("emojipack", emojipack_cmd))
+    app.add_handler(CommandHandler(["setemoji", "setemojie", "setmojie"], setemoji_cmd))
+    app.add_handler(CommandHandler("delemoji", delemoji_cmd))
     app.add_handler(CommandHandler("seticon", seticon_cmd))
     app.add_handler(CommandHandler("setplayzone", setplayzone))
     app.add_handler(CommandHandler("setchannel", setchannel))
