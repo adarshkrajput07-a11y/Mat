@@ -695,6 +695,16 @@ def sudo_entry(username: str = "", user_id: int | None = None):
 
 
 async def sudo_bind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = update.effective_user
+    if u and not u.is_bot:
+        for chat_id, a in list(AUCTIONS.items()):
+            if a.status != "lobby":
+                continue
+            for r in pool_records(a):
+                if r.get("uid") == u.id and needs_name(r):
+                    r["name"], r["username"] = u.full_name[:40], u.username or r.get("username", "")
+                    save_auctions(force=True)
+                    await update_lobby(ctx.bot, chat_id)
     """Runs before every other handler: links a sudo @username to its Telegram id the first time
     that person talks to the bot (ids are what we trust afterwards, so a later username change
     or reuse can't take over the access)."""
@@ -4476,6 +4486,28 @@ def bulk_targets(msg, args) -> list:
     return out
 
 
+def needs_name(r: dict) -> bool:
+    name = str(r.get("name") or "")
+    return bool(r.get("uid")) and (name in ("", "Player") or name == str(r["uid"]) or name == f"ID {r['uid']}")
+
+
+def pool_records(a: "Auction"):
+    yield from a.players.values()
+    for g in a.custom_groups.values():
+        yield from g["players"]
+
+
+def stored_name(uid: int) -> str:
+    """A name the bot already has: from career stats or from messages it has seen."""
+    try:
+        name = (STATS_LOOKUP(uid) or {}).get("name") if STATS_LOOKUP else ""
+    except Exception:
+        name = ""
+    if name and str(name) != str(uid):
+        return str(name)
+    return next((v[1] for chat in SEEN.values() for v in chat.values() if v[0] == uid and v[1]), "")
+
+
 async def fetch_person(bot, chat_id: int, uid: int):
     """(username, full_name) for a Telegram id, or ('', '') if Telegram won't tell the bot."""
     try:
@@ -4488,15 +4520,14 @@ async def fetch_person(bot, chat_id: int, uid: int):
         return c.username or "", c.full_name or ""
     except Exception as e:
         log.info("no name for %s: %s", uid, e)
-        return "", ""
+        return "", stored_name(uid)
 
 
 async def fill_names(bot, chat_id: int, a: Auction):
     """Give real names to players added by ID whose name is still the number or 'Player'."""
     changed = False
-    for r in a.players.values():
-        name = str(r.get("name") or "")
-        if r.get("uid") and (name in ("", "Player") or name == str(r["uid"])):
+    for r in list(pool_records(a)):
+        if needs_name(r):
             un, full = await fetch_person(bot, chat_id, r["uid"])
             if full:
                 r["name"], r["username"], changed = full[:40], un or r.get("username", ""), True
@@ -4506,22 +4537,29 @@ async def fill_names(bot, chat_id: int, a: Auction):
 
 
 def pool_label(p: dict) -> str:
-    """The player's name; @username only when no real name is known."""
-    name, un = str(p.get("name") or ""), p.get("username") or ""
-    if name and name != "Player" and name.lower() != un.lower() and name != str(p.get("uid")):
-        return nm(name)
-    return person_label(un, "", p.get("uid"))
+    """The player's name in blue, opening their profile when tapped."""
+    name, un, uid = str(p.get("name") or ""), p.get("username") or "", p.get("uid")
+    real = name and name != "Player" and name.lower() != un.lower() and name not in (str(uid), f"ID {uid}")
+    label = nm(name) if real else nm("@" + un if un else f"ID {uid}" if uid else name)
+    # a username link opens for everyone; an ID link depends on that person's privacy settings
+    url = f"https://t.me/{un}" if un else f"tg://user?id={uid}" if uid else ""
+    return f'<a href="{url}">{label}</a>' if url else label
 
 
 async def add_reg_bulk(ctx, msg, chat_id: int, a: Auction, targets: list):
-    added, skipped, logs = [], [], []
+    added, skipped, logs, renamed = [], [], [], []
     for un, uid, full in targets:
+        old = next((r for r in pool_records(a) if uid and r.get("uid") == uid), None)
+        if old and full:  # already in: just set the name
+            old["name"] = full[:40]
+            renamed.append(full)
+            continue
         known = SEEN.get(chat_id, {}).get(un.lower()) if un else None
         if known:
             uid, full = uid or known[0], full or known[1]
         if uid and not un:  # added by ID: ask Telegram for the real name
             found_un, found_name = await fetch_person(ctx.bot, chat_id, uid)
-            un, full = found_un, found_name or full
+            un, full = found_un, full or found_name  # a name typed by the host wins
         label = "@" + un if un else (full or str(uid))
         if (uid and uid in a.players) or any(same_player(r, un, uid) for r in a.players.values()):
             skipped.append(label)
@@ -4531,17 +4569,20 @@ async def add_reg_bulk(ctx, msg, chat_id: int, a: Auction, targets: list):
                                                 "role": "PL", "base": None, "note": ""}
         added.append(label)
         logs.append((uid, {"username": un, "name": name}))
-    if added:
+    if added or renamed:
         sync_reg_sets(a)
         save_auctions(force=True)
     lines = [f"✅ <b>BULK REGISTRATION</b>\n{DIV}", f"➕ Added: <b>{len(added)}</b>"]
     lines += [f"{n}. {nm(x)}" for n, x in enumerate(added, 1)]
+    if renamed:
+        lines.append(f"\n✏️ Name set: <b>{len(renamed)}</b>")
+        lines += [f"• {nm(x)}" for x in renamed]
     if skipped:
         lines.append(f"\n⏭ Already registered: <b>{len(skipped)}</b>")
         lines += [f"• {nm(x)}" for x in skipped]
     lines.append(f"\n👥 Total ➳ <b>{len(a.players)}</b>")
     await send_long(ctx.bot, chat_id, "\n".join(lines))
-    if added:
+    if added or renamed:
         await update_lobby(ctx.bot, chat_id)
 
     async def send_logs():  # spaced out so Telegram doesn't rate-limit the bot
@@ -4562,7 +4603,8 @@ async def addplayerreg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     msg, chat_id = update.message, update.effective_chat.id
     targets = bulk_targets(msg, ctx.args)
-    if len(targets) > 1:  # a list (typed or replied to): register everyone at once
+    named = bool(ctx.args) and len(targets) == 1 and bool(targets[0][1] and targets[0][2])  # "Name 123456"
+    if len(targets) > 1 or named:  # a list (typed or replied to): register everyone at once
         return await add_reg_bulk(ctx, msg, chat_id, a, targets)
     tgt = live_target(update, ctx)
     if not tgt:
