@@ -4527,10 +4527,12 @@ async def fill_names(bot, chat_id: int, a: Auction):
     """Give real names to players added by ID whose name is still the number or 'Player'."""
     changed = False
     for r in list(pool_records(a)):
-        if needs_name(r):
+        if needs_name(r) or (r.get("uid") and not r.get("username")):
             un, full = await fetch_person(bot, chat_id, r["uid"])
-            if full:
-                r["name"], r["username"], changed = full[:40], un or r.get("username", ""), True
+            if full and needs_name(r):
+                r["name"], changed = full[:40], True
+            if un and un != r.get("username"):
+                r["username"], changed = un, True
     if changed:
         sync_reg_sets(a)
         save_auctions(force=True)
@@ -6196,7 +6198,7 @@ def lobby_text(a: Auction, page: int = 0, compact: bool = False) -> str:
             f"🏟 <b>TEAMS {len(a.teams)}/{a.team_count}</b>  {'▰' * filled}{'▱' * (8 - filled)}\n"
             f"<blockquote>{chr(10).join(teams) or '<i>No teams yet</i>'}</blockquote>\n"
             f"🧢 <b>PLAYER POOL · {len(pool)}</b>{page_tag}\n"
-            f"<blockquote>{names or '<i>Be the first to join!</i>'}</blockquote>"
+            f"{names or '<i>Be the first to join!</i>'}"
             f"{how}")
 
 
